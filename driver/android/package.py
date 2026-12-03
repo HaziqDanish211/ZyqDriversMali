@@ -97,23 +97,20 @@ def main():
         sys.exit('error: %s is not stripped (%s); run llvm-strip first' % (lib, ', '.join(leftovers[:4])))
 
     source_commit = os.environ.get('MESA_SOURCE_COMMIT')
-    support_tag = os.environ.get('KBASE_PATCH_TAG')
-    support_commit = os.environ.get('KBASE_PATCH_COMMIT')
-    patch_series_id = os.environ.get('PATCH_SERIES_ID')
+    port_patch_sha256 = os.environ.get('G57_PORT_PATCH_SHA256')
     profile = os.environ.get('KBASE_PROFILE')
     ndk_revision = os.environ.get('ANDROID_NDK_REVISION')
     api_level = os.environ.get('ANDROID_API_LEVEL')
-    if not all((source_commit, support_tag, support_commit, patch_series_id,
-                profile, ndk_revision, api_level)):
+    if not all((source_commit, port_patch_sha256, profile, ndk_revision, api_level)):
         sys.exit('error: missing pinned source/toolchain metadata in environment')
+    if not re.fullmatch(r'sha256:[0-9a-f]{64}', port_patch_sha256):
+        sys.exit('error: G57 port patch SHA-256 must use sha256:<64 lowercase hex digits>')
 
     mesa_version = open(os.path.join(ROOT, 'VERSION')).read().strip()
     header = open(os.path.join(ROOT, 'include', 'vulkan', 'vulkan_core.h')).read()
     api = re.search(r'VK_HEADER_VERSION_COMPLETE VK_MAKE_API_VERSION\(0, (\d+), (\d+), VK_HEADER_VERSION\)', header)
     patch = re.search(r'#define VK_HEADER_VERSION (\d+)', header)
-    # The headers say 1.4; PanVK reports 1.4 on Valhall and most Bifrost GPUs, but 1.3 on
-    # Bifrost GPUs with fewer than 8 colour attachments (G71). The package states what every
-    # supported GPU gets.
+    # The G57 v9 JM port reports Vulkan 1.3.
     vulkan = 'Vulkan 1.3.%s' % patch.group(1)
 
     commit = git('rev-parse', '--short', 'HEAD')
@@ -123,23 +120,21 @@ def main():
     documents = license_documents()
     meta = {
         'schemaVersion': 1,
-        # Launchers (Winlator, Bannerlator) install a driver into a directory named after this:
-        # no path separators, or the install is left behind as "tmp".
-        'name': 'Ziquや PanVK Mali Bifrost and Valhall (kbase) (Mesa %s%s)' %
+        'name': 'Ziquや PanVK Mali-G57 JM (Mesa %s%s)' %
                 (mesa_version, suffix),
-        'description': 'Ziquや community build of PanVK for Mali Bifrost and Valhall GPUs on '
-                       'the stock Arm kbase kernel driver, based on Mesa %s and '
-                       'panvk-kbase-v0.1.0-rc4.' % mesa_version,
+        'description': 'Experimental PanVK port for Mali-G57 Valhall v9 job-manager devices on '
+                       'Android kbase, based on JimVulkan Mesa %s.' % mesa_version,
         'author': 'Ziquや',
         'packageVersion': count,
         'vendor': 'Mesa',
         'driverVersion': vulkan,
         'minApi': 29,
         'libraryName': 'libvulkan_panfrost.so',
+        'targetGpu': 'Mali-G57',
+        'backend': 'Valhall v9 job manager',
         'sourceCommit': source_commit,
-        'kbasePatchTag': support_tag,
-        'kbasePatchCommit': support_commit,
-        'patchSeriesId': patch_series_id,
+        'portPatch': 'jimvulkan-g57-v9',
+        'portPatchSha256': port_patch_sha256,
         'profile': profile,
         'abi': 'android-aarch64-bionic',
         'androidNdk': ndk_revision,
@@ -150,7 +145,10 @@ def main():
         sys.exit('error: meta.json exceeds the 60 KiB Android driver package limit')
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'mali-panvk-%s%s.adpkg.zip' % (mesa_version, suffix))
+    package_id = os.environ.get('PACKAGE_ID', 'mali-panvk')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', package_id):
+        sys.exit('error: PACKAGE_ID must contain only letters, digits, dot, underscore, or hyphen')
+    zip_path = os.path.join(out_dir, '%s-%s%s.adpkg.zip' % (package_id, mesa_version, suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', meta_json)
         z.write(lib, 'libvulkan_panfrost.so')

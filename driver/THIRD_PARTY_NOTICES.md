@@ -1,15 +1,16 @@
 # Third-party notices
 
-The build source is Mesa 26.3.0-devel at commit
-[`5a07217f034b3e50d8c7c7794f97a2df1742613b`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a07217f034b3e50d8c7c7794f97a2df1742613b).
-The universal kbase patch profile is from
-[zenithblue-oss/panvk-kbase-android `panvk-kbase-v0.1.0-rc4`](https://github.com/zenithblue-oss/panvk-kbase-android/tree/panvk-kbase-v0.1.0-rc4),
-commit `5b87b74d3e2580d5816e7f2c629f6f016a462f28`. The original source
-lineage includes [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk).
+The current build uses
+[JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), pinned to
+commit `fb3b49d016544c19d83e558462f2d29470e77c28`
+(`26.3.0-devel`). The local G57 v9 job-manager port in
+`patches/jimvulkan-g57-v9.patch` adapts Mesa-derived code informed by the
+[ut-slayer Mesa G57 port report](https://github.com/ut-slayer/mesa-panvk-g57),
+which is based on Mesa 26.3.0-rc3 and describes Linux `panfrost` testing.
+Those Linux test results do not validate this Android kbase build.
 
-The release build applies the upstream `g615-v11-csf` universal profile. The
-additional 49 downstream patches described for this project were not supplied
-as source patches and are not included.
+The build does not use a universal kbase patch profile. It targets G57 v9 JM;
+the Bifrost and CSF paths in the source are not claimed as newly validated.
 
 Mesa files and Mesa-derived patches retain their per-file license and copyright
 notices; this project does not relicense upstream code. Consult `docs/license.rst`,
@@ -26,11 +27,10 @@ The following non-MIT licenses are relevant to the Android build:
 - libdrm and Expat: MIT. zlib: Zlib license. These are fetched by Meson at
   configure time; the build links libdrm and zlib into the driver.
 
-The `.adpkg.zip` contains `meta.json`, `libvulkan_panfrost.so`, and
-`LICENSES.txt`; the archive keeps applicable notice and license texts outside
-the metadata so driver importers with metadata-size limits can read the
-package. This repository also retains Mesa's `licenses/` texts, the project's
-`LICENSES/` texts, and this notice. The root README lists other community
-repositories reviewed as research references; their source and binaries are
-not included unless explicitly identified above or in the relevant
-source-file notices.
+The current G57 `.adpkg.zip` contains `meta.json`,
+`libvulkan_panfrost.so`, and `LICENSES.txt`. It is experimental and has not
+been tested on a physical Mali-G57 Android device. This repository retains
+Mesa's `licenses/` texts, the project's `LICENSES/` texts, and this notice.
+Other community repositories are research references; their source and
+binaries are not included unless explicitly identified above or in the
+relevant source-file notices.

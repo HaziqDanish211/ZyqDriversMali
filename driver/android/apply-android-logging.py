@@ -28,6 +28,11 @@ def main():
 
     shutil.copyfile(helper, helper_target)
     text = log_path.read_text()
+    if "static FILE *\nmesa_log_open_default_android_file(void)" in text:
+        if '#include "util/u_android_app_dir.h"' not in text:
+            raise SystemExit("error: Android logger is only partially applied")
+        return
+
     text = replace_once(
         text,
         "#include <stdarg.h>",
