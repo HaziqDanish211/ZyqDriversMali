@@ -1,6 +1,7 @@
 # Third-party notices
 
-This repository is a subset of Mesa 27.0.0-devel with changes by JimVulkan. Every file
+This repository is a subset of Mesa 27.0.0-devel, based on JimVulkan's mali-panvk project,
+with additional changes and packaging maintained by HaziqDanish211 (Ziquや). Every file
 keeps the license stated in its header, and most are MIT (`LICENSE`); `docs/license.rst`
 is Mesa's own overview. The files below are under other licenses. Full license texts
 are in `LICENSES/`.

@@ -489,8 +489,12 @@ struct pan_kmod_ops {
    /* Export buffer object. */
    int (*bo_export)(struct pan_kmod_bo *bo);
 
-   /* Map the buffer object to device memory. */
-   void *(*bo_mmap)(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr);
+   /* Whether bo_mmap can map a subrange of a buffer object. */
+   bool bo_mmap_range_supported;
+
+   /* Map a buffer object range to device memory. */
+   void *(*bo_mmap)(struct pan_kmod_bo *bo, uint64_t bo_offset, uint64_t size,
+                    int prot, int flags, void *host_addr);
 
    /* Flush the pending BO map syncs. */
    int (*flush_bo_map_syncs)(struct pan_kmod_dev *dev);
@@ -733,18 +737,31 @@ pan_kmod_bo_make_unevictable(struct pan_kmod_bo *bo)
 }
 
 static inline void *
-pan_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+pan_kmod_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset, uint64_t size,
+                 int prot, int flags, void *host_addr)
 {
    PAN_TRACE_FUNC(PAN_TRACE_LIB_KMOD);
+
+   if (bo_offset > bo->size || size > bo->size - bo_offset || !size) {
+      errno = EINVAL;
+      return MAP_FAILED;
+   }
+   if ((bo_offset || size != bo->size) &&
+       !bo->dev->ops->bo_mmap_range_supported) {
+      errno = ENOTSUP;
+      return MAP_FAILED;
+   }
 
    /* Don't bother trying an mmap() if it's not allowed. */
    if (bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP)
       return MAP_FAILED;
 
-   host_addr = bo->dev->ops->bo_mmap(bo, prot, flags, host_addr);
+   host_addr = bo->dev->ops->bo_mmap(bo, bo_offset, size, prot, flags,
+                                     host_addr);
    if (host_addr == MAP_FAILED)
-      mesa_loge("mmap(..., size=%" PRIu64 ", prot=%d, flags=0x%x) failed: %s",
-                bo->size, prot, flags, strerror(errno));
+      mesa_loge("mmap(..., bo_offset=%" PRIu64 ", size=%" PRIu64
+                ", prot=%d, flags=0x%x) failed: %s",
+                bo_offset, size, prot, flags, strerror(errno));
 
    return host_addr;
 }

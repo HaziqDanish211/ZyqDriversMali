@@ -766,7 +766,7 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_map_memory_placed */
       .memoryMapPlaced = true,
-      .memoryMapRangePlaced = false,
+      .memoryMapRangePlaced = device->kmod.dev->ops->bo_mmap_range_supported,
       .memoryUnmapReserve = true,
 
       /* VK_EXT_non_seamless_cube_map */

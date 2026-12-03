@@ -546,16 +546,19 @@ panfrost_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
 }
 
 static inline void *
-panfrost_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags,
-                      void *host_addr)
+panfrost_kmod_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset,
+                      uint64_t size, int prot, int flags, void *host_addr)
 {
    off_t mmap_offset;
 
    mmap_offset = panfrost_kmod_bo_get_mmap_offset(bo);
-   if (mmap_offset < 0)
+   if (mmap_offset < 0 || bo_offset > INT64_MAX - mmap_offset) {
+      errno = EOVERFLOW;
       return MAP_FAILED;
+   }
 
-   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
+   return os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+                  mmap_offset + bo_offset);
 }
 
 static bool
@@ -1110,6 +1113,7 @@ const struct pan_kmod_ops panfrost_kmod_ops = {
    .bo_free = panfrost_kmod_bo_free,
    .bo_import = panfrost_kmod_bo_import,
    .bo_export = panfrost_kmod_bo_export,
+   .bo_mmap_range_supported = true,
    .bo_mmap = panfrost_kmod_bo_mmap,
    .bo_wait = panfrost_kmod_bo_wait,
    .flush_bo_map_syncs = panfrost_kmod_flush_bo_map_syncs,
@@ -1375,12 +1379,16 @@ panfrost_vdrm_bo_export(struct pan_kmod_bo *bo)
 }
 
 static void *
-panfrost_vdrm_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags,
-                      void *host_addr)
+panfrost_vdrm_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset,
+                      uint64_t size, int prot, int flags, void *host_addr)
 {
    struct panfrost_vdrm_device *pan_vdrm = pan_dev_to_vdrm_dev(bo->dev);
 
-   return vdrm_bo_map(pan_vdrm->vdrm, bo->handle, bo->size, host_addr);
+   if (bo_offset || size != bo->size) {
+      errno = ENOTSUP;
+      return MAP_FAILED;
+   }
+   return vdrm_bo_map(pan_vdrm->vdrm, bo->handle, size, host_addr);
 }
 
 static uint64_t
@@ -1495,6 +1503,7 @@ const struct pan_kmod_ops panfrost_virtio_gpu_ops = {
    .bo_free = panfrost_vdrm_bo_free,
    .bo_import = panfrost_kmod_bo_import,
    .bo_export = panfrost_vdrm_bo_export,
+   .bo_mmap_range_supported = false,
    .bo_mmap = panfrost_vdrm_bo_mmap,
    .bo_wait = panfrost_virtio_gpu_bo_wait,
    .bo_make_evictable = panfrost_virtio_gpu_bo_make_evictable,
@@ -1597,6 +1606,7 @@ const struct pan_kmod_ops panfrost_vpipe_ops = {
    .bo_free = panfrost_vdrm_bo_free,
    .bo_import = panfrost_kmod_bo_import,
    .bo_export = panfrost_vdrm_bo_export,
+   .bo_mmap_range_supported = false,
    .bo_mmap = panfrost_vdrm_bo_mmap,
    .bo_wait = panfrost_vpipe_bo_wait,
    .bo_make_evictable = panfrost_vpipe_bo_make_evictable,

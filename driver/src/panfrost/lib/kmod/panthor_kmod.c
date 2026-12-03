@@ -651,16 +651,19 @@ panthor_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
 }
 
 static inline void *
-panthor_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags,
-                     void *host_addr)
+panthor_kmod_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset,
+                     uint64_t size, int prot, int flags, void *host_addr)
 {
    off_t mmap_offset;
 
    mmap_offset = panthor_kmod_bo_get_mmap_offset(bo);
-   if (mmap_offset < 0)
+   if (mmap_offset < 0 || bo_offset > INT64_MAX - mmap_offset) {
+      errno = EOVERFLOW;
       return MAP_FAILED;
+   }
 
-   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
+   return os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+                  mmap_offset + bo_offset);
 }
 
 static bool
@@ -1496,6 +1499,7 @@ const struct pan_kmod_ops panthor_kmod_ops = {
    .bo_free = panthor_kmod_bo_free,
    .bo_import = panthor_kmod_bo_import,
    .bo_export = panthor_kmod_bo_export,
+   .bo_mmap_range_supported = true,
    .bo_mmap = panthor_kmod_bo_mmap,
    .bo_wait = panthor_kmod_bo_wait,
    .flush_bo_map_syncs = panthor_kmod_flush_bo_map_syncs,

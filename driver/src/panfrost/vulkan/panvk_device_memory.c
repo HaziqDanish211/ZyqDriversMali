@@ -200,7 +200,8 @@ panvk_AllocateMemory(VkDevice _device,
    if (device->debug.decode_ctx) {
       if (PANVK_DEBUG(DUMP) || PANVK_DEBUG(TRACE)) {
          void *cpu =
-            pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+            pan_kmod_bo_mmap(mem->bo, 0, pan_kmod_bo_size(mem->bo),
+                             PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
          if (cpu != MAP_FAILED)
             mem->debug.host_mapping = cpu;
          else
@@ -265,7 +266,7 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    }
 
    if (mem->addr.host) {
-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
+      ASSERTED int ret = os_munmap(mem->addr.host, mem->addr.host_map_size);
       assert(!ret);
    }
 
@@ -335,27 +336,47 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                           "Memory object already mapped.");
 
+   const bool placed =
+      pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT;
+   VkDeviceSize map_offset = placed ? offset : 0;
+   VkDeviceSize map_size = placed ? size : pan_kmod_bo_size(mem->bo);
+   if (map_size != (size_t)map_size) {
+      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "mapping size 0x%" PRIx64
+                          " does not fit in %u bits",
+                          map_size, (unsigned)(sizeof(size_t) * 8));
+   }
+
    void *host_addr = NULL;
    int map_flags = MAP_SHARED;
 
-   if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
+   if (placed) {
       const VkMemoryMapPlacedInfoEXT *placed_info = vk_find_struct_const(
          pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT);
-      assert(placed_info != NULL);
-      assert(offset == 0 && size == mem->bo->size);
+      if (!placed_info || !placed_info->pPlacedAddress)
+         return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                             "Placed map requires a valid target address.");
+      const struct panvk_physical_device *pdev =
+         to_panvk_physical_device(device->vk.physical);
+      if ((map_offset || map_size != pan_kmod_bo_size(mem->bo)) &&
+          !pdev->kmod.dev->ops->bo_mmap_range_supported)
+         return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                             "The kernel backend cannot map BO subranges.");
       host_addr = placed_info->pPlacedAddress;
       map_flags |= MAP_FIXED;
    }
 
-   void *addr =
-      pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, map_flags, host_addr);
+   void *addr = pan_kmod_bo_mmap(mem->bo, map_offset, map_size,
+                                 PROT_READ | PROT_WRITE, map_flags, host_addr);
    if (addr == MAP_FAILED)
       return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                           "Memory object couldn't be mapped.");
 
    assert(!host_addr || addr == host_addr);
    mem->addr.host = addr;
-   *ppData = (char *)addr + offset;
+   mem->addr.host_map_offset = map_offset;
+   mem->addr.host_map_size = map_size;
+   *ppData = placed ? addr : (char *)addr + offset;
 
    return VK_SUCCESS;
 }
@@ -367,19 +388,27 @@ panvk_UnmapMemory2KHR(VkDevice _device,
    VK_FROM_HANDLE(panvk_device, device, _device);
    VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
 
+   if (!mem)
+      return VK_SUCCESS;
+   if (!mem->addr.host)
+      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                          "Memory object is not mapped.");
+
    if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
       void *reserved =
-         os_mmap(mem->addr.host, pan_kmod_bo_size(mem->bo), PROT_NONE,
+         os_mmap(mem->addr.host, mem->addr.host_map_size, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
       if (reserved == MAP_FAILED)
          return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
                              "Failed to reserve VA on unmap.");
    } else {
-      ASSERTED int ret = os_munmap(mem->addr.host, pan_kmod_bo_size(mem->bo));
+      ASSERTED int ret = os_munmap(mem->addr.host, mem->addr.host_map_size);
       assert(!ret);
    }
 
    mem->addr.host = NULL;
+   mem->addr.host_map_offset = 0;
+   mem->addr.host_map_size = 0;
 
    return VK_SUCCESS;
 }
@@ -395,10 +424,22 @@ sync_memory_ranges(struct panvk_device *device, uint32_t memoryRangeCount,
          continue;
 
       VK_FROM_HANDLE(panvk_device_memory, memory, r->memory);
+      const VkDeviceSize size =
+         vk_device_memory_range(&memory->vk, r->offset, r->size);
+      if (!memory->addr.host ||
+          r->offset < memory->addr.host_map_offset ||
+          r->offset - memory->addr.host_map_offset >
+             memory->addr.host_map_size ||
+          size > memory->addr.host_map_size -
+                    (r->offset - memory->addr.host_map_offset))
+         return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+                             "Mapped range is outside the active host map.");
 
       pan_kmod_queue_bo_map_sync(
-         memory->bo, r->offset, (char *)memory->addr.host + r->offset,
-         vk_device_memory_range(&memory->vk, r->offset, r->size), type);
+         memory->bo, r->offset,
+         (char *)memory->addr.host +
+            (r->offset - memory->addr.host_map_offset),
+         size, type);
    }
 
    return VK_SUCCESS;

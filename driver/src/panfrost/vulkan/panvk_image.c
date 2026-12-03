@@ -698,19 +698,29 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
          &plane->plane.layout.slices[0];
       uint64_t state_offset = offset + slice->crc.header_offset_B;
 
-      bool temporary_map = mem->addr.host == NULL;
+      size_t crc_size = PAN_CRC_HEADER_SIZE_B + slice->crc.size_B;
+      bool mapped_range_contains_crc =
+         mem->addr.host && state_offset >= mem->addr.host_map_offset &&
+         state_offset - mem->addr.host_map_offset <=
+            mem->addr.host_map_size &&
+         crc_size <= mem->addr.host_map_size -
+                        (state_offset - mem->addr.host_map_offset);
+      bool temporary_map = !mapped_range_contains_crc;
       uint8_t *cpu_map = temporary_map
-                            ? pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE,
+                            ? pan_kmod_bo_mmap(mem->bo, 0,
+                                               pan_kmod_bo_size(mem->bo),
+                                               PROT_READ | PROT_WRITE,
                                                MAP_SHARED, NULL)
-                            : mem->addr.host;
+                            : (uint8_t *)mem->addr.host +
+                                 state_offset - mem->addr.host_map_offset;
       if (cpu_map == 0 || cpu_map == MAP_FAILED) {
          plane->image.props.crc = false;
          return;
       }
 
-      size_t crc_size = PAN_CRC_HEADER_SIZE_B + slice->crc.size_B;
-      memset(cpu_map + state_offset, 0, crc_size);
-      pan_kmod_queue_bo_map_sync(mem->bo, state_offset, cpu_map + state_offset,
+      uint8_t *crc_ptr = temporary_map ? cpu_map + state_offset : cpu_map;
+      memset(crc_ptr, 0, crc_size);
+      pan_kmod_queue_bo_map_sync(mem->bo, state_offset, crc_ptr,
                                  crc_size, PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
 
       if (temporary_map) {

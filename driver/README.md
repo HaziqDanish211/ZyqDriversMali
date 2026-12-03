@@ -37,6 +37,7 @@ MediaTek), and a tester's G615 phone.
 - A disk shader cache, kept next to the driver (or in `$TMPDIR`), so pipelines are compiled once.
 - Presentation through Android's gralloc and hardware buffers shared with other apps, including
   MediaTek's AFBC-compressed ones (see [Gralloc](#gralloc)).
+- `VK_EXT_map_memory_placed`, including placed subranges on kbase and range-capable DRM backends.
 
 Not done yet: sparse resources (kbase cannot remap GPU pages, so Direct3D 12 stops at feature level
 11_1), and mesh shaders (no Bifrost or Valhall GPU has them in hardware).

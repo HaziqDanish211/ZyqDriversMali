@@ -13,6 +13,10 @@ Its PanVK/kbase implementation already targets Mali-G57. Upstream code and
 third-party notices remain in `driver/`; see `driver/LICENSE`, `driver/LICENSES/`
 and `driver/THIRD_PARTY_NOTICES.md`.
 
+The Android package metadata identifies this distribution as **Ziquや**. Upstream
+copyright and licensing notices are retained; project modifications and packaging
+are maintained by HaziqDanish211 (Ziquや).
+
 ## Related projects
 
 - [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)
@@ -44,14 +48,14 @@ NDK and the host LLVM/Mesa tools listed upstream.
 
 ## Current build
 
-The first build completed successfully as a 64-bit ARM Android package for
+The latest build completed successfully as a 64-bit ARM Android package for
 Vulkan 1.3.363 (minimum Android API 31):
 
 - [PanVK package](driver/dist/mali-panvk-27.0.0-devel.zip)
-- SHA-256: `56fe524f703d02ecb61371b8a481f75c5fe7fe5c14df31f0d2642cd1b6c8cca0`
+- SHA-256: `8f59027fc3ad9f95c10175bd4ee5ee804017d7e9503070752e281373465fdb46`
 
-This is the upstream generic PanVK/kbase build, not a device-tuned A07 driver.
-Its archive includes the upstream metadata and notices.
+The package uses Ziquや metadata and includes placed subrange mapping support.
+It is a generic PanVK/kbase build, not a device-tuned A07 driver.
 
 ## Device status
 
@@ -61,3 +65,9 @@ interface, gralloc behavior and the chosen app's custom-driver loader must be
 verified on the target phone before claiming compatibility. Emulator support
 and game performance are app- and game-specific. This environment has no A07
 device attached, so on-device tests have not been run.
+
+The driver implements placed subrange mappings for kbase-backed memory and
+advertises `memoryMapRangePlaced` only on backends with range-mmap support. This
+addresses the reported missing capability, but does not establish that it caused
+the black screen; that still needs testing on the target phone with the specific
+emulator/game.

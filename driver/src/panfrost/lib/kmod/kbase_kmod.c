@@ -736,13 +736,20 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 }
 
 static void *
-kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
+kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset, uint64_t size,
+                   int prot, int flags, void *host_addr)
 {
    /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
     * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
-    * second CPU view of the same memory. */
-   const off_t offset = container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
-   return os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, offset);
+    * second CPU view of the same memory. Adding bo_offset selects a subrange of that region. */
+   const uint64_t gpu_va =
+      container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+   if (gpu_va > INT64_MAX || bo_offset > (uint64_t)INT64_MAX - gpu_va) {
+      errno = EOVERFLOW;
+      return MAP_FAILED;
+   }
+   return os_mmap(host_addr, size, prot, flags, bo->dev->fd,
+                  (off_t)(gpu_va + bo_offset));
 }
 
 static int
@@ -2977,6 +2984,7 @@ const struct pan_kmod_ops kbase_kmod_ops = {
    .bo_free = kbase_kmod_bo_free,
    .bo_import = kbase_kmod_bo_import,
    .bo_export = kbase_kmod_bo_export,
+   .bo_mmap_range_supported = true,
    .bo_mmap = kbase_kmod_bo_mmap,
    .bo_wait = kbase_kmod_bo_wait,
    .vm_create = kbase_kmod_vm_create,
