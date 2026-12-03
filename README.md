@@ -1,7 +1,7 @@
 # ZyqDriversMali
 
-Experimental, non-root-loadable Vulkan driver work for the Samsung Galaxy A07 5G
-(Dimensity 6300, Mali-G57 MC2). “Non-root” means an application with a custom
+Experimental Vulkan driver work targeting Mali-G57 MC2 GPUs, including the
+Dimensity 6300 platform. “Non-root” means an application with a custom
 Vulkan-driver loader can load the package; it does not replace Android's system
 driver or make the driver available to every app.
 
@@ -55,19 +55,18 @@ Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 - SHA-256: `3154984e143983cd43efd7a240f56c016edfc7dbeed8430df42e1ce59f853abe`
 
 The package uses Ziquや metadata and includes placed subrange mapping support.
-It is a generic PanVK/kbase build, not a device-tuned A07 driver.
+It is a generic PanVK/kbase build, not a device-tuned build.
 
-## Device status
+## Testing status
 
-The imported source reports tests on other Mali-G57 devices, not this Samsung
-model. No A07 5G build has been tested on-device yet. The kernel's `mali_kbase`
-interface, gralloc behavior and the chosen app's custom-driver loader must be
-verified on the target phone before claiming compatibility. Emulator support
-and game performance are app- and game-specific. This environment has no A07
-device attached, so on-device tests have not been run.
+This project build has not been tested on any physical device. Compatibility
+with the target device's `mali_kbase` interface, gralloc behavior and custom
+driver loader still needs verification before compatibility can be claimed.
+Emulator support and game performance are app- and game-specific.
 
 Peanuts Native's readiness report confirms the placed-map extension is advertised,
 but its guest-buffer remap test failed with `-5` (`EIO`). Imported kbase buffers
 now use their retained dma-buf fd for offset mappings instead of kbase's UMM mmap
 offset, which some kernels reject. The Android build succeeds, but this remap fix
-still needs validation on the phone; the black-screen cause is not yet confirmed.
+still needs validation on a physical device; the black-screen cause is not yet
+confirmed.
