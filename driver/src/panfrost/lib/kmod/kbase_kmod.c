@@ -301,6 +301,7 @@ struct kbase_kmod_bo {
    /* The mapping that FIXES gpu_va for an ordinary (SAME_VA) allocation, and whose lifetime is
     * the allocation's. NULL for an executable one, whose address comes from the kernel. */
    void *anchor;
+   int import_fd;
    bool exec;
 };
 
@@ -654,6 +655,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
    if (!bo)
       return NULL;
+   bo->import_fd = -1;
 
    const uint64_t pages = DIV_ROUND_UP(size, 4096);
    union kbase_ioctl_mem_alloc req = {
@@ -717,6 +719,17 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
 }
 
 static void
+kbase_kmod_bo_close_import_fd(struct kbase_kmod_bo *bo)
+{
+   if (bo->import_fd < 0)
+      return;
+
+   if (close(bo->import_fd))
+      mesa_loge("kbase: closing imported dma-buf fd failed (err=%d)", errno);
+   bo->import_fd = -1;
+}
+
+static void
 kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
@@ -732,6 +745,8 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 
    }
 
+   kbase_kmod_bo_close_import_fd(kbase_bo);
+
    pan_kmod_dev_free(bo->dev, kbase_bo);
 }
 
@@ -739,11 +754,23 @@ static void *
 kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset, uint64_t size,
                    int prot, int flags, void *host_addr)
 {
+   struct kbase_kmod_bo *kbase_bo = container_of(bo, struct kbase_kmod_bo, base);
+
+   /* Imported UMM regions reject non-zero kbase mmap offsets on some kernels. Keep the dma-buf
+    * fd so placed range mappings can use the importer's standard mmap offset instead. */
+   if (kbase_bo->import_fd >= 0) {
+      if (bo_offset > INT64_MAX) {
+         errno = EOVERFLOW;
+         return MAP_FAILED;
+      }
+      return os_mmap(host_addr, size, prot, flags, kbase_bo->import_fd,
+                     (off_t)bo_offset);
+   }
+
    /* Both zones map at offset = the BO's GPU VA. For an exec BO that is the address the kernel
     * returned; for an ordinary one it is the anchor's address, and mapping it again yields a
     * second CPU view of the same memory. Adding bo_offset selects a subrange of that region. */
-   const uint64_t gpu_va =
-      container_of(bo, struct kbase_kmod_bo, base)->gpu_va;
+   const uint64_t gpu_va = kbase_bo->gpu_va;
    if (gpu_va > INT64_MAX || bo_offset > (uint64_t)INT64_MAX - gpu_va) {
       errno = EOVERFLOW;
       return MAP_FAILED;
@@ -787,6 +814,12 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    struct kbase_kmod_bo *bo = pan_kmod_dev_alloc(dev, sizeof(*bo));
    if (!bo)
       return NULL;
+   bo->import_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+   if (bo->import_fd < 0) {
+      mesa_loge("kbase: duplicating imported dma-buf fd %d failed (err=%d)", fd, errno);
+      pan_kmod_dev_free(dev, bo);
+      return NULL;
+   }
 
    /* CPU and GPU read/write, SAME_VA. Not COHERENT_LOCAL: that is a property of memory kbase
     * allocates, and an import is the exporter's. */
@@ -806,6 +839,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    }
    if (ret) {
       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
+      kbase_kmod_bo_close_import_fd(bo);
       pan_kmod_dev_free(dev, bo);
       return NULL;
    }
@@ -815,6 +849,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
       mesa_loge("kbase: MEM_IMPORT returned flags 0x%" PRIx64 ", %" PRIu64 " pages for %" PRIu64
                 " bytes; only a SAME_VA import is handled",
                 (uint64_t)req.out.flags, pages, size);
+      kbase_kmod_bo_close_import_fd(bo);
       pan_kmod_dev_free(dev, bo);
       return NULL;
    }
@@ -824,6 +859,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
    if (anchor == MAP_FAILED) {
       mesa_loge("kbase: could not map the imported cookie 0x%" PRIx64 " (err=%d)",
                 (uint64_t)req.out.gpu_va, errno);
+      kbase_kmod_bo_close_import_fd(bo);
       pan_kmod_dev_free(dev, bo);
       return NULL;
    }

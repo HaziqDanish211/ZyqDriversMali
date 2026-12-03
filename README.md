@@ -52,7 +52,7 @@ The latest build completed successfully as a 64-bit ARM Android package for
 Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
 - [PanVK package](driver/dist/mali-panvk-27.0.0-devel.zip)
-- SHA-256: `e5b8ed1d66af7c05eef22a8ecf9f9fd11d6a7801d7fe00ad9009247b6b34cb36`
+- SHA-256: `3154984e143983cd43efd7a240f56c016edfc7dbeed8430df42e1ce59f853abe`
 
 The package uses Ziquや metadata and includes placed subrange mapping support.
 It is a generic PanVK/kbase build, not a device-tuned A07 driver.
@@ -66,8 +66,8 @@ verified on the target phone before claiming compatibility. Emulator support
 and game performance are app- and game-specific. This environment has no A07
 device attached, so on-device tests have not been run.
 
-The driver implements placed subrange mappings for kbase-backed memory and
-advertises `memoryMapRangePlaced` only on backends with range-mmap support. This
-addresses the reported missing capability, but does not establish that it caused
-the black screen; that still needs testing on the target phone with the specific
-emulator/game.
+Peanuts Native's readiness report confirms the placed-map extension is advertised,
+but its guest-buffer remap test failed with `-5` (`EIO`). Imported kbase buffers
+now use their retained dma-buf fd for offset mappings instead of kbase's UMM mmap
+offset, which some kernels reject. The Android build succeeds, but this remap fix
+still needs validation on the phone; the black-screen cause is not yet confirmed.
