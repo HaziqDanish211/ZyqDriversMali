@@ -70,4 +70,7 @@ struct panvk_cmd_meta_graphics_save_ctx {
 void panvk_per_arch(cmd_meta_resolve_attachments)(
    struct panvk_cmd_buffer *cmdbuf);
 
+void panvk_per_arch(cmd_bc_decode_zero_initialized)(
+   struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *dep_info);
+
 #endif

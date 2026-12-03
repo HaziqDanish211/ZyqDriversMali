@@ -14,6 +14,24 @@ zlib 1.3.1 (Zlib), both linked into the driver, and Expat 2.5.0 (MIT), which is 
 notices for everything compiled into the driver are in `android/NOTICE.txt`, which the
 package includes.
 
+## Related PanVK/kbase projects
+
+These are references, not additional source trees included in this build:
+
+- [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)
+  publishes a Mesa 26.3.0-devel-based patch stack. This repository's Mesa 27.0.0-devel
+  source is a separate base; its patch stack has not been applied wholesale. The
+  barrier-triggered decode of emulated BC images leaving the zero-initialized layout
+  was adapted to this tree's existing transcoder from
+  [jm-v9/031](https://github.com/zenithblue-oss/panvk-kbase-android/blob/cf70e02b918e1864cbcd746a7fefa57b96c673ce/patches/jm-v9/031-v9-jm-bc-emulation-decode-zero-initialized-images.patch)
+  and
+  [csf-v11/040](https://github.com/zenithblue-oss/panvk-kbase-android/blob/cf70e02b918e1864cbcd746a7fefa57b96c673ce/patches/csf-v11/040-bc-zero-initialized-decode.patch).
+  The upstream JM patch says build-only/not device-tested; the CSF patch reports
+  testing on Mali-G615. This port has been build-checked only, not device-tested.
+- [faux123/panvk-faux123-driver-rg556](https://github.com/faux123/panvk-faux123-driver-rg556)
+  documents a Mali-G57 driver build whose companion source repository is private.
+  No faux123 source or binary is included here.
+
 ## Apache-2.0
 
 Text: `LICENSES/Apache-2.0.txt`

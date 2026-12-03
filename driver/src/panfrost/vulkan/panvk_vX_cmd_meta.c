@@ -632,6 +632,45 @@ bc_emu_transcode(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img,
    bc_emu_barrier(cmdbuf);
 }
 
+void
+panvk_per_arch(cmd_bc_decode_zero_initialized)(
+   struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *dep_info)
+{
+   struct panvk_physical_device *pdev =
+      to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+
+   for (uint32_t i = 0; i < dep_info->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *barrier = &dep_info->pImageMemoryBarriers[i];
+      if (barrier->oldLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          barrier->newLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+         continue;
+
+      VK_FROM_HANDLE(panvk_image, img, barrier->image);
+      if (!panvk_bc_emu_format(pdev, img->vk.format))
+         continue;
+
+      const uint32_t level_count =
+         vk_image_subresource_level_count(&img->vk, &barrier->subresourceRange);
+      const uint32_t layer_count =
+         vk_image_subresource_layer_count(&img->vk, &barrier->subresourceRange);
+
+      for (uint32_t l = 0; l < level_count; l++) {
+         const uint32_t level = barrier->subresourceRange.baseMipLevel + l;
+         const struct bc_emu_region region = {
+            .sub = {
+               .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+               .mipLevel = level,
+               .baseArrayLayer = barrier->subresourceRange.baseArrayLayer,
+               .layerCount = layer_count,
+            },
+            .offset = {0, 0, 0},
+            .extent = vk_image_mip_level_extent(&img->vk, level),
+         };
+         bc_emu_transcode(cmdbuf, img, &region, 1);
+      }
+   }
+}
+
 /* Every mip level, layer and slice of a linear image, from what its plane 0 holds now. */
 static void
 bc_emu_refresh_image(struct panvk_cmd_buffer *cmdbuf, struct panvk_image *img)
