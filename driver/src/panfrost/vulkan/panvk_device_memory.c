@@ -55,7 +55,7 @@ panvk_AllocateMemory(VkDevice _device,
                      const VkAllocationCallbacks *pAllocator,
                      VkDeviceMemory *pMem)
 {
-   if (panvk_android_is_ahb_memory(pAllocateInfo)) {
+   if (panvk_android_needs_ahb_memory(_device, pAllocateInfo)) {
       return panvk_android_allocate_ahb_memory(_device, pAllocateInfo,
                                                pAllocator, pMem);
    }
@@ -483,6 +483,13 @@ panvk_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
    assert(
       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+
+   if (!(memory->vk.export_handle_types & pGetFdInfo->handleType))
+      return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+   if (memory->vk.ahardware_buffer)
+      return panvk_android_get_ahb_memory_fd(
+         _device, memory->vk.ahardware_buffer, pFd);
 
    int prime_fd = pan_kmod_bo_export(memory->bo);
    if (prime_fd < 0)

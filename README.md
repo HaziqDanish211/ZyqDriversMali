@@ -33,6 +33,26 @@ are maintained by HaziqDanish211 (Ziquや).
   describes the build source and patch companion as private, so no faux123
   source code is included here.
 
+## Community references
+
+The following links were shared as research and compatibility references. They
+are not project dependencies, and their driver binaries or source changes are
+not included in this repository:
+
+- [FristOneRR/FristOneRR-Panvk-Driver](https://github.com/FristOneRR/FristOneRR-Panvk-Driver)
+  is a third-party driver release reference; this project builds and packages
+  its own PanVK driver.
+- [FristOneRR-Admin/FristOneRR-Panvk-Source](https://github.com/FristOneRR-Admin/FristOneRR-Panvk-Source)
+  was reviewed for its PanVK/kbase and dma-buf approach. Its implementation
+  has not been copied into this project.
+- [igawa6/peanuts-native](https://github.com/igawa6/peanuts-native) and
+  [Elphari97/peanuts-native-mali](https://github.com/Elphari97/peanuts-native-mali)
+  are Peanuts Native probe and compatibility references. The Mali fork includes
+  additional staging/shadow-buffer work; neither repository is part of this
+  driver's source.
+- [Mesa Panfrost documentation](https://docs.mesa3d.org/drivers/panfrost.html)
+  is the upstream reference for Panfrost/PanVK status and support limitations.
+
 ## Build
 
 Follow the host dependency instructions in [`driver/README.md`](driver/README.md),
@@ -64,9 +84,11 @@ with the target device's `mali_kbase` interface, gralloc behavior and custom
 driver loader still needs verification before compatibility can be claimed.
 Emulator support and game performance are app- and game-specific.
 
-Peanuts Native's readiness report confirms the placed-map extension is advertised,
-but its guest-buffer remap test failed with `-5` (`EIO`). Imported kbase buffers
-now use their retained dma-buf fd for offset mappings instead of kbase's UMM mmap
-offset, which some kernels reject. The Android build succeeds, but this remap fix
-still needs validation on a physical device; the black-screen cause is not yet
-confirmed.
+Peanuts Native is **not fixed yet**. The latest supplied readiness report showed
+the placed-map extension, but the guest-buffer remap probe failed with
+`VK_ERROR_MEMORY_MAP_FAILED` (`-5`; this is a Vulkan result, not errno `EIO`).
+An experimental AHardwareBuffer/dma-buf path has been added and Android builds
+successfully, but it has not passed Peanuts Native's readiness probe on a
+physical device. The issue remains unresolved, and the cause of the reported
+black screen is not confirmed. Do not treat this build as Peanuts Native
+compatible until device testing demonstrates otherwise.

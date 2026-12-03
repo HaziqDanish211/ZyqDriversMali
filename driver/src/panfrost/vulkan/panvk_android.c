@@ -26,6 +26,8 @@
 #include "vk_device_memory.h"
 #include "vk_util.h"
 
+static bool panvk_android_is_kbase(VkDevice device);
+
 bool
 panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
 {
@@ -334,9 +336,17 @@ panvk_android_import_ahb_memory(VkDevice device,
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
       .fd = dup_fd,
    };
+   const VkMemoryAllocateFlagsInfo *flags_info = vk_find_struct_const(
+      pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
+   const VkMemoryAllocateFlagsInfo local_flags_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .pNext = &fd_info,
+      .flags = flags_info ? flags_info->flags : 0,
+      .deviceMask = flags_info ? flags_info->deviceMask : 0,
+   };
    const VkMemoryAllocateInfo alloc_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = &fd_info,
+      .pNext = flags_info ? (const void *)&local_flags_info : &fd_info,
       .allocationSize = mem_reqs.size,
       .memoryTypeIndex = mem_type_index,
    };
@@ -349,15 +359,57 @@ panvk_android_import_ahb_memory(VkDevice device,
 }
 
 bool
-panvk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo)
+panvk_android_needs_ahb_memory(VkDevice device,
+                               const VkMemoryAllocateInfo *pAllocateInfo)
 {
+   const VkImportMemoryFdInfoKHR *fd_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   const VkMemoryAllocateFlagsInfo *flags_info = vk_find_struct_const(
+      pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
+   const VkMemoryDedicatedAllocateInfo *dedicated_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   const bool imports_fd = fd_info && fd_info->handleType;
+
+   /* Use an fd-backed BO for guest-style BDA memory so kbase can remap it at a
+    * caller-selected address through the dma-buf rather than its native mmap. */
+   if (!imports_fd && panvk_android_is_kbase(device) &&
+       flags_info &&
+       (flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) &&
+       (!dedicated_info || dedicated_info->image == VK_NULL_HANDLE) &&
+       !vk_find_struct_const(pAllocateInfo->pNext,
+                             MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO) &&
+       pAllocateInfo->allocationSize <= UINT32_MAX) {
+      VK_FROM_HANDLE(panvk_device, panvk_dev, device);
+      const struct panvk_physical_device *pdev =
+         to_panvk_physical_device(panvk_dev->vk.physical);
+      const VkMemoryType *type =
+         &pdev->memory.types[pAllocateInfo->memoryTypeIndex];
+
+      if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+         return true;
+   }
+
    vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
       switch (sType) {
       case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
          return true;
-      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
-         return ((const VkExportMemoryAllocateInfo *)ext)->handleTypes ==
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
+      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: {
+         const VkExportMemoryAllocateInfo *export_info = ext;
+         if (export_info->handleTypes ==
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)
+            return true;
+
+         const VkExternalMemoryHandleTypeFlags fd_handle_types =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+         /* kbase BOs have no export ioctl; use AHardwareBuffer's dma-buf for aliases. */
+         if (!imports_fd && panvk_android_is_kbase(device) &&
+             (!dedicated_info || dedicated_info->image == VK_NULL_HANDLE) &&
+             export_info->handleTypes != 0 &&
+             !(export_info->handleTypes & ~fd_handle_types))
+            return true;
+         break;
+      }
       default:
          break;
       }
@@ -381,6 +433,13 @@ panvk_android_allocate_ahb_memory(VkDevice device,
       ahb = ahb_info->buffer;
       AHardwareBuffer_acquire(ahb);
    } else {
+      const VkMemoryDedicatedAllocateInfo *dedicated_info =
+         vk_find_struct_const(pAllocateInfo->pNext,
+                              MEMORY_DEDICATED_ALLOCATE_INFO);
+      if ((!dedicated_info || dedicated_info->image == VK_NULL_HANDLE) &&
+          pAllocateInfo->allocationSize > UINT32_MAX)
+         return panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
       ahb = vk_alloc_ahardware_buffer(pAllocateInfo);
       if (!ahb)
          return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -396,8 +455,40 @@ panvk_android_allocate_ahb_memory(VkDevice device,
    VK_FROM_HANDLE(vk_device_memory, mem, *pMemory);
    assert(!mem->ahardware_buffer);
    mem->ahardware_buffer = ahb;
+   const VkExportMemoryAllocateInfo *export_info =
+      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+   if (export_info)
+      mem->export_handle_types = export_info->handleTypes;
 
    return VK_SUCCESS;
+}
+
+VkResult
+panvk_android_get_ahb_memory_fd(VkDevice device, struct AHardwareBuffer *ahb,
+                                int *fd)
+{
+#if ANDROID_API_LEVEL >= 26
+   int ahb_fd = vk_android_ahb_dma_buf_fd(ahb);
+   if (ahb_fd < 0)
+      return panvk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                          "AHardwareBuffer has no dma-buf fd");
+
+   int dup_fd = os_dupfd_cloexec(ahb_fd);
+   if (dup_fd < 0) {
+      VkResult error = errno == EMFILE || errno == ENFILE
+                          ? VK_ERROR_TOO_MANY_OBJECTS
+                          : VK_ERROR_OUT_OF_HOST_MEMORY;
+      return panvk_errorf(device, error,
+                          "failed to duplicate AHardwareBuffer dma-buf fd "
+                          "(errno %d)",
+                          errno);
+   }
+
+   *fd = dup_fd;
+   return VK_SUCCESS;
+#else
+   return panvk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+#endif
 }
 
 /*
