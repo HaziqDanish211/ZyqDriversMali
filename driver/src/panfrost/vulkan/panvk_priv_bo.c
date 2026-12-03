@@ -17,14 +17,19 @@
 
 #include "genxml/decode.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "util/detect_os.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
+#include "util/u_android_app_dir.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
 
@@ -277,10 +282,12 @@ panvk_priv_bo_unref(struct panvk_priv_bo *priv_bo)
  *
  * logd is stopped on some phones and games run in a Wine prefix, so the
  * report goes to a file: PANVK_MEM_LOG=<path> (appended; a "%p" in the path
- * becomes the pid), else MESA_LOG (mesa_logi, so MESA_LOG_FILE also works).
- * PANVK_DEBUG=mem without PANVK_MEM_LOG logs through mesa_logi. One line at
- * most every PANVK_MEM_LOG_MS (default 10000) ms, from the queue submit
- * path, and one at queue destroy. Fields are MiB unless noted.
+ * becomes the pid). On Android, the default is
+ * Download/logdriverszyq/panvk_memtrack_<app>_<time>.txt; if that is not
+ * writable, the report falls back to MESA_LOG (mesa_logi, so MESA_LOG_FILE
+ * also works). One line at most every PANVK_MEM_LOG_MS (default 30000) ms,
+ * from the queue submit path, and one at queue destroy. Fields are MiB unless
+ * noted.
  */
 static const struct debug_control panvk_mem_debug_options[] = {
    {"mem", 1},
@@ -301,20 +308,69 @@ panvk_mem_report_enabled(void)
       on = (parse_debug_string(os_get_option("PANVK_DEBUG"),
                                panvk_mem_debug_options) & 1) ||
            os_get_option("PANVK_MEM_LOG");
+#if DETECT_OS_ANDROID
+      on = true;
+#endif
       p_atomic_set(&panvk_mem_report_on, on);
    }
    return on;
 }
+
+#if DETECT_OS_ANDROID
+static const char *
+panvk_android_mem_report_path(char *buf, size_t size)
+{
+   char app[256], dir[1024], timestamp[32];
+   if (!u_android_app_package_name(app, sizeof(app))) {
+      mesa_logw("panvk: cannot determine Android app name for memory log");
+      return NULL;
+   }
+
+   if (!u_android_app_log_dir(dir, sizeof(dir))) {
+      mesa_logw("panvk: cannot create Android memory log directory: %s",
+                strerror(errno));
+      return NULL;
+   }
+
+   time_t now = time(NULL);
+   struct tm local_time;
+   if (!localtime_r(&now, &local_time) ||
+       !strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", &local_time)) {
+      mesa_logw("panvk: cannot create timestamp for Android memory log");
+      return NULL;
+   }
+
+   int n =
+      snprintf(buf, size, "%s/panvk_memtrack_%s_%s.txt", dir, app, timestamp);
+   if (n < 0 || (size_t)n >= size) {
+      mesa_logw("panvk: Android memory log file path is too long");
+      return NULL;
+   }
+
+   return buf;
+}
+#endif
 
 static FILE *
 panvk_mem_report_file(void)
 {
    static bool tried;
    const char *path = os_get_option("PANVK_MEM_LOG");
+#if DETECT_OS_ANDROID
+   char android_path[1024];
+#endif
 
-   if (tried || !path || !path[0])
+   if (tried)
       return panvk_mem_report_fp;
    tried = true;
+
+#if DETECT_OS_ANDROID
+   if (!path || !path[0])
+      path = panvk_android_mem_report_path(android_path,
+                                           sizeof(android_path));
+#endif
+   if (!path || !path[0])
+      return panvk_mem_report_fp;
 
    char buf[1024];
    const char *p = strstr(path, "%p");
@@ -325,7 +381,8 @@ panvk_mem_report_file(void)
    }
    panvk_mem_report_fp = fopen(path, "a");
    if (!panvk_mem_report_fp)
-      mesa_logw("panvk: PANVK_MEM_LOG=%s: cannot open, using mesa_log", path);
+      mesa_logw("panvk: cannot open memory log %s: %s; using mesa_log", path,
+                strerror(errno));
    else
       setvbuf(panvk_mem_report_fp, NULL, _IOLBF, 0);
    return panvk_mem_report_fp;
@@ -370,7 +427,7 @@ panvk_mem_report(struct panvk_device *dev, bool final)
    const uint64_t now = os_time_get_nano();
    static int64_t interval_ms = -1;
    if (interval_ms < 0)
-      interval_ms = MAX2(debug_get_num_option("PANVK_MEM_LOG_MS", 10000), 100);
+      interval_ms = MAX2(debug_get_num_option("PANVK_MEM_LOG_MS", 30000), 100);
 
    if (!final) {
       uint64_t last = p_atomic_read_relaxed(&panvk_mem_report_last_ns);

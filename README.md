@@ -129,6 +129,19 @@ That alpha5 package uses the previous Mesa 27 source and is not the output of
 the rc4 build pipeline above. The new rc4 package remains experimental and has
 not been released.
 
+## Runtime diagnostics
+
+On Android, PanVK writes a GPU memory summary every 30 seconds to
+`Download/logdriverszyq/panvk_memtrack_<app>_<time>.txt`. Android scoped-storage
+permissions may prevent direct access to `Download`; in that case, the report
+falls back to Mesa logging. Mesa diagnostic messages are also written by
+default to `Download/logdriverszyq/mesa_log_<app>_<time>.txt` while remaining
+available in Android logcat. If storage access is denied, Mesa logging falls
+back to logcat. Set `PANVK_MEM_LOG` to override the memory-report path;
+`MESA_LOG_FILE`, `MESA_LOG_FILE_AUTO`, or `MESA_LOG` can override the default
+diagnostic-file behavior. Reports are emitted while queue submissions are
+active, with a final memory summary when the queue is destroyed.
+
 ## Testing status
 
 This project build has not been tested on any physical device. Compatibility

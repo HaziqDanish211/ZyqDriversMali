@@ -21,14 +21,17 @@
  * IN THE SOFTWARE.
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "c11/threads.h"
 #include "util/detect_os.h"
 #include "util/log.h"
 #include "util/ralloc.h"
+#include "util/u_android_app_dir.h"
 #include "util/u_debug.h"
 
 #if DETECT_OS_POSIX
@@ -110,6 +113,55 @@ static const struct debug_named_value log_prefix_options[] = {
    DEBUG_NAMED_VALUE_END
 };
 
+#if DETECT_OS_ANDROID
+static FILE *
+mesa_log_open_default_android_file(void)
+{
+   char app[256], dir[1024], path[1536], timestamp[32];
+   if (!u_android_app_package_name(app, sizeof(app))) {
+      __android_log_print(ANDROID_LOG_WARN, "MESA",
+                          "Cannot determine app name for driver log file");
+      return NULL;
+   }
+   if (!u_android_app_log_dir(dir, sizeof(dir))) {
+      __android_log_print(ANDROID_LOG_WARN, "MESA",
+                          "Cannot create driver log directory: %s",
+                          strerror(errno));
+      return NULL;
+   }
+
+   time_t now = time(NULL);
+   struct tm local_time;
+   if (!localtime_r(&now, &local_time) ||
+       !strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S",
+                 &local_time)) {
+      __android_log_print(ANDROID_LOG_WARN, "MESA",
+                          "Cannot create timestamp for driver log file");
+      return NULL;
+   }
+
+   int n = snprintf(path, sizeof(path), "%s/mesa_log_%s_%s.txt", dir, app,
+                    timestamp);
+   if (n < 0 || (size_t)n >= sizeof(path)) {
+      __android_log_print(ANDROID_LOG_WARN, "MESA",
+                          "Driver log file path is too long");
+      return NULL;
+   }
+
+   FILE *fp = fopen(path, "a");
+   if (!fp) {
+      __android_log_print(ANDROID_LOG_WARN, "MESA",
+                          "Cannot open driver log file %s: %s", path,
+                          strerror(errno));
+      return NULL;
+   }
+
+   setvbuf(fp, NULL, _IOLBF, 0);
+   fprintf(fp, "# Mesa driver log for %s, started %s\n", app, timestamp);
+   return fp;
+}
+#endif
+
 static void
 mesa_log_init_once(void)
 {
@@ -160,6 +212,12 @@ mesa_log_init_once(void)
          if (log_file)
             fp = fopen(log_file, "w");
       }
+
+#if DETECT_OS_ANDROID
+      if (!fp && !os_get_option("MESA_LOG_FILE_AUTO") &&
+          !os_get_option("MESA_LOG_FILE") && !os_get_option("MESA_LOG"))
+         fp = mesa_log_open_default_android_file();
+#endif
 
       if (fp) {
          mesa_log_file = fp;

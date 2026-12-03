@@ -109,7 +109,7 @@ VkResult panvk_priv_bo_create_pool(struct panvk_pool *pool, uint64_t size,
                                    struct panvk_priv_bo **out);
 
 /* csf-v11 223: PANVK_DEBUG=mem / PANVK_MEM_LOG. Writes one summary line at
- * most every PANVK_MEM_LOG_MS (default 10000) ms; final forces a line. */
+ * most every PANVK_MEM_LOG_MS (default 30000) ms; final forces a line. */
 bool panvk_mem_report_enabled(void);
 void panvk_mem_report(struct panvk_device *dev, bool final);
 

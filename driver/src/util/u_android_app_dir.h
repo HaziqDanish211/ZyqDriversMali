@@ -125,8 +125,10 @@ u_android_package_from_path(const char *path, char *pkg, size_t size)
 
 #if defined(__ANDROID__) || defined(U_ANDROID_APP_DIR_TEST)
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifndef U_ANDROID_APP_DIR_ROOT
@@ -193,6 +195,59 @@ u_android_app_cache_dir(char *buf, size_t size)
          return buf;
    }
    return NULL;
+}
+
+/* Resolve the Android app package name through its writable cache path. */
+static inline bool
+u_android_app_package_name(char *buf, size_t size)
+{
+   char cache_dir[512];
+
+   return u_android_app_cache_dir(cache_dir, sizeof(cache_dir)) &&
+          u_android_package_from_path(cache_dir, buf, size);
+}
+
+/* Create the shared Download/logdriverszyq directory, or leave errno set. */
+static inline bool
+u_android_app_log_dir(char *buf, size_t size)
+{
+   const char *external_storage = getenv("EXTERNAL_STORAGE");
+   if (!external_storage || !external_storage[0])
+      external_storage = "/sdcard";
+
+   char download_dir[512];
+   int n = snprintf(download_dir, sizeof(download_dir), "%s/Download",
+                    external_storage);
+   if (n < 0 || (size_t)n >= sizeof(download_dir)) {
+      errno = ENAMETOOLONG;
+      return false;
+   }
+   if (mkdir(download_dir, 0775) < 0 && errno != EEXIST)
+      return false;
+
+   struct stat st;
+   if (stat(download_dir, &st) < 0)
+      return false;
+   if (!S_ISDIR(st.st_mode)) {
+      errno = ENOTDIR;
+      return false;
+   }
+
+   n = snprintf(buf, size, "%s/logdriverszyq", download_dir);
+   if (n < 0 || (size_t)n >= size) {
+      errno = ENAMETOOLONG;
+      return false;
+   }
+   if (mkdir(buf, 0775) < 0 && errno != EEXIST)
+      return false;
+   if (stat(buf, &st) < 0)
+      return false;
+   if (!S_ISDIR(st.st_mode)) {
+      errno = ENOTDIR;
+      return false;
+   }
+
+   return true;
 }
 
 #endif
