@@ -49,10 +49,10 @@ NDK and the host LLVM/Mesa tools listed upstream.
 ## Current build
 
 The latest build completed successfully as a 64-bit ARM Android package for
-Vulkan 1.3.363 (minimum Android API 31):
+Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
 - [PanVK package](driver/dist/mali-panvk-27.0.0-devel.zip)
-- SHA-256: `8f59027fc3ad9f95c10175bd4ee5ee804017d7e9503070752e281373465fdb46`
+- SHA-256: `e5b8ed1d66af7c05eef22a8ecf9f9fd11d6a7801d7fe00ad9009247b6b34cb36`
 
 The package uses Ziquや metadata and includes placed subrange mapping support.
 It is a generic PanVK/kbase build, not a device-tuned A07 driver.

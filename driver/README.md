@@ -62,7 +62,7 @@ build therefore needs their headers and something to link against:
   those. On the phone, Android loads its own libraries.
 
 The driver links against `liblog.so`, `libnativewindow.so` and the platform `libc++.so`, which
-every Android 12+ phone has. `libui.so` is not linked: the driver opens it at run time, so it
+every Android 10+ phone has. `libui.so` is not linked: the driver opens it at run time, so it
 still loads in launchers that keep it in the vendor driver's linker namespace (AdrenoTools,
 Bannerlator, Winlator), where libui is not visible. There it uses the handle readers.
 `GRALLOC=0 ./build.sh` builds without the gralloc backend at all.
@@ -74,7 +74,7 @@ Tools:
 | Tool | Version | Notes |
 |---|---|---|
 | Linux or WSL | | the host tools need LLVM |
-| Android NDK | r29 tested | the API 31 aarch64 compiler and `llvm-strip` |
+| Android NDK | r29 tested | the API 29 aarch64 compiler and `llvm-strip` |
 | Meson | 1.4.0 or newer | |
 | Ninja | any recent | |
 | Python | 3.10 or newer | with `mako`, `packaging` and `pyyaml` |

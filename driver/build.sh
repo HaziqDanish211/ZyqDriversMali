@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the driver for Android (arm64, API 31) and package it into dist/.
+# Build the driver for Android (arm64, API 29) and package it into dist/.
 #
 # usage: ./build.sh [path-to-android-ndk]
 #   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT. Linux only (WSL works): the
@@ -21,6 +21,8 @@ set -eu
 
 cd "$(dirname "$0")"
 
+ANDROID_API_LEVEL=29
+
 NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
    echo "error: pass the Android NDK path or set ANDROID_NDK_HOME" >&2
@@ -33,8 +35,8 @@ case "$(uname -s)" in
 esac
 
 BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
-if [ ! -x "$BIN/aarch64-linux-android31-clang" ]; then
-   echo "error: no API 31 arm64 compiler in $BIN" >&2
+if [ ! -x "$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang" ]; then
+   echo "error: no API $ANDROID_API_LEVEL arm64 compiler in $BIN" >&2
    exit 1
 fi
 
@@ -76,13 +78,14 @@ if [ "${GRALLOC:-1}" != 0 ]; then
    rm -rf "$GRALLOC_DEPS"
    mkdir -p "$GRALLOC_DEPS"
    cp -r android/gralloc/include android/gralloc/abi_override "$GRALLOC_DEPS/"
-   python3 android/gralloc/mkstubs.py "$BIN/aarch64-linux-android31-clang" "$GRALLOC_DEPS/libs-a12"
+   python3 android/gralloc/mkstubs.py \
+      "$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang" "$GRALLOC_DEPS/libs-a12"
 fi
 
 cat > "$BUILD/cross.ini" <<EOF
 [binaries]
-c = '$BIN/aarch64-linux-android31-clang'
-cpp = '$BIN/aarch64-linux-android31-clang++'
+c = '$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang'
+cpp = '$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang++'
 ar = '$BIN/llvm-ar'
 strip = '$BIN/llvm-strip'
 pkg-config = 'pkg-config'
@@ -102,7 +105,7 @@ EOF
 if [ ! -f "$BUILD/build.ninja" ]; then
    meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
       -Dbuildtype=debugoptimized -Db_ndebug=true \
-      -Dplatforms=android -Dplatform-sdk-version=31 -Dandroid-stub=true -Dandroid-strict=false \
+      -Dplatforms=android -Dplatform-sdk-version=$ANDROID_API_LEVEL -Dandroid-stub=true -Dandroid-strict=false \
       -Dandroid-libbacktrace=disabled \
       -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
       -Dxclipse-gralloc-deps="$GRALLOC_DEPS" \
@@ -113,7 +116,9 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static
 else
    # An existing build directory follows GRALLOC too.
-   meson configure "$BUILD" -Dxclipse-gralloc-deps="$GRALLOC_DEPS"
+   meson configure "$BUILD" \
+      -Dplatform-sdk-version="$ANDROID_API_LEVEL" \
+      -Dxclipse-gralloc-deps="$GRALLOC_DEPS"
 fi
 
 ninja -C "$BUILD" src/panfrost/vulkan/libvulkan_panfrost.so
