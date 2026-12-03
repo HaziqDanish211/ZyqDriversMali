@@ -16,6 +16,8 @@
 #include "pan_shader.h"
 #include "pan_nir.h"
 
+#include "util/u_debug.h"
+
 PRAGMA_DIAGNOSTIC_PUSH
 PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
 struct panvk_frame_shader_key {
@@ -102,24 +104,18 @@ tex_index_for_loc(gl_frag_result loc, uint32_t locations_written)
 }
 
 static bool
-lower_tex(nir_builder *b, nir_tex_instr *tex,
-          const struct panvk_frame_shader_key *key)
+compact_tex_indices(nir_builder *b, nir_tex_instr *tex,
+                    const struct panvk_frame_shader_key *key)
 {
    const uint32_t tex_idx =
       tex_index_for_loc(tex->texture_index, key_locations_written(key));
-   assert(tex->sampler_index == 0);
-
-   b->cursor = nir_before_instr(&tex->instr);
 
 #if PAN_ARCH < 9
    tex->sampler_index = 0;
    tex->texture_index = tex_idx;
 #else
-   tex->texture_index = 0;
-   nir_tex_instr_add_src(tex, nir_tex_src_sampler_handle,
-                         pan_nir_res_handle(b, 0, 0, NULL));
-   nir_tex_instr_add_src(tex, nir_tex_src_texture_handle,
-                         pan_nir_res_handle(b, 0, tex_idx + 1, NULL));
+   tex->sampler_index = pan_res_handle(0, 0);
+   tex->texture_index = pan_res_handle(0, tex_idx + 1);
 #endif
 
    return true;
@@ -192,7 +188,7 @@ lower_instr(nir_builder *b, nir_instr *instr, void *cb_data)
 {
    switch (instr->type) {
    case nir_instr_type_tex:
-      return lower_tex(b, nir_instr_as_tex(instr), cb_data);
+      return compact_tex_indices(b, nir_instr_as_tex(instr), cb_data);
    case nir_instr_type_intrinsic:
       return lower_sysval(b, nir_instr_as_intrinsic(instr), cb_data);
    default:
@@ -225,13 +221,13 @@ get_frame_shader(struct panvk_device *dev,
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
    struct pan_compile_inputs inputs = {
-      .arch = PAN_ARCH,
-      .model = phys_dev->model,
+      .gpu_id = phys_dev->kmod.dev->props.gpu_id,
+      .gpu_variant = phys_dev->kmod.dev->props.gpu_variant,
       .is_blit = true,
       .fau.reserved = DIV_ROUND_UP(sizeof(struct panvk_fb_sysvals), 4),
    };
 
-   pan_preprocess_nir(nir, PAN_ARCH);
+   pan_preprocess_nir(nir, inputs.gpu_id);
 
    VkResult result = panvk_per_arch(create_internal_shader)(
       dev, nir, &inputs, &shader);
@@ -365,9 +361,6 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf,
       }
 
       struct pan_image_view pview = *iview;
-      /* A cube view bound as a layered attachment is loaded face by face, as array layers. A
-       * cube descriptor counts cubes, so faces 1-5 of one cube were out of bounds and loaded
-       * as zero (G76 and G720; the vendor driver keeps them). */
       if (pview.dim == MALI_TEXTURE_DIMENSION_CUBE)
          pview.dim = MALI_TEXTURE_DIMENSION_2D;
       if (loc == FRAG_RESULT_DEPTH)
@@ -765,8 +758,7 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 10
       cfg.shader.thread_storage = cmdbuf->state.gfx.tsd;
 #else
-      /* JM: the batch's thread storage, emitted when it closes. */
-      cfg.shader.thread_storage = cmdbuf->cur_batch->tls.gpu;
+      cfg.shader.thread_storage = 0;
 #endif
       cfg.shader.fau_count = sizeof(struct panvk_fb_sysvals) / FAU_WORD_SIZE;
       cfg.shader.fau = faus.gpu;
@@ -774,9 +766,10 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH >= 10
       cfg.flags_2.write_mask = rt_written;
       cfg.flags_2.read_mask = rt_read;
+#else
+      cfg.flags_1.render_target_mask |= rt_written | rt_read;
 #endif
 #if PAN_ARCH >= 11
-
       cfg.flags_2.no_shader_depth_read =
          !(locations_read & BITFIELD_BIT(FRAG_RESULT_DEPTH));
       cfg.flags_2.no_shader_stencil_read =
@@ -802,6 +795,10 @@ always_load(const struct pan_fb_load *load,
           (pan_fb_shader_key_target_written(&key->key.s) && load->s.always);
 }
 
+#if PAN_ARCH >= 9 && PAN_ARCH <= 11
+DEBUG_GET_ONCE_BOOL_OPTION(zs_preload_always, "PANVK_ZS_PRELOAD_ALWAYS", false)
+#endif
+
 static VkResult
 cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
                            const struct pan_fb_layout *fb,
@@ -826,17 +823,22 @@ cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return result;
 
-   /* We could use INTERSECT on Valhall too, but EARLY_ZS_ALWAYS has the
-    * advantage of reloading the ZS tile buffer one or more tiles ahead,
-    * making ZS data immediately available for any ZS tests taking place in
-    * other shaders.  Thing's haven't been benchmarked to determine what's
-    * preferable (saving bandwidth vs having ZS preloaded earlier), so let's
-    * leave it like that for now.
+   /* EARLY_ZS_ALWAYS reloads the ZS tile buffer one or more tiles ahead,
+    * making ZS data immediately available for ZS tests in other shaders,
+    * but it reads Z/S for every tile, including tiles no primitive touches.
+    * On v9-v11 use INTERSECT, like the colour preload, unless the target
+    * has to be written for empty tiles too (always_load()).
+    * PANVK_ZS_PRELOAD_ALWAYS=1 restores EARLY_ZS_ALWAYS.
     *
     * On v13+, we don't have EARLY_ZS_ALWAYS instead we use PREPASS_ALWAYS.
     */
 #if PAN_ARCH >= 13
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_ALWAYS;
+#elif PAN_ARCH >= 9 && PAN_ARCH <= 11
+   fs->modes[dcd_idx] = (always_load(load, &key) ||
+                         debug_get_option_zs_preload_always())
+                        ? MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS
+                        : MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
 #elif PAN_ARCH >= 9
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
 #else

@@ -167,9 +167,6 @@ static const struct spirv_capabilities implemented_capabilities = {
    .ShaderClockKHR = true,
    .ShaderEnqueueAMDX = true,
    .ShaderLayer = true,
-   /* SPV_NV_geometry_shader_passthrough: PassthroughNV is recorded on the variable
-    * (nir_variable_data::passthrough); the driver lowers it (radv_nir_lower_passthrough_gs.c). */
-   .GeometryShaderPassthroughNV = true,
    .ShaderNonUniformEXT = true,
    .ShaderSMBuiltinsNV = true,
    .ShaderViewportIndex = true,
@@ -3942,14 +3939,12 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
    case nir_texop_sample_pos_nv:
       vtn_fail("unexpected nir_texop_*_nv");
       break;
-   case nir_texop_dual_pan:
    case nir_texop_gradient_pan:
       vtn_fail("unexpected nir_texop_*_pan");
       break;
    case nir_texop_resinfo_intel:
    case nir_texop_sparse_residency_intel:
    case nir_texop_sparse_residency_txf_intel:
-   case nir_texop_txs_lod0_intel:
       vtn_fail("unexpected internal tex op");
       break;
    }
@@ -6919,8 +6914,6 @@ vtn_handle_ray_query_intrinsic(struct vtn_builder *b, SpvOp opcode,
       /* The sources are in the same order in the NIR intrinsic */
       for (unsigned i = 0; i < 8; i++)
          intrin->src[i] = nir_src_for_ssa(vtn_ssa_value(b, w[i + 1])->def);
-      if (vtn_value_is_non_uniform(b, vtn_untyped_value(b, w[2])))
-         nir_intrinsic_set_access(intrin, ACCESS_NON_UNIFORM);
       nir_builder_instr_insert(&b->nb, &intrin->instr);
       break;
    }

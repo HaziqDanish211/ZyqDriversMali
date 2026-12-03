@@ -34,6 +34,17 @@
 struct panvk_batch {
    struct list_head node;
    struct util_dynarray jobs;
+#if PAN_ARCH == 9
+   /* MALLOC_VERTEX jobs, the GPU writes their vertex array pointer. */
+   struct util_dynarray malloc_vertex_jobs;
+#endif
+   /* The vertex/tiler chain writes SYSTEM_TIMESTAMP values (v9, and v6/v7
+    * since jm-v7 021). */
+   bool timestamps;
+   /* The vertex/tiler chain reads or writes query memory the fragment jobs
+    * of earlier batches count into (occlusion, pipeline statistics): it
+    * never takes the PANVK_OVERLAP path (jm-v7 023). */
+   bool after_frag;
    struct util_dynarray event_ops;
    struct pan_jc vtc_jc;
    struct pan_jc frag_jc;
@@ -60,51 +71,21 @@ struct panvk_batch {
    struct pan_tls_info tlsinfo;
    unsigned wls_total_size;
    bool issued;
-   /* Writes a GPU timestamp: kbase only runs the system timestamp for atoms with
-    * BASE_JD_REQ_PERMON (a WRITE_VALUE SYSTEM_TIMESTAMP stores 0 without it). */
-   bool needs_permon;
-   /* WRITE_VALUE jobs in vtc_jc (panvk_emit_write_job). When they are all of it and there is no
-    * fragment job, the atom can go to the fragment slot instead (gpu_queue). */
-   uint16_t nr_write_jobs;
-   /* kbase: the dev->tiler_heap its tiler context uses, and PANVK_BATCH_* ordering needs. */
-   uint8_t tiler_heap;
-   uint8_t order;
-   /* Tessellation: this batch's struct poly_heap header, 0 until its first tessellated draw. */
-   uint64_t tess_heap;
-   /* Indirect draws, and indexed draws rerouted through them: one index scan and one patch job
-    * serve all of the batch's draws. Both are queued at its first such draw (hdr.gpu != 0 from
-    * then), the entries collect here, and the batch's close hands them to the GPU. */
-   struct {
-      struct pan_ptr hdr;
-      unsigned ready_job;
-      struct util_dynarray entries;
-   } draw_helper;
+   /* libpoly heap bottom reset already queued in this batch */
+   bool poly_heap_reset;
+   /* v67b: tiler heap half used by this batch */
+   unsigned heap_half;
+   /* jm-v7 106: worst-case indirect varying bytes of the tess draws in this
+    * batch, and the next free byte of tess_gs_scratch[heap_half].
+    */
+   uint64_t tess_vary_w;
+   uint64_t tess_gs_off;
+   /* jm-v7 106: the offset words (uint32_t *, CPU side) of the indirect
+    * varying allocators created in this batch, reset to 0 when the batch
+    * is issued again.
+    */
+   struct util_dynarray vary_infos;
 };
-
-/* On kbase, a batch's vertex/tiler atom normally waits only for the one before it and for the
- * fragment atom that last used its tiler heap, so it runs alongside the previous batch's
- * fragment atom (jm/panvk_vX_gpu_queue.c). These keep the two apart. */
-/* Its vertex/tiler jobs depend on earlier fragment work: a barrier or event wait with a second
- * scope before the fragment stages, or device memory the fragment jobs may still use. */
-#define PANVK_BATCH_WAIT_FRAG (1u << 0)
-/* Its fragment jobs use device memory the next batch's vertex/tiler jobs may write. */
-#define PANVK_BATCH_HOLD_FRAG (1u << 1)
-/* Timestamp writes and timestamp pool resets (jm/panvk_vX_cmd_query.c): after all earlier work,
- * but in line with the fragment atoms, so the next batch's vertex/tiler atom does not wait for
- * them and still overlaps the previous fragment atom. A pending WAIT_FRAG passes on to the
- * batch after. */
-#define PANVK_BATCH_FRAG_ORDERED (1u << 2)
-
-/* The largest stack a command buffer keeps once per tiler heap (see cmd_close_batch). */
-#define PANVK_KBASE_SHARED_STACK_MAX (32u * 1024 * 1024)
-
-/* Pipeline stages only fragment jobs run. A dependency whose second scope lies within them is
- * kept by the fragment jobs' own order. */
-#define PANVK_FRAG_ONLY_STAGES                                                                   \
-   (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |      \
-    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |                                                \
-    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |   \
-    VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
 
 enum panvk_cmd_event_op_type {
    PANVK_EVENT_OP_SET,
@@ -117,75 +98,71 @@ struct panvk_cmd_event_op {
    struct panvk_event *event;
 };
 
-#if PAN_ARCH < 9
-/* How many draws a tiler job is added to the chain behind: see
- * panvk_per_arch(cmd_flush_pending_tilers). */
-#define PANVK_TILER_LAG 2
-
-struct panvk_pending_tiler {
-   struct pan_ptr job;
-   unsigned dep;
-};
-#endif
-
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
 
-   /* kbase: the last submission that ran this command buffer (0 if none). */
-   uint64_t kbase_seq;
-
    struct panvk_pool desc_pool;
    struct panvk_pool varying_pool;
+   /* Growable GPU-only memory: geometry emulation of large tess draws. */
+   struct panvk_pool gs_pool;
    struct panvk_pool tls_pool;
+   /* jm-v7 107: the TLS and WLS buffers of this command buffer, one per
+    * PANVK_OVERLAP heap half, reused by every batch of that half that
+    * fits (a batch runs after the previous batch of its half completed).
+    * Before, every batch allocated its own, so splitting a frame into
+    * many batches multiplied them.
+    */
+   struct {
+      uint64_t tls_ptr, wls_ptr;
+      uint64_t tls_size, wls_size;
+   } tls_half[2];
    struct list_head batches;
    struct list_head push_sets;
    struct panvk_batch *cur_batch;
-
-   /* kbase: the stacks the batches of this command buffer share, the largest one asked for so
-    * far, one per tiler heap. Two batches run at once only when their tiler heaps differ (a
-    * fragment atom and the next batch's vertex/tiler atom), so they never share a stack. */
-   struct {
-      uint64_t ptr;
-      unsigned size;
-   } tls_stack[2];
-
-   /* kbase: a barrier or event wait whose second scope reaches the vertex/tiler jobs was
-    * recorded and no batch has taken it yet (PANVK_BATCH_WAIT_FRAG). Reset with the command
-    * buffer; when still set at the end, the first batch after it in the queue takes it. */
-   bool pending_frag_wait;
-   /* kbase: the tiler heap of the next batch, plus one (0: take the device's turn). */
-   uint8_t next_tiler_heap;
+   /* VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: record-time CPU clears of
+    * GPU-written scratch are safe (jm-v7 080).
+    */
+   bool one_time_submit;
 
    struct {
       struct panvk_cmd_graphics_state gfx;
       struct panvk_cmd_compute_state compute;
       struct panvk_push_constant_state push_constants;
-      bool uses_poly_heap;
-      /* The struct poly_heap the indirect draws of this command buffer take their varyings
-       * from, 0 until the first one. In the descriptor pool, not the device's: that one is
-       * GPU-uncached on kbase, and the draw helper allocates from it with atomics. */
-      uint64_t indirect_heap;
-#if PAN_ARCH < 9
-      /* Tiler jobs of the last draws, not in the chain yet. */
-      struct panvk_pending_tiler pending_tilers[PANVK_TILER_LAG];
-      unsigned pending_tiler_count;
+#if PAN_ARCH <= 9
+      struct {
+         bool enabled;
+         /* Saved by meta, secondaries replay into the primary on JM. */
+         bool inherited;
+         bool inverted;
+         uint64_t addr;
+         /* Jobs of the current conditional draw that are never NULLed
+          * (the xfb scans, jm-v7 074): they read the predicate themselves.
+          */
+         struct mali_job_header_packed *keep[8];
+         uint32_t keep_count;
+      } cond_render;
 #endif
 #if PAN_ARCH == 9
-      /* What the last draw built, reused by the next one while the state it came from has not
-       * changed (jm/panvk_v9_cmd_draw.c). valid is cleared where that is not tracked. */
-      struct panvk_cmd_buffer_v9_cache {
-         bool valid;
-         const void *fs;
-         uint32_t base_instance;
-         uint64_t blend;
-         uint32_t blend_count;
-         uint64_t zsd;
-         uint64_t vs_fau;
-         uint64_t fs_fau;
-      } v9;
+      /* jm-v7 118: instances before the CPU split chunk being lowered
+       * (v9_prerast_draw_split()). The chunk keeps the API firstInstance and
+       * the lowered VS adds this to its instance IDs, as CSF
+       * gpu_prerast_inst_base (csf-v11 191).
+       */
+      uint32_t gpu_prerast_inst_base;
 #endif
    } state;
 };
+
+#if PAN_ARCH <= 9
+/* A draw or dispatch recorded while conditional rendering is active: the
+ * predicate job queued before its jobs (see cmd_cond_render_begin). */
+struct panvk_cond_render_mark {
+   struct panvk_batch *batch;
+   struct mali_job_header_packed *job;
+   uint64_t *list;
+   unsigned index;
+};
+#endif
 
 VK_DEFINE_HANDLE_CASTS(panvk_cmd_buffer, vk.base, VkCommandBuffer,
                        VK_OBJECT_TYPE_COMMAND_BUFFER)
@@ -232,13 +209,12 @@ struct panvk_batch *
 
 void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
 
-#if PAN_ARCH < 9
-void panvk_per_arch(cmd_flush_pending_tilers)(struct panvk_cmd_buffer *cmdbuf,
-                                              unsigned keep);
+#if PAN_ARCH <= 9
+void panvk_per_arch(cmd_cond_render_begin)(struct panvk_cmd_buffer *cmdbuf,
+                                           struct panvk_cond_render_mark *m);
+void panvk_per_arch(cmd_cond_render_end)(struct panvk_cmd_buffer *cmdbuf,
+                                         struct panvk_cond_render_mark *m);
 #endif
-
-void panvk_per_arch(cmd_finish_draw_helper)(struct panvk_cmd_buffer *cmdbuf,
-                                            struct panvk_batch *batch);
 
 VkResult panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf);
 
@@ -253,10 +229,5 @@ void panvk_per_arch(cmd_bind_shaders)(struct vk_command_buffer *vk_cmd,
                                       uint32_t stage_count,
                                       const mesa_shader_stage *stages,
                                       struct vk_shader **const shaders);
-
-/* If a job was added to reset the heap, it's job id is returned in 'job_id'
- * so that it can be used in dependencies */
-VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
-                                            unsigned *job_id);
 
 #endif

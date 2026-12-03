@@ -13,4 +13,3 @@ src/egl/**/*
 src/etnaviv/isa/**/*
 src/imagination/**/*
 src/kosmickrisp/**/*
-src/gfxstream/**/*

@@ -12,24 +12,23 @@
 #include <sys/sysmacros.h>
 
 #include "git_sha1.h"
+#include "util/u_debug.h"
 
 #include "vk_android.h"
 #include "vk_device.h"
 #include "vk_limits.h"
 #include "vk_shader_module.h"
 
-#include "panvk_bc_emu.h"
 #include "panvk_instance.h"
 #include "panvk_buffer.h"
 #include "panvk_cmd_draw.h"
-#include "panvk_gs.h"
 #include "panvk_descriptor_set_layout.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 #include "panvk_wsi.h"
 
 #include "pan_format.h"
 #include "pan_props.h"
-#include "kmod/kbase_kmod.h"
 
 /* We reserve one ubo for push constant, one for sysvals and one per-set for the
  * descriptor metadata  */
@@ -47,7 +46,7 @@ panvk_per_arch(get_physical_device_extensions)(
    *ext = (struct vk_device_extension_table){
       .KHR_8bit_storage = true,
       .KHR_16bit_storage = true,
-      .KHR_shader_atomic_int64 = PAN_ARCH >= 9,
+      .KHR_shader_atomic_int64 = true,
       .KHR_bind_memory2 = true,
       .KHR_buffer_device_address = true,
       .KHR_calibrated_timestamps =
@@ -59,10 +58,10 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_create_renderpass2 = true,
       .KHR_dedicated_allocation = true,
       .KHR_descriptor_update_template = true,
-      .KHR_depth_clamp_zero_one = true,
+      .KHR_depth_clamp_zero_one = false,
       .KHR_depth_stencil_resolve = true,
       .KHR_device_group = true,
-      .KHR_draw_indirect_count = PAN_ARCH >= 10,
+      .KHR_draw_indirect_count = PAN_ARCH >= 9,
       .KHR_driver_properties = true,
       .KHR_dynamic_rendering = true,
       .KHR_dynamic_rendering_local_read = true,
@@ -90,20 +89,14 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_maintenance7 = true,
       .KHR_maintenance8 = true,
       .KHR_maintenance9 = true,
-      .KHR_maintenance10 = true,
-      .KHR_maintenance11 = true,
       .KHR_map_memory2 = true,
       .KHR_multiview = true,
-      .KHR_pipeline_binary = true,
+      .KHR_pipeline_binary = false,
       .KHR_pipeline_executable_properties = true,
       .KHR_pipeline_library = true,
       .KHR_push_descriptor = true,
       .KHR_relaxed_block_layout = true,
-      /* Bifrost (v6/v7): bounds-checked SSBOs and hardware-checked UBOs already give the
-       * robustBufferAccess2 results, null descriptors are emulated (panvk_device::null_descs).
-       * Valhall v9 has the NULL descriptor v10 uses; only its index buffer has no size, see
-       * CmdDrawIndexed. */
-      .KHR_robustness2 = PAN_ARCH <= 7 || PAN_ARCH >= 9,
+      .KHR_robustness2 = false,
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
@@ -153,7 +146,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_buffer_device_address = true,
       .EXT_calibrated_timestamps =
          device->kmod.dev->props.gpu_can_query_timestamp,
-      .EXT_conditional_rendering = PAN_ARCH >= 10,
+      .EXT_conditional_rendering = true,
       .EXT_color_write_enable = true,
       .EXT_conservative_rasterization = PAN_ARCH >= 11,
       .EXT_custom_border_color = true,
@@ -168,8 +161,7 @@ panvk_per_arch(get_physical_device_extensions)(
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = true,
 #endif
-      .EXT_descriptor_heap = PAN_ARCH >= 9,
-      .EXT_descriptor_indexing = PAN_ARCH >= 9,
+      .EXT_descriptor_indexing = true,
       .EXT_dynamic_rendering_unused_attachments = true,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
@@ -196,9 +188,12 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_map_memory_placed = true,
       .EXT_nested_command_buffer = PAN_ARCH >= 10,
       .EXT_memory_budget = true,
+      .EXT_memory_priority = PAN_ARCH >= 10,
+      .EXT_pageable_device_local_memory = PAN_ARCH >= 10,
       .EXT_non_seamless_cube_map = true,
-      .EXT_mutable_descriptor_type = PAN_ARCH >= 9,
+      .EXT_mutable_descriptor_type = true,
       .EXT_multisampled_render_to_single_sampled = true,
+      .EXT_multi_draw = PAN_ARCH >= 10,
       .EXT_physical_device_drm = true,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_pipeline_creation_feedback = true,
@@ -209,15 +204,17 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .EXT_private_data = true,
       .EXT_primitive_topology_list_restart = true,
+      .EXT_primitives_generated_query = PAN_ARCH >= 9,
       .EXT_provoking_vertex = true,
       .EXT_queue_family_foreign = true,
       .EXT_rasterization_order_attachment_access = PAN_ARCH >= 10,
       .EXT_rgba10x6_formats = PAN_ARCH >= 11,
-      .EXT_robustness2 = PAN_ARCH <= 7 || PAN_ARCH >= 9,
+      .EXT_robustness2 = true,
       .EXT_sampler_filter_minmax = PAN_ARCH >= 10,
       .EXT_scalar_block_layout = true,
       .EXT_separate_stencil_usage = true,
       .EXT_shader_atomic_float = true,
+      .EXT_transform_feedback = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_image_atomic_int64 = PAN_ARCH >= 9,
       .EXT_shader_module_identifier = true,
@@ -235,15 +232,12 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_astc_decode_mode = PAN_ARCH >= 7,
       .EXT_texture_compression_astc_hdr = true,
       .EXT_tooling_info = true,
-      /* Captured from the geometry shader emulation (panvk_nir_lower_gs.c). */
-      .EXT_transform_feedback = true,
       .EXT_vertex_attribute_divisor = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
       .EXT_zero_initialize_device_memory = true,
       .EXT_inline_uniform_block = true,
-      .ANDROID_external_format_resolve = has_gralloc && PAN_ARCH >= 10,
       .ANDROID_external_memory_android_hardware_buffer = has_gralloc,
       .ANDROID_native_buffer = has_gralloc,
       .GOOGLE_decorate_string = true,
@@ -252,9 +246,8 @@ panvk_per_arch(get_physical_device_extensions)(
 #endif
       .GOOGLE_hlsl_functionality1 = true,
       .GOOGLE_user_type = true,
-      .INTEL_shader_integer_functions2 = true,
 
-      .VALVE_mutable_descriptor_type = PAN_ARCH >= 9,
+      .VALVE_mutable_descriptor_type = true,
 
       .ARM_shader_core_builtins = true,
       .ARM_shader_core_properties = true,
@@ -298,10 +291,6 @@ has_texture_compression_astc_hdr(const struct panvk_physical_device *physical_de
 static bool
 has_texture_compression_bc(const struct panvk_physical_device *physical_device)
 {
-   /* BC1-BC3 in hardware and BC4-BC7 emulated (panvk_bc_emu.h). */
-   if (panvk_bc_emu_supported(physical_device))
-      return true;
-
    return has_compressed_formats(physical_device,
       BITFIELD_BIT(MALI_BC1_UNORM) | BITFIELD_BIT(MALI_BC2_UNORM) |
       BITFIELD_BIT(MALI_BC3_UNORM) | BITFIELD_BIT(MALI_BC4_UNORM) |
@@ -315,11 +304,10 @@ panvk_per_arch(get_physical_device_features)(
    const struct panvk_instance *instance,
    const struct panvk_physical_device *device, struct vk_features *features)
 {
-   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
-   /* Sparse binding and capture/replay need the VA under our control (VM_BIND); kbase assigns
-    * every VA itself. */
-   const bool kbase = pan_kmod_dev_is_kbase(device->kmod.dev);
-   bool has_sparse = PAN_ARCH >= 10 && !kbase;
+   /* The kbase backend does not have a sparse bind queue implementation yet.
+    * Do not advertise sparse support there, otherwise CTS will exercise sparse
+    * binding paths that can only fail at submit time. */
+   bool has_sparse = PAN_ARCH >= 10 && !device->kbase_node_path[0];
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -327,54 +315,55 @@ panvk_per_arch(get_physical_device_features)(
       .fullDrawIndexUint32 = true,
       .imageCubeArray = true,
       .independentBlend = true,
-      /* Emulated: the shader is lowered to a compute job spliced between the vertex job and the
-       * tiler job (panvk_nir_lower_gs.c, emit_gs_job() in jm/panvk_vX_cmd_draw.c).
-       *
-       * This is not merely an advertisement. vk_graphics_pipeline_cmd_bind() skips every stage
-       * for which vk_device_supports_stage() is false, and that reads THIS field out of
-       * supported_features -- so with it false the geometry shader is never handed to
-       * cmd_bind_shaders at all and the whole emulation is dead code. (The assert that would
-       * have caught it is compiled out in a release build.) */
-      .geometryShader = true,
-      .tessellationShader = true,
+      /* v6/v7: emulated by a compute job (panvk_nir_lower_gs.c). */
+      .geometryShader = !PANVK_DEBUG(NO_GS),
+      /* v6/v7: the tess control shader runs as compute, the libpoly
+       * tessellator as compute kernels, the tess eval shader as the vertex
+       * shader of a second draw (jm-v7 014).
+       */
+      .tessellationShader = PAN_ARCH >= 9 || !PANVK_DEBUG(NO_TESS),
       .sampleRateShading = true,
       .dualSrcBlend = true,
       .logicOp = true,
-      /* JM: one indirect draw at a time, drawCount of them (CmdDraw*Indirect). */
+      /* JM (v6/v7/v9) unrolls multi-draws on the CPU. */
       .multiDrawIndirect = true,
       .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
-      /* An internal geometry shader draws the lines or points (polygon_mode_gs); on v9+ between
-       * the vertex shader's PANVK_VS_VARIANT_POLY_* variants. */
+      /* v6/v7: a passthrough GS emits edges or vertices (jm-v7 018). */
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      /* v6/v7: emulated in the FS with LD_TILE of the depth (jm-v7 015).
+       * PANVK_DEPTH_BOUNDS=0 hides it for A/B runs (C1, 115): DXVK then
+       * declares no depth bounds state, as before csf-v11 092 on v10/v11.
+       */
+      .depthBounds = PANVK_PERF(DEPTH_BOUNDS),
       .wideLines = true,
       .largePoints = true,
-      /* blend shaders force alpha to one (panvk_vX_blend.c), JM and CSF */
-      .alphaToOne = true,
-      /* gl_ViewportIndex from a geometry shader (panvk_nir_lower_viewport_scissor_fs). */
+      .alphaToOne = PAN_ARCH >= 10,
+      /* v6/v7: a geometry shader selects the viewport in the emulation
+       * (jm-v7 017). */
       .multiViewport = true,
       .samplerAnisotropy = true,
       .textureCompressionETC2 = has_texture_compression_etc2(device),
       .textureCompressionASTC_LDR = has_texture_compression_astc_ldr(device),
-      .textureCompressionBC = has_texture_compression_bc(device),
+      .textureCompressionBC = has_texture_compression_bc(device) ||
+                              panvk_bc_emul_enabled(device),
       .occlusionQueryPrecise = true,
-      /* Counted from the draw parameters, see panvk_pipeline_stats_state. */
+      /* v6/v7: GPU-counted as on v9 JM (jm-v7 016). */
       .pipelineStatisticsQuery = true,
       /* On v13+, the hardware isn't speculatively referencing to invalid
-         indices anymore. */
-      /* v6/v7 run the vertex shader as a plain VERTEX job, once per vertex of the range --
-       * IDVS is off there (panvk_vX_shader.c), which is what speculative references came
-       * from. */
-      /* v13 shades only referenced vertices (measured on the G725), and IDVS splits the
-       * stores over the position and varying variants, which the spec allows as extra
-       * invocations. vkd3d-proton needs this for D3D12 feature level 11_1 and up. */
+         indices anymore. On v9-v12, pre-rasterization stages that write
+         memory run through gpu_prerast compute instead of IDVS. On by default
+         on v9+ (DXVK FL11_1); pan_enable_vertex_pipeline_stores_atomics=false
+         turns it off. On v6/v7 there is no IDVS (jm-v7 006): the vertex job
+         runs the VS once per vertex of the draw's index range and instance
+         (jm-v7 045). */
       .vertexPipelineStoresAndAtomics =
-         PAN_ARCH < 9 || PAN_ARCH >= 13 ||
+         instance->drirc.misc.enable_vertex_pipeline_stores_atomics ||
          instance->drirc.misc.force_enable_shader_atomics,
       .fragmentStoresAndAtomics = true,
-      .shaderTessellationAndGeometryPointSize = false,
+      /* v6/v7: jm-v7 033 (TES point size, GS point output size). */
+      .shaderTessellationAndGeometryPointSize = PAN_ARCH < 9 || PAN_ARCH >= 10,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       .shaderStorageImageMultisample = false,
@@ -384,7 +373,6 @@ panvk_per_arch(get_physical_device_features)(
       .shaderSampledImageArrayDynamicIndexing = true,
       .shaderStorageBufferArrayDynamicIndexing = true,
       .shaderStorageImageArrayDynamicIndexing = true,
-      /* Per fragment, see panvk_nir_lower_clip_cull_fs. */
       .shaderClipDistance = true,
       .shaderCullDistance = true,
       .shaderFloat64 = false,
@@ -401,7 +389,8 @@ panvk_per_arch(get_physical_device_features)(
       .sparseResidency8Samples = false,
       .sparseResidency16Samples = false,
       .sparseResidencyAliased = false, /* https://gitlab.freedesktop.org/panfrost/mesa/-/issues/237 */
-      .variableMultisampleRate = false,
+      /* v6/v7: a sample count change splits the batch (jm-v7 042). */
+      .variableMultisampleRate = true,
       .inheritedQueries = false,
 
       /* Vulkan 1.1 */
@@ -420,18 +409,19 @@ panvk_per_arch(get_physical_device_features)(
 
       /* Vulkan 1.2 */
       .samplerMirrorClampToEdge = true,
-      .drawIndirectCount = PAN_ARCH >= 10,
+      .drawIndirectCount = PAN_ARCH >= 9,
       .storageBuffer8BitAccess = true,
       .uniformAndStorageBuffer8BitAccess = true,
       .storagePushConstant8 = true,
-      .shaderBufferInt64Atomics = PAN_ARCH >= 9,
-      .shaderSharedInt64Atomics = PAN_ARCH >= 9,
+      /* Bifrost has ATOM_C.i64 (jm-v7 041). */
+      .shaderBufferInt64Atomics = true,
+      .shaderSharedInt64Atomics = true,
       .shaderFloat16 = PAN_ARCH >= 10,
       .shaderInt8 = true,
-      /* In theory, update-after-bind is supported on bifrost, but the
-       * descriptor limits would be too low for the descriptorIndexing feature.
+      /* v6/v7: update-after-bind and mutable bindings are bindless, see
+       * panvk_binding_is_bindless() (jm-v7 050).
        */
-      .descriptorIndexing = PAN_ARCH >= 9,
+      .descriptorIndexing = true,
       .shaderInputAttachmentArrayDynamicIndexing = true,
       .shaderUniformTexelBufferArrayDynamicIndexing = true,
       .shaderStorageTexelBufferArrayDynamicIndexing = true,
@@ -442,14 +432,14 @@ panvk_per_arch(get_physical_device_features)(
       .shaderInputAttachmentArrayNonUniformIndexing = true,
       .shaderUniformTexelBufferArrayNonUniformIndexing = true,
       .shaderStorageTexelBufferArrayNonUniformIndexing = true,
-      .descriptorBindingUniformBufferUpdateAfterBind = PAN_ARCH >= 9,
-      .descriptorBindingSampledImageUpdateAfterBind = PAN_ARCH >= 9,
-      .descriptorBindingStorageImageUpdateAfterBind = PAN_ARCH >= 9,
-      .descriptorBindingStorageBufferUpdateAfterBind = PAN_ARCH >= 9,
-      .descriptorBindingUniformTexelBufferUpdateAfterBind = PAN_ARCH >= 9,
-      .descriptorBindingStorageTexelBufferUpdateAfterBind = PAN_ARCH >= 9,
-      .descriptorBindingUpdateUnusedWhilePending = PAN_ARCH >= 9,
-      .descriptorBindingPartiallyBound = PAN_ARCH >= 9,
+      .descriptorBindingUniformBufferUpdateAfterBind = true,
+      .descriptorBindingSampledImageUpdateAfterBind = true,
+      .descriptorBindingStorageImageUpdateAfterBind = true,
+      .descriptorBindingStorageBufferUpdateAfterBind = true,
+      .descriptorBindingUniformTexelBufferUpdateAfterBind = true,
+      .descriptorBindingStorageTexelBufferUpdateAfterBind = true,
+      .descriptorBindingUpdateUnusedWhilePending = true,
+      .descriptorBindingPartiallyBound = true,
       .descriptorBindingVariableDescriptorCount = true,
       .runtimeDescriptorArray = true,
       .samplerFilterMinmax = PAN_ARCH >= 10,
@@ -463,12 +453,13 @@ panvk_per_arch(get_physical_device_features)(
       .bufferDeviceAddress = true,
       /* only expose for CSF/panthor, and if we have extended VA ranges */
       .bufferDeviceAddressCaptureReplay =
-         (PAN_ARCH >= 10) && !kbase && (device->memory.max_supported_va > (1ull << 32)),
+         (PAN_ARCH >= 10) && (device->memory.max_supported_va > (1ull << 32)),
       .bufferDeviceAddressMultiDevice = false,
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
       .vulkanMemoryModelAvailabilityVisibilityChains = true,
-      .shaderOutputViewportIndex = false,
+      /* v6/v7: through the geometry emulation (jm-v7 032). */
+      .shaderOutputViewportIndex = true,
       .shaderOutputLayer = PAN_ARCH >= 10,
       .subgroupBroadcastDynamicId = true,
 
@@ -536,12 +527,6 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_KHR_maintenance9 */
       .maintenance9 = true,
 
-      /* VK_KHR_maintenance10 */
-      .maintenance10 = true,
-
-      /* VK_KHR_maintenance11 */
-      .maintenance11 = true,
-
       /* VK_KHR_internally_synchronized_queues */
       .internallySynchronizedQueues = true,
 
@@ -575,7 +560,8 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_extended_dynamic_state2 */
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = true,
-      .extendedDynamicState2PatchControlPoints = false,
+      .extendedDynamicState2PatchControlPoints =
+         PAN_ARCH >= 9 || !PANVK_DEBUG(NO_TESS),
 
       /* VK_EXT_extended_dynamic_state3 */
       .extendedDynamicState3TessellationDomainOrigin = false,
@@ -584,7 +570,7 @@ panvk_per_arch(get_physical_device_features)(
       .extendedDynamicState3RasterizationSamples = true,
       .extendedDynamicState3SampleMask = true,
       .extendedDynamicState3AlphaToCoverageEnable = true,
-      .extendedDynamicState3AlphaToOneEnable = true,
+      .extendedDynamicState3AlphaToOneEnable = PAN_ARCH >= 10,
       .extendedDynamicState3LogicOpEnable = true,
       .extendedDynamicState3ColorBlendEnable = true,
       .extendedDynamicState3ColorBlendEquation = true,
@@ -627,15 +613,11 @@ panvk_per_arch(get_physical_device_features)(
       .indirectMemoryCopy = PAN_ARCH >= 10,
 
       /* VK_EXT_conditional_rendering */
-      .conditionalRendering = PAN_ARCH >= 10,
-      .inheritedConditionalRendering = PAN_ARCH >= 10,
+      .conditionalRendering = true,
+      .inheritedConditionalRendering = true,
 
       /* VK_EXT_custom_border_color */
       .customBorderColors = true,
-
-      /* VK_EXT_descriptor_heap */
-      .descriptorHeap = PAN_ARCH >= 9,
-      .descriptorHeapCaptureReplay = false,
 
       /* VK_EXT_border_color_swizzle */
       .borderColorSwizzle = true,
@@ -654,24 +636,33 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_image_view_min_lod */
       .minLod = true,
 
-      /* VK_EXT_transform_feedback: from geometry shaders, stream 0. */
-      .transformFeedback = true,
-      .geometryStreams = true,
-
       /* VK_EXT_primitive_topology_list_restart */
       .primitiveTopologyListRestart = true,
       .primitiveTopologyPatchListRestart = false,
+
+      /* VK_EXT_primitives_generated_query */
+      .primitivesGeneratedQuery = PAN_ARCH >= 9,
+      .primitivesGeneratedQueryWithRasterizerDiscard = PAN_ARCH >= 9,
+      .primitivesGeneratedQueryWithNonZeroStreams = false,
 
       /* VK_EXT_provoking_vertex */
       .provokingVertexLast = true,
       .transformFeedbackPreservesProvokingVertex = false,
 
+      /* VK_EXT_transform_feedback */
+      /* v6/v7: captured from the geometry shader emulation, a vertex shader
+       * without a geometry shader through a passthrough one.
+       */
+      .transformFeedback = true,
+      .geometryStreams = !PANVK_DEBUG(NO_GS),
+
       /* v7 doesn't support AFBC(BGR). We need to tweak the texture swizzle to
        * make it work, which forces us to apply the same swizzle on the border
        * color, meaning we need to know the format when preparing the border
-       * color.
+       * color. When the feature is enabled, R/B-swapped formats skip AFBC
+       * instead and keep their native order (jm-v7 044).
        */
-      .customBorderColorWithoutFormat = PAN_ARCH != 7,
+      .customBorderColorWithoutFormat = true,
 
       /* VK_KHR_pipeline_binary */
       .pipelineBinaries = true,
@@ -680,9 +671,26 @@ panvk_per_arch(get_physical_device_features)(
       .pipelineExecutableInfo = true,
 
       /* VK_KHR_robustness2 */
+      /* v9/v10 texel buffers get software bounds checks
+       * (bi_lower_robust_texel_buf) and OOB storage image loads a GPU alpha
+       * fix-up (bi_lower_robust_image_alpha_v10), the rest is the same
+       * Valhall path.
+       * v6/v7: SSBOs use the bounds-checked address format, UBOs, texel
+       * buffers, storage images and vertex attributes the hardware bounds
+       * of their descriptors, and null descriptors are emulated
+       * (panvk_device::null_descs), as in JimVulkan. robustImageAccess2
+       * stays off: storage image loads are LD_ATTR_TEX/LEA_ATTR_TEX on
+       * attribute descriptors and texelFetch is TEX, and what Bifrost
+       * returns out of bounds (zero? the alpha of formats without one?)
+       * has not been measured. A fix-up like v10's needs the view format,
+       * which a Bifrost shader cannot read from its descriptor.
+       * PANVK_DEBUG=ria2 advertises it as is, to run the PanProbe/CTS
+       * checks on a device (jm-v7 020).
+       */
       .robustBufferAccess2 = true,
-      .robustImageAccess2 = true,
-      .nullDescriptor = PAN_ARCH <= 7 || PAN_ARCH >= 9,
+      .robustImageAccess2 = PAN_ARCH >= 9 || PANVK_DEBUG(RIA2) ||
+                            debug_get_bool_option("PANVK_V7_RIA2", true),
+      .nullDescriptor = true,
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageColorReadAccess = PAN_ARCH >= 9,
@@ -766,8 +774,10 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_EXT_map_memory_placed */
       .memoryMapPlaced = true,
-      .memoryMapRangePlaced = device->kmod.dev->ops->bo_mmap_range_supported,
+      .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
+      .memoryPriority = PAN_ARCH >= 10,
+      .pageableDeviceLocalMemory = PAN_ARCH >= 10,
 
       /* VK_EXT_non_seamless_cube_map */
       .nonSeamlessCubeMap = true,
@@ -781,7 +791,7 @@ panvk_per_arch(get_physical_device_features)(
       .zeroInitializeDeviceMemory = true,
 
       /* VK_EXT_mutable_descriptor_type */
-      .mutableDescriptorType = PAN_ARCH >= 9,
+      .mutableDescriptorType = true,
 
       /* VK_KHR_shader_fma */
       .shaderFmaFloat16 = PAN_ARCH >= 10,
@@ -808,9 +818,6 @@ panvk_per_arch(get_physical_device_features)(
       /* VK_EXT_device_memory_report */
       .deviceMemoryReport = true,
 
-      /* VK_INTEL_shader_integer_functions2 */
-      .shaderIntegerFunctions2 = true,
-
       /* VK_ARM_shader_core_builtins */
       .shaderCoreBuiltins = true,
 
@@ -836,27 +843,18 @@ panvk_per_arch(get_physical_device_features)(
       .rasterizationOrderColorAttachmentAccess = PAN_ARCH >= 10,
       .rasterizationOrderDepthAttachmentAccess = PAN_ARCH >= 10,
       .rasterizationOrderStencilAttachmentAccess = PAN_ARCH >= 10,
-
-      /* VK_ANDROID_external_format_resolve */
-      .externalFormatResolve = has_gralloc && PAN_ARCH >= 10,
+      .multiDraw = PAN_ARCH >= 10,
    };
 }
 
 static uint32_t
-get_api_version(const struct panvk_physical_device *device, unsigned max_cbuf_atts)
+get_api_version()
 {
    const uint32_t version_override = vk_get_version_override();
    if (version_override)
       return version_override;
 
-   /* v9 has every feature 1.4 requires (set above for all of v9 and later). Bifrost has the
-    * features too; what it can miss are the limits 1.4 raises: 8 colour attachments (an 8 KiB
-    * tile buffer, which the G71 lacks), 256 compute invocations per workgroup, and
-    * timestampComputeAndGraphics (kbase only before v10). */
-   const bool bifrost_1_4 =
-      max_cbuf_atts >= 8 && device->kmod.dev->props.max_threads_per_wg >= 256 &&
-      pan_kmod_dev_is_kbase(device->kmod.dev) && device->kmod.dev->props.gpu_can_query_timestamp;
-   if (PAN_ARCH >= 9 || bifrost_1_4)
+   if (PAN_ARCH >= 10)
       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
    return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
@@ -888,6 +886,23 @@ panvk_per_arch(get_physical_device_properties)(
    os_get_page_size(&os_page_size);
 
    const bool has_disk_cache = device->vk.disk_cache != NULL;
+   /* v6/v7: tessellation emulation (jm-v7 014), same limits as v9+. */
+   const bool tess = PAN_ARCH >= 9 || !PANVK_DEBUG(NO_TESS);
+
+   /* v6/v7 update-after-bind limits (jm-v7 050): update-after-bind bindings
+    * are bindless. SSBOs and storage images/texel buffers are addressed from
+    * the set memory, textures and samplers are indexed relative to the
+    * lowest bound set (panvk_per_arch(cmd_desc_direct_base)). The texture
+    * index register is 32-bit; whether the hardware honours indices above
+    * the 16-bit RSD texture count is a device question, so
+    * PANVK_DI_TEX_MAX caps the sampled image/sampler limits.
+    */
+#define PANVK_V7_UAB_MAX (1u << 20)
+#define PANVK_V7_UAB_RESOURCES (4u << 20)
+   const uint32_t v7_uab_tex =
+      MIN2(debug_get_num_option("PANVK_DI_TEX_MAX", PANVK_V7_UAB_MAX),
+           PANVK_V7_UAB_MAX);
+   (void)v7_uab_tex;
 
    /* Ensure that the max threads count per workgroup is valid for Bifrost */
    assert(PAN_ARCH > 8 || device->kmod.dev->props.max_threads_per_wg <= 1024);
@@ -905,7 +920,7 @@ panvk_per_arch(get_physical_device_properties)(
    }
 
    *properties = (struct vk_properties){
-      .apiVersion = get_api_version(device, max_cbuf_atts),
+      .apiVersion = get_api_version(),
       .driverVersion = vk_get_driver_version(),
       .vendorID =
          instance->drirc.debug.force_vk_vendor ? instance->drirc.debug.force_vk_vendor : ARM_VENDOR_ID,
@@ -982,19 +997,15 @@ panvk_per_arch(get_physical_device_properties)(
       .maxVertexInputBindingStride = MESA_VK_MAX_VERTEX_BINDING_STRIDE,
       /* 32 vec4 varyings. */
       .maxVertexOutputComponents = 128,
-      /* Tessellation is emulated (panvk_nir_lower_gs.c); these are the spec minimums. */
-      .maxTessellationGenerationLevel = 64,
-      .maxTessellationPatchSize = 32,
-      .maxTessellationControlPerVertexInputComponents = 64,
-      .maxTessellationControlPerVertexOutputComponents = 64,
-      .maxTessellationControlPerPatchOutputComponents = 120,
-      .maxTessellationControlTotalOutputComponents = 2048,
-      .maxTessellationEvaluationInputComponents = 64,
-      .maxTessellationEvaluationOutputComponents = 64,
-      /* Matching what the vendor driver reports on the same chip, except invocations: the
-       * emulation runs a geometry shader once per input primitive, not N times. */
-      /* One emulation invocation per (primitive, gl_InvocationID); 32 is the spec minimum. */
-      .maxGeometryShaderInvocations = 32,
+      .maxTessellationGenerationLevel = tess ? 64 : 0,
+      .maxTessellationPatchSize = tess ? 32 : 0,
+      .maxTessellationControlPerVertexInputComponents = tess ? 128 : 0,
+      .maxTessellationControlPerVertexOutputComponents = tess ? 128 : 0,
+      .maxTessellationControlPerPatchOutputComponents = tess ? 120 : 0,
+      .maxTessellationControlTotalOutputComponents = tess ? 4096 : 0,
+      .maxTessellationEvaluationInputComponents = tess ? 128 : 0,
+      .maxTessellationEvaluationOutputComponents = tess ? 128 : 0,
+      .maxGeometryShaderInvocations = PAN_ARCH >= 9 ? 64 : 32,
       .maxGeometryInputComponents = 64,
       .maxGeometryOutputComponents = 128,
       .maxGeometryOutputVertices = 256,
@@ -1003,7 +1014,11 @@ panvk_per_arch(get_physical_device_properties)(
       .maxFragmentInputComponents = 128,
       /* 8 render targets. */
       .maxFragmentOutputAttachments = MAX_RTS,
-      .maxFragmentDualSrcAttachments = max_cbuf_atts,
+      /* Only render target 0 is validated for dual-source blending: the
+       * compiler keeps one SRC1 type per shader (blend_src1_type, asserted
+       * to be set once) and the blend shader is built from that single type
+       * for every render target. Gallium panfrost reports 1 as well. */
+      .maxFragmentDualSrcAttachments = 1,
       /* 8 render targets, 2^12 storage buffers and 2^8 storage images (see
        * above).
        */
@@ -1032,7 +1047,9 @@ panvk_per_arch(get_physical_device_properties)(
       .mipmapPrecisionBits = 8,
       /* Software limit. */
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = UINT32_MAX,
+      /* JM (v6/v7/v9) unrolls multi-draws on the CPU, one job per draw:
+       * keep the multiDrawIndirect minimum. */
+      .maxDrawIndirectCount = PAN_ARCH >= 10 ? UINT32_MAX : UINT16_MAX,
       .maxSamplerLodBias = (float)INT16_MAX / 256.0f,
       .maxSamplerAnisotropy = 16,
       .maxViewports = 16,
@@ -1045,12 +1062,6 @@ panvk_per_arch(get_physical_device_properties)(
       .minTexelBufferOffsetAlignment = 16,
       /* Always aligned on a uniform slot (vec4). */
       .minUniformBufferOffsetAlignment = 16,
-      /* Bifrost: LOAD.i128 and LD_PKA.i128 require 16B alignment. Valhall
-       * and later take unaligned global accesses (bifrost_nir.c never
-       * splits or refuses to vectorize them on v9+), and SSBOs at 4/8/12-byte
-       * offsets take 128-bit loads, stores and atomics correctly on the G68
-       * (v9), G720 (v12), G925 (v13) and G1-Ultra (v14) (measured).
-       * vkd3d-proton's descriptor heap path needs <= 4. */
       .minStorageBufferOffsetAlignment = PAN_ARCH >= 9 ? 4 : 16,
       /* Signed 4-bit value. */
       .minTexelOffset = -8,
@@ -1074,13 +1085,10 @@ panvk_per_arch(get_physical_device_properties)(
       .sampledImageStencilSampleCounts = sample_counts,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
+      /* v6/v7: WRITE_VALUE SYSTEM_TIMESTAMP jobs, as v9 JM (jm-v7 021). */
       .timestampComputeAndGraphics =
-         (PAN_ARCH >= 10 || pan_kmod_dev_is_kbase(device->kmod.dev)) &&
          device->kmod.dev->props.gpu_can_query_timestamp,
-      .timestampPeriod =
-         PAN_ARCH >= 10 || pan_kmod_dev_is_kbase(device->kmod.dev)
-            ? panvk_get_gpu_system_timestamp_period(device)
-            : 0,
+      .timestampPeriod = panvk_get_gpu_system_timestamp_period(device),
       .maxClipDistances = 8,
       .maxCullDistances = 8,
       .maxCombinedClipAndCullDistances = 8,
@@ -1128,7 +1136,7 @@ panvk_per_arch(get_physical_device_properties)(
       .maxMultiviewViewCount = pan_max_multiview_view_count(PAN_ARCH),
       .maxMultiviewInstanceIndex = UINT32_MAX,
       .protectedNoFault = false,
-      .maxPerSetDescriptors = UINT16_MAX,
+      .maxPerSetDescriptors = PAN_ARCH >= 9 ? UINT16_MAX : (1 << 22),
       /* Our buffer size fields allow only this much */
       .maxMemoryAllocationSize = UINT32_MAX,
 
@@ -1144,8 +1152,14 @@ panvk_per_arch(get_physical_device_properties)(
       /* VK_KHR_driver_properties */
       .driverID = VK_DRIVER_ID_MESA_PANVK,
       .conformanceVersion = get_conformance_version(),
+      /* Valhall has one 2-bit flush-to-zero mode per shader (Preserve, DX11
+       * = FP32 flushed and FP16 preserved, Always = both flushed) and no
+       * per-instruction override, so only FP32 can differ from the 16/64-bit
+       * types, and "flush FP16, preserve FP32" does not exist.
+       * shaderDenormFlushToZeroFloat16/64 are therefore not reported.
+       */
       .denormBehaviorIndependence =
-         PAN_ARCH >= 9 ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE
+         PAN_ARCH >= 9 ? VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY
                        : VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
       .shaderSignedZeroInfNanPreserveFloat16 = true,
@@ -1154,56 +1168,55 @@ panvk_per_arch(get_physical_device_properties)(
       .shaderDenormPreserveFloat16 = true,
       .shaderDenormPreserveFloat32 = true,
       .shaderDenormPreserveFloat64 = true,
-      .shaderDenormFlushToZeroFloat16 = true,
+      .shaderDenormFlushToZeroFloat16 = PAN_ARCH < 9,
       .shaderDenormFlushToZeroFloat32 = true,
-      .shaderDenormFlushToZeroFloat64 = true,
+      .shaderDenormFlushToZeroFloat64 = PAN_ARCH < 9,
       .shaderRoundingModeRTEFloat16 = true,
       .shaderRoundingModeRTEFloat32 = true,
       .shaderRoundingModeRTEFloat64 = false,
       .shaderRoundingModeRTZFloat16 = true,
       .shaderRoundingModeRTZFloat32 = true,
       .shaderRoundingModeRTZFloat64 = false,
-      .maxUpdateAfterBindDescriptorsInAllPools =
-         PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       /* VK_EXT_descriptor_indexing */
-      .maxUpdateAfterBindDescriptorsInAllPools = PAN_ARCH >= 9 ? UINT32_MAX : 0,
+      .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
       .shaderSampledImageArrayNonUniformIndexingNative = false,
       .shaderStorageBufferArrayNonUniformIndexingNative = false,
       .shaderStorageImageArrayNonUniformIndexingNative = false,
       .shaderInputAttachmentArrayNonUniformIndexingNative = false,
-      .robustBufferAccessUpdateAfterBind = PAN_ARCH >= 9,
+      .robustBufferAccessUpdateAfterBind = true,
       .quadDivergentImplicitLod = false,
       .maxPerStageDescriptorUpdateAfterBindSamplers =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLERS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLERS : v7_uab_tex,
       .maxPerStageDescriptorUpdateAfterBindUniformBuffers =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_UNIFORM_BUFFERS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_UNIFORM_BUFFERS : MAX_PER_STAGE_UNIFORM_BUFFERS,
       .maxPerStageDescriptorUpdateAfterBindStorageBuffers =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_BUFFERS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_BUFFERS : PANVK_V7_UAB_MAX,
       .maxPerStageDescriptorUpdateAfterBindSampledImages =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLED_IMAGES : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_SAMPLED_IMAGES : v7_uab_tex,
       .maxPerStageDescriptorUpdateAfterBindStorageImages =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_IMAGES : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_STORAGE_IMAGES : PANVK_V7_UAB_MAX,
       .maxPerStageDescriptorUpdateAfterBindInputAttachments =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_INPUT_ATTACHMENTS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_INPUT_ATTACHMENTS : MAX_PER_STAGE_INPUT_ATTACHMENTS,
       .maxPerStageUpdateAfterBindResources =
-         PAN_ARCH >= 9 ? MAX_PER_STAGE_RESOURCES : 0,
+         PAN_ARCH >= 9 ? MAX_PER_STAGE_RESOURCES : PANVK_V7_UAB_RESOURCES,
       .maxDescriptorSetUpdateAfterBindSamplers =
-         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLERS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLERS : v7_uab_tex,
       .maxDescriptorSetUpdateAfterBindUniformBuffers =
-         PAN_ARCH >= 9 ? MAX_PER_SET_UNIFORM_BUFFERS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_SET_UNIFORM_BUFFERS : MAX_PER_SET_UNIFORM_BUFFERS,
       .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
-         PAN_ARCH >= 9 ? MAX_DYNAMIC_UNIFORM_BUFFERS : 0,
+         PAN_ARCH >= 9 ? MAX_DYNAMIC_UNIFORM_BUFFERS : MAX_DYNAMIC_UNIFORM_BUFFERS,
       .maxDescriptorSetUpdateAfterBindStorageBuffers =
-         PAN_ARCH >= 9 ? MAX_PER_SET_STORAGE_BUFFERS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_SET_STORAGE_BUFFERS : PANVK_V7_UAB_MAX,
       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
-         PAN_ARCH >= 9 ? MAX_DYNAMIC_STORAGE_BUFFERS : 0,
+         PAN_ARCH >= 9 ? MAX_DYNAMIC_STORAGE_BUFFERS : MAX_DYNAMIC_STORAGE_BUFFERS,
       .maxDescriptorSetUpdateAfterBindSampledImages =
-         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLED_IMAGES : 0,
+         PAN_ARCH >= 9 ? MAX_PER_SET_SAMPLED_IMAGES : v7_uab_tex,
       .maxDescriptorSetUpdateAfterBindStorageImages =
-         PAN_ARCH >= 9 ? MAX_PER_SET_STORAGE_IMAGES : 0,
+         PAN_ARCH >= 9 ? MAX_PER_SET_STORAGE_IMAGES : PANVK_V7_UAB_MAX,
       .maxDescriptorSetUpdateAfterBindInputAttachments =
-         PAN_ARCH >= 9 ? MAX_PER_SET_INPUT_ATTACHMENTS : 0,
+         PAN_ARCH >= 9 ? MAX_PER_SET_INPUT_ATTACHMENTS : MAX_PER_SET_INPUT_ATTACHMENTS,
       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
                                     VK_RESOLVE_MODE_AVERAGE_BIT |
                                     VK_RESOLVE_MODE_MIN_BIT |
@@ -1341,11 +1354,6 @@ panvk_per_arch(get_physical_device_properties)(
       .image2DViewOf3DSparse = false,
       .defaultVertexAttributeValue = VK_DEFAULT_VERTEX_ATTRIBUTE_VALUE_ZERO_ZERO_ZERO_ZERO_KHR,
 
-      /* VK_KHR_maintenance10 */
-      .rgba4OpaqueBlackSwizzled = true,
-      .resolveSrgbFormatAppliesTransferFunction = true,
-      .resolveSrgbFormatSupportsTransferFunctionControl = true,
-
       /* VK_EXT_conservative_rasterization */
       .primitiveOverestimationSize = 1.0f / 512.0f,
       .maxExtraPrimitiveOverestimationSize = 0.0f,
@@ -1359,28 +1367,6 @@ panvk_per_arch(get_physical_device_properties)(
 
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = 32768,
-
-      /* VK_EXT_descriptor_heap: each heap is a resource table entry of
-       * PANVK_DESCRIPTOR_SIZE descriptors, indexed by a 24-bit handle. */
-      .samplerHeapAlignment = 64,
-      .resourceHeapAlignment = 64,
-      .maxSamplerHeapSize = PANVK_DESCRIPTOR_SIZE << 24,
-      .maxResourceHeapSize = PANVK_DESCRIPTOR_SIZE << 24,
-      .minSamplerHeapReservedRange = 0,
-      .minSamplerHeapReservedRangeWithEmbedded = 0,
-      .minResourceHeapReservedRange = 0,
-      .samplerDescriptorSize = PANVK_DESCRIPTOR_SIZE,
-      .imageDescriptorSize = PANVK_DESCRIPTOR_SIZE,
-      .bufferDescriptorSize = PANVK_DESCRIPTOR_SIZE,
-      .samplerDescriptorAlignment = PANVK_DESCRIPTOR_SIZE,
-      .imageDescriptorAlignment = PANVK_DESCRIPTOR_SIZE,
-      .bufferDescriptorAlignment = PANVK_DESCRIPTOR_SIZE,
-      .maxPushDataSize = 256, /* maxPushConstantsSize */
-      .imageCaptureReplayOpaqueDataSize = 0,
-      .maxDescriptorHeapEmbeddedSamplers = 2048,
-      .samplerYcbcrConversionCount = 1,
-      .sparseDescriptorHeaps = false,
-      .protectedDescriptorHeaps = false,
 
       /* VK_EXT_graphics_pipeline_library */
       .graphicsPipelineLibraryFastLinking = true,
@@ -1396,28 +1382,30 @@ panvk_per_arch(get_physical_device_properties)(
       .provokingVertexModePerPipeline = false,
       .transformFeedbackPreservesTriangleFanProvokingVertex = false,
 
-      /* VK_EXT_transform_feedback. The data sizes are the staging record,
-       * PANVK_XFB_MAX_RECORD_DWORDS dwords per vertex. */
-      .maxTransformFeedbackStreams = 4,
+      /* VK_EXT_multi_draw */
+      .maxMultiDrawCount = 2048,
+
+      /* VK_EXT_transform_feedback */
+      /* Streams come from a GS (v9: one without it). */
+      .maxTransformFeedbackStreams =
+         PAN_ARCH >= 10  ? 4
+                         : (PANVK_DEBUG(NO_GS) ? 1 : 4),
       .maxTransformFeedbackBuffers = 4,
       .maxTransformFeedbackBufferSize = UINT32_MAX,
-      .maxTransformFeedbackStreamDataSize = PANVK_XFB_MAX_RECORD_DWORDS * 4,
-      .maxTransformFeedbackBufferDataSize = PANVK_XFB_MAX_RECORD_DWORDS * 4,
+      .maxTransformFeedbackStreamDataSize = 512,
+      .maxTransformFeedbackBufferDataSize = 512,
       .maxTransformFeedbackBufferDataStride = 2048,
+      /* v6/v7: from the capture scan (jm-v7 016). */
       .transformFeedbackQueries = true,
-      .transformFeedbackStreamsLinesTriangles = false,
-      .transformFeedbackRasterizationStreamSelect = false,
+      .transformFeedbackStreamsLinesTriangles = PAN_ARCH >= 9,
+      .transformFeedbackRasterizationStreamSelect =
+         PAN_ARCH >= 10 || (PAN_ARCH == 9 && !PANVK_DEBUG(NO_GS)),
       .transformFeedbackDraw = true,
 
       /* VK_EXT_shader_tile_image */
       .shaderTileImageCoherentReadAccelerated = PAN_ARCH >= 9,
       .shaderTileImageReadSampleFromPixelRateInvocation = PAN_ARCH >= 9,
       .shaderTileImageReadFromHelperInvocation = PAN_ARCH >= 9,
-
-      /* VK_ANDROID_external_format_resolve */
-      .nullColorAttachmentWithExternalFormatResolve = true,
-      .externalFormatResolveChromaOffsetX = VK_CHROMA_LOCATION_MIDPOINT,
-      .externalFormatResolveChromaOffsetY = VK_CHROMA_LOCATION_MIDPOINT,
 
       /* VK_ANDROID_native_buffer */
       .sharedImage = vk_android_get_front_buffer_usage() != 0,

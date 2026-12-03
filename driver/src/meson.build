@@ -11,33 +11,36 @@ subdir('c11/impl')
 subdir('android_stub')
 subdir('util')
 
-# mali-panvk: src/mesa, src/gallium (except include) and src/virtio (except virtio-gpu)
-# are not shipped in this PanVK-only tree.
-inc_mesa = []
+inc_mesa = include_directories('mesa')
 inc_src = include_directories('.')
 inc_gallium = include_directories('gallium/include')
-inc_gallium_aux = []
-inc_amd_common = []  # mali-panvk: amd/common, amd/common/nir not shipped
+inc_gallium_aux = include_directories('gallium/auxiliary')
+inc_amd_common = include_directories('amd/common', 'amd/common/nir')
 inc_tool = include_directories('tool')
-inc_virtio = []
+inc_virtio = include_directories('virtio')
 inc_virtio_gpu = include_directories('virtio/virtio-gpu')
-inc_frontends = []
+inc_frontends = include_directories('gallium/frontends')
 pps_datasources = []
 pps_includes = []
 
-inc_llvmpipe = []
+inc_llvmpipe = include_directories('gallium/drivers/llvmpipe')
 
 if dep_llvm.found()
-  inc_amd_common_llvm = []  # mali-panvk: amd/llvm not shipped
+  inc_amd_common_llvm = include_directories('amd/llvm')
 else
   inc_amd_common_llvm = []
 endif
 
-inc_radv_bvh = []  # mali-panvk: amd/vulkan/bvh not shipped
-inc_radv_tools = []  # mali-panvk: amd/vulkan/tools not shipped
+inc_radv_bvh = include_directories('amd/vulkan/bvh')
+inc_radv_tools = include_directories('amd/vulkan/tools')
 inc_vulkan_bvh = include_directories('vulkan/runtime/bvh')
 
-glsl_util_files = []
+glsl_util_files = files(
+    'mesa/main/extensions_table.c',
+    'mesa/program/prog_parameter.c',
+    'mesa/program/symbol_table.c',
+    'mesa/program/dummy_errors.c',
+)
 
 sha1_h = custom_target(
   'git_sha1.h',
@@ -92,13 +95,13 @@ endif
 if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno')
   subdir('freedreno')
 endif
-if with_imagination_vk or with_tools.contains('imagination') or get_option('html-docs').allowed()
+if with_imagination_vk or with_tools.contains('imagination')
   subdir('imagination')
 endif
 if with_any_intel
   subdir('intel')
 endif
-if with_gallium_lima or with_any_panfrost
+if with_gallium_panfrost or with_gallium_lima or with_panfrost_vk or with_tools.contains('panfrost')
   subdir('panfrost')
 endif
 if with_microsoft_clc or with_gallium_d3d12 or with_spirv_to_dxil or with_microsoft_vk

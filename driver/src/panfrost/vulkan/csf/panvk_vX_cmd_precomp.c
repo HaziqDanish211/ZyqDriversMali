@@ -31,8 +31,6 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
 
 
    struct panvk_cmd_buffer *cmdbuf = ctx->cmdbuf;
-   const enum panvk_subqueue_id subq =
-      ctx->on_vt ? PANVK_SUBQUEUE_VERTEX_TILER : PANVK_SUBQUEUE_COMPUTE;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
@@ -62,19 +60,13 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       cmdbuf, shader, &dim, grid.csf.dynamic_count);
    assert(tsd);
 
-   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, subq);
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
    const struct cs_tracing_ctx *tracing_ctx =
-      &cmdbuf->state.cs[subq].tracing;
+      &cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].tracing;
 
-   /* Copy the global TLS pointer and size to the per-job TSD. */
+   /* Copy the global TLS pointer to the per-job TSD. */
    if (shader->info.tls_size) {
-      cs_move64_to(b, cs_scratch_reg64(b, 0), cmdbuf->state.tls.desc.gpu);
-      cs_load32_to(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
-      cs_load64_to(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
-      cs_move64_to(b, cs_scratch_reg64(b, 0), tsd);
-      cs_store32(b, cs_scratch_reg32(b, 4), cs_scratch_reg64(b, 0), 0);
-      cs_store64(b, cs_scratch_reg64(b, 2), cs_scratch_reg64(b, 0), 8);
-      cs_flush_stores(b);
+      panvk_per_arch(cmd_copy_tls_to_tsd)(cmdbuf, b, tsd);
    }
 
    cs_update_compute_ctx(b) {
@@ -86,10 +78,8 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       uint64_t fau_ptr = push_uniforms.gpu | (fau_count << 56);
       cs_move64_to(b, cs_reg64(b, PANVK_PRECOMP_FAU), fau_ptr);
 
-      uint64_t spd_addr =
-         pan_shader_get_spd_addr(&shader->info,
-	                         panvk_priv_mem_dev_addr(shader->spd));
-      cs_move64_to(b, cs_reg64(b, PANVK_PRECOMP_SPD), spd_addr);
+      cs_move64_to(b, cs_reg64(b, PANVK_PRECOMP_SPD),
+                   panvk_priv_mem_dev_addr(shader->spd));
 
       cs_move64_to(b, cs_reg64(b, PANVK_PRECOMP_TSD), tsd);
 
@@ -148,7 +138,7 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
       }
    }
 
-   cs_next_iter_sb(cmdbuf, subq,
+   cs_next_iter_sb(cmdbuf, PANVK_SUBQUEUE_COMPUTE,
                    cs_scratch_reg_tuple(b, 0, 2));
 
    unsigned task_axis = MALI_TASK_AXIS_X;
@@ -169,12 +159,6 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
    }
    cs_trace_run_compute(b, tracing_ctx, cs_scratch_reg_tuple(b, 0, 4),
                         task_increment, task_axis, PANVK_PRECOMP_RES_SEL);
-
-   if (ctx->on_vt) {
-      /* Whatever follows on this queue consumes the result. */
-      cs_wait_slots(b, dev->csf.sb.all_iters_mask);
-      return;
-   }
 
    if (barrier & PANLIB_BARRIER_CSF_SYNC)
       panvk_per_arch(cmd_signal_barrier)(cmdbuf, PANVK_CSF_BARRIER_SYNC);

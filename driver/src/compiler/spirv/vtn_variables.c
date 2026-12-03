@@ -1019,8 +1019,6 @@ vtn_get_builtin_location(struct vtn_builder *b,
    case SpvBuiltInSampleMask:
       if (*mode == nir_var_shader_out) {
          *location = FRAG_RESULT_SAMPLE_MASK;
-         assert(b->shader->info.stage == MESA_SHADER_FRAGMENT);
-         b->shader->info.fs.sample_mask_out_declared = true;
       } else {
          *location = SYSTEM_VALUE_SAMPLE_MASK_IN;
          set_mode_system_value(b, mode);
@@ -1553,13 +1551,6 @@ apply_var_decoration(struct vtn_builder *b,
       vtn_fail_if(b->shader->info.stage != MESA_SHADER_FRAGMENT,
                   "PerVertexKHR decoration only allowed in Fragment shaders");
       var_data->per_vertex = true;
-      break;
-
-   case SpvDecorationPassthroughNV:
-      /* SPV_NV_geometry_shader_passthrough. */
-      vtn_fail_if(b->shader->info.stage != MESA_SHADER_GEOMETRY,
-                  "PassthroughNV decoration only allowed in Geometry shaders");
-      var_data->passthrough = true;
       break;
 
    case SpvDecorationNodeMaxPayloadsAMDX:

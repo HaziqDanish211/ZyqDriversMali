@@ -89,6 +89,16 @@ def main():
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'libvulkan_panfrost.so')
         z.write(os.path.join(ROOT, 'android', 'NOTICE.txt'), 'NOTICE.txt')
+        z.write(os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'), 'THIRD_PARTY_NOTICES.md')
+        for license_dir in ('LICENSES', 'licenses'):
+            license_root = os.path.join(ROOT, license_dir)
+            if not os.path.isdir(license_root):
+                continue
+            for current, dirs, files in os.walk(license_root):
+                dirs.sort()
+                for filename in sorted(files):
+                    path = os.path.join(current, filename)
+                    z.write(path, os.path.relpath(path, ROOT))
     print('packaged %s (%s, %.1f MB)' % (zip_path, vulkan, os.path.getsize(zip_path) / 1e6))
 
 

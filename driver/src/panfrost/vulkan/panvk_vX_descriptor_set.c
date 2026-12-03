@@ -32,11 +32,9 @@
 #include "panvk_image.h"
 #include "panvk_image_view.h"
 #include "panvk_macros.h"
+#include "panvk_perf_knobs.h"
 #include "panvk_priv_bo.h"
 #include "panvk_sampler.h"
-
-#include "pan_buffer.h"
-#include "pan_desc.h"
 
 static const void *
 get_desc_slot_ptr(struct panvk_descriptor_set *set, uint32_t binding,
@@ -91,53 +89,69 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
       write_desc(set, binding, elem, &null_desc, (subdesc));                   \
    } while (0)
 #else
-/* See panvk_device::null_descs. */
+#define write_nulldesc(set, binding, elem, subdesc)                            \
+   do {                                                                        \
+   } while (0)
+
+/* nullDescriptor on Bifrost, see panvk_device::null_descs. A push set has
+ * no object base, the layout always has one.
+ * Ported from JimVulkan/mesa-unified-drivers (MIT, Copyright 2026
+ * XclipseTools).
+ */
 static void
-write_nulldesc_v7(struct panvk_descriptor_set *set, uint32_t binding, uint32_t elem,
-                  struct panvk_subdesc_info subdesc, VkDescriptorType type)
+write_nulldesc_v7(struct panvk_descriptor_set *set, uint32_t binding,
+                  uint32_t elem, struct panvk_subdesc_info subdesc,
+                  VkDescriptorType type)
 {
-   const struct panvk_device *dev = to_panvk_device(set->base.device);
-   const uint32_t *desc;
-   uint32_t zero[8] = {0};
+   const struct panvk_device *dev =
+      to_panvk_device(set->layout->vk.base.device);
+   uint32_t zero[PANVK_DESCRIPTOR_SIZE / 4] = {0};
+   const uint32_t *desc = NULL;
+
+   if (!dev->null_descs.valid)
+      return;
 
    switch (type) {
    case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
    case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-      desc = dev->null_descs.valid ? dev->null_descs.tex : NULL;
+      desc = dev->null_descs.tex;
       break;
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-      desc = dev->null_descs.valid ? dev->null_descs.img : NULL;
+      desc = dev->null_descs.img;
       break;
    case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-      desc = dev->null_descs.valid ? dev->null_descs.texel : NULL;
+      desc = dev->null_descs.texel;
       break;
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
-      /* Size 0 behind the bounds check that nullDescriptor forces on (panvk_ssbo_robustness). */
+      /* Size 0 behind the bounds check null descriptors force on
+       * (panvk_ssbo_robustness()).
+       */
       struct panvk_ssbo_addr *ssbo = (struct panvk_ssbo_addr *)zero;
       ssbo->base_addr = dev->null_descs.zero_addr;
       desc = zero;
       break;
    }
-   default:
-      /* The 4 KB of zeroes as a UBO: a null UBO only has to read zeros. Not a 0-entry UBO: a
-       * pointer 0 read-faults the job, and 0 entries at a mapped pointer made the job end
-       * TERMINATED (measured). */
-      pan_pack((struct mali_uniform_buffer_packed *)zero, UNIFORM_BUFFER, cfg) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      /* The zeroed page as a UBO. Not a 0-entry UBO: JimVulkan measured a
+       * job reading through a 0-entry UBO end TERMINATED, and pointer 0
+       * read-faults.
+       */
+      pan_pack((struct mali_uniform_buffer_packed *)zero, UNIFORM_BUFFER,
+               cfg) {
          cfg.pointer = dev->null_descs.zero_addr;
-         cfg.entries = 4096 / 16;
+         cfg.entries = PANVK_NULL_UBO_ENTRIES;
       }
       desc = zero;
       break;
+   default:
+      return;
    }
-   if (desc)
-      write_desc_data(set, binding, elem, subdesc, 0, desc, PANVK_DESCRIPTOR_SIZE);
-}
 
-#define write_nulldesc(set, binding, elem, subdesc)                            \
-   do {                                                                        \
-   } while (0)
+   write_desc_data(set, binding, elem, subdesc, 0, desc,
+                   PANVK_DESCRIPTOR_SIZE);
+}
 #endif
 
 static void
@@ -282,15 +296,29 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
    uint64_t dev_addr = 0x8ull << 60;
    uint64_t range = 0;
 
+   const struct panvk_descriptor_set_binding_layout *binding_layout =
+      &set->layout->bindings[binding];
+
    if (info->buffer != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(panvk_buffer, buffer, info->buffer);
 
       dev_addr = panvk_buffer_gpu_ptr(buffer, info->offset);
       range = panvk_buffer_range(buffer, info->offset, info->range);
    }
-
-   const struct panvk_descriptor_set_binding_layout *binding_layout =
-      &set->layout->bindings[binding];
+#if PAN_ARCH < 9
+   else if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+      /* A null dynamic UBO reads the zeroed page (see write_nulldesc_v7()).
+       * A null dynamic SSBO keeps size 0 at the sink address: its accesses
+       * are bounds checked.
+       */
+      const struct panvk_device *dev =
+         to_panvk_device(set->layout->vk.base.device);
+      if (dev->null_descs.valid) {
+         dev_addr = dev->null_descs.zero_addr;
+         range = PANVK_NULL_UBO_ENTRIES * 16;
+      }
+   }
+#endif
    uint32_t dyn_buf_idx = binding_layout->desc_idx + elem;
 
    assert(range <= UINT32_MAX);
@@ -325,6 +353,17 @@ write_buffer_view_desc(struct panvk_descriptor_set *set,
       .attr_buf_desc = view->descs.attrib_buf,
       .attr_desc = view->descs.attrib,
    };
+
+   /* jm-v7 116: the element count for the bindless texel buffer bounds
+    * check (build_bindless_buf_texel()), computed from the packed words the
+    * shader read before: (size - offset) / stride, size and stride in
+    * ATTRIBUTE_BUFFER words 3 and 2, offset in ATTRIBUTE word 1.
+    */
+   const uint32_t *buf_w = (const uint32_t *)&padded_desc.attr_buf_desc;
+   const uint32_t *attr_w = (const uint32_t *)&padded_desc.attr_desc;
+   const uint32_t stride = MAX2(buf_w[2], 1), size = buf_w[3];
+   const uint32_t offset = attr_w[1];
+   padded_desc.pad[0] = size >= offset ? (size - offset) / stride : 0;
 
    write_desc(set, binding, elem, &padded_desc, NO_SUBDESC);
 #else
@@ -361,6 +400,8 @@ panvk_desc_pool_free_set(struct panvk_descriptor_pool *pool,
             set->desc_count * PANVK_DESCRIPTOR_SIZE);
 
       BITSET_SET(pool->free_sets, set_idx);
+      pool->free_sets_hint =
+         MIN2(pool->free_sets_hint, (uint32_t)(set_idx / BITSET_WORDBITS));
 
       /* Discard constness to call vk_descriptor_set_layout_unref(). */
       struct panvk_descriptor_set_layout *set_layout =
@@ -402,9 +443,9 @@ panvk_init_pool_memory(struct panvk_device *device,
    if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)) {
       uint32_t bo_flags =
          panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP);
-      VkResult result = panvk_priv_bo_create(device, pool_size, bo_flags,
+      VkResult result = panvk_priv_bo_create_kind(device, pool_size, bo_flags,
                                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
-                                             &pool->desc_bo);
+                                             &pool->desc_bo, PANVK_MEM_DESC_POOL);
       if (result != VK_SUCCESS)
          return result;
 
@@ -604,10 +645,21 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
    }
 
    uint64_t descs_size = num_descs * PANVK_DESCRIPTOR_SIZE;
+
+   /* Perf review M3: the search for the lowest free set used to start at
+    * word 0, so filling a pool cost O(sets / 32) per allocation. The words
+    * below free_sets_hint are all 0 (every free path lowers the hint), so
+    * starting there finds the same set. PANVK_DESC_POOL_HINT=0 = 114. */
+   const uint32_t hint =
+      PANVK_PERF(DESC_POOL_HINT) ? pool->free_sets_hint : 0;
    uint32_t first_free_set =
-      __bitset_ffs(pool->free_sets, BITSET_WORDS(pool->max_sets));
+      __bitset_ffs(pool->free_sets + hint,
+                   BITSET_WORDS(pool->max_sets) - hint);
+   if (first_free_set)
+      first_free_set += hint * BITSET_WORDBITS;
    if (first_free_set == 0 || pool->desc_heap.free_size < descs_size)
       return panvk_error(pool, VK_ERROR_OUT_OF_POOL_MEMORY);
+   pool->free_sets_hint = (first_free_set - 1) / BITSET_WORDBITS;
 
    uint64_t descs_dev_addr = 0;
    if (num_descs) {
@@ -721,10 +773,28 @@ panvk_per_arch(ResetDescriptorPool)(VkDevice _device, VkDescriptorPool _pool,
 {
    VK_FROM_HANDLE(panvk_descriptor_pool, pool, _pool);
 
-   for (uint32_t i = 0; i < pool->max_sets; i++)
-      panvk_desc_pool_free_set(pool, &pool->sets[i]);
+   if (PANVK_PERF(DESC_POOL_HINT)) {
+      /* Visit the allocated sets (the 0 bits of free_sets) a word at a time
+       * instead of testing every slot. */
+      for (uint32_t w = 0; w < BITSET_WORDS(pool->max_sets); w++) {
+         BITSET_WORD used = ~pool->free_sets[w];
+
+         while (used) {
+            const uint32_t i = w * BITSET_WORDBITS + u_bit_scan(&used);
+
+            if (i >= pool->max_sets)
+               break;
+
+            panvk_desc_pool_free_set(pool, &pool->sets[i]);
+         }
+      }
+   } else {
+      for (uint32_t i = 0; i < pool->max_sets; i++)
+         panvk_desc_pool_free_set(pool, &pool->sets[i]);
+   }
 
    BITSET_SET_COUNT(pool->free_sets, 0, pool->max_sets);
+   pool->free_sets_hint = 0;
    return VK_SUCCESS;
 }
 
@@ -1029,198 +1099,3 @@ void panvk_per_arch(descriptor_set_flush)(struct panvk_descriptor_set *set)
    set->descs.dirty_min = SIZE_MAX;
    set->descs.dirty_max = 0;
 }
-
-#if PAN_ARCH >= 9
-/* VK_EXT_descriptor_heap */
-
-/* Returns the GPU address of a copy of a texture payload owned by the image,
- * or 0 on allocation failure. */
-static uint64_t
-get_heap_payload(struct panvk_device *dev, struct panvk_image *image,
-                 const void *data, uint32_t size)
-{
-   uint64_t addr = 0;
-
-   simple_mtx_lock(&image->heap_payloads.lock);
-
-   util_dynarray_foreach(&image->heap_payloads.entries,
-                         struct panvk_heap_payload, p) {
-      if (p->size == size && !memcmp(p->data, data, size)) {
-         addr = panvk_priv_mem_dev_addr(p->mem);
-         goto out;
-      }
-   }
-
-   struct panvk_heap_payload p = {
-      .data = malloc(size),
-      .size = size,
-   };
-   if (!p.data)
-      goto out;
-
-   memcpy(p.data, data, size);
-   /* Over-aligned on purpose: the payload keeps its offsets relative to the
-    * view's allocation, whose alignment it then still satisfies. */
-   p.mem = panvk_pool_upload_aligned(&dev->mempools.rw, data, size, 256);
-   if (!panvk_priv_mem_check_alloc(p.mem)) {
-      free(p.data);
-      goto out;
-   }
-
-   util_dynarray_append(&image->heap_payloads.entries, p);
-   addr = panvk_priv_mem_dev_addr(p.mem);
-
-out:
-   simple_mtx_unlock(&image->heap_payloads.lock);
-   return addr;
-}
-
-static void
-write_heap_null_desc(void *dst)
-{
-   pan_cast_and_pack(dst, NULL_DESCRIPTOR, cfg)
-      ;
-}
-
-/* Texture descriptors point at a payload in the view's memory. The view is
- * temporary, so the payload moves to the image and the descriptor's Surfaces
- * pointer follows it. */
-static void
-write_heap_image_desc(struct panvk_device *dev,
-                      const VkImageDescriptorInfoEXT *info,
-                      VkDescriptorType type, void *dst)
-{
-   VkImageView view_h;
-
-   if (!info || !info->pView ||
-       panvk_per_arch(CreateImageView)(panvk_device_to_handle(dev),
-                                       info->pView, NULL,
-                                       &view_h) != VK_SUCCESS) {
-      write_heap_null_desc(dst);
-      return;
-   }
-
-   VK_FROM_HANDLE(panvk_image_view, view, view_h);
-   struct panvk_image *image =
-      container_of(view->vk.image, struct panvk_image, vk);
-   struct mali_texture_packed desc = type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                        ? view->descs.storage_tex[0]
-                                        : view->descs.tex[0];
-   const uint64_t view_mem = panvk_priv_mem_dev_addr(view->mem);
-   uint64_t surfaces;
-
-   STATIC_ASSERT(sizeof(desc) == PANVK_DESCRIPTOR_SIZE);
-   memcpy(&surfaces, (uint8_t *)&desc + 16, sizeof(surfaces));
-
-   if (view->mem_size && surfaces >= view_mem &&
-       surfaces < view_mem + view->mem_size) {
-      uint64_t payload =
-         get_heap_payload(dev, image, panvk_priv_mem_host_addr(view->mem),
-                          view->mem_size);
-      if (payload) {
-         surfaces = payload + (surfaces - view_mem);
-         memcpy((uint8_t *)&desc + 16, &surfaces, sizeof(surfaces));
-         memcpy(dst, &desc, sizeof(desc));
-      } else {
-         write_heap_null_desc(dst);
-      }
-   } else {
-      write_heap_null_desc(dst);
-   }
-
-   panvk_per_arch(DestroyImageView)(panvk_device_to_handle(dev), view_h, NULL);
-}
-
-static void
-write_heap_buffer_desc(const VkDeviceAddressRangeEXT *range,
-                       VkDescriptorType type, void *dst)
-{
-   if (!range || !range->address) {
-      write_heap_null_desc(dst);
-      return;
-   }
-
-   const bool is_ssbo = type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-   assert(range->size <= UINT32_MAX);
-
-   pan_cast_and_pack(dst, BUFFER, cfg) {
-      cfg.address = range->address;
-      cfg.size = align(range->size, is_ssbo ? 4 : 16);
-   }
-}
-
-static void
-write_heap_texel_buffer_desc(const VkTexelBufferDescriptorInfoEXT *info,
-                             void *dst)
-{
-   if (!info || !info->addressRange.address) {
-      write_heap_null_desc(dst);
-      return;
-   }
-
-   enum pipe_format pfmt = vk_format_to_pipe_format(info->format);
-   struct pan_buffer_view bview = {
-      .format = pfmt,
-      .width_el = info->addressRange.size / util_format_get_blocksize(pfmt),
-      .base = info->addressRange.address,
-   };
-
-   GENX(pan_buffer_texture_emit)(&bview, dst);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_per_arch(WriteSamplerDescriptorsEXT)(
-   VkDevice _device, uint32_t samplerCount,
-   const VkSamplerCreateInfo *pSamplers,
-   const VkHostAddressRangeEXT *pDescriptors)
-{
-   for (uint32_t i = 0; i < samplerCount; i++) {
-      struct vk_sampler_state state;
-      struct mali_sampler_packed desc;
-
-      vk_sampler_state_init(&state, &pSamplers[i]);
-      panvk_per_arch(sampler_state_fill_desc)(&state, &desc);
-
-      assert(pDescriptors[i].size >= sizeof(desc));
-      memcpy(pDescriptors[i].address, &desc, sizeof(desc));
-   }
-
-   return VK_SUCCESS;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_per_arch(WriteResourceDescriptorsEXT)(
-   VkDevice _device, uint32_t resourceCount,
-   const VkResourceDescriptorInfoEXT *pResources,
-   const VkHostAddressRangeEXT *pDescriptors)
-{
-   VK_FROM_HANDLE(panvk_device, dev, _device);
-
-   for (uint32_t i = 0; i < resourceCount; i++) {
-      const VkResourceDescriptorInfoEXT *res = &pResources[i];
-      void *dst = pDescriptors[i].address;
-
-      assert(pDescriptors[i].size >= PANVK_DESCRIPTOR_SIZE);
-
-      switch (res->type) {
-      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
-      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
-         write_heap_image_desc(dev, res->data.pImage, res->type, dst);
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
-         write_heap_buffer_desc(res->data.pAddressRange, res->type, dst);
-         break;
-      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
-      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
-         write_heap_texel_buffer_desc(res->data.pTexelBuffer, dst);
-         break;
-      default:
-         UNREACHABLE("Unsupported descriptor heap resource type");
-      }
-   }
-
-   return VK_SUCCESS;
-}
-#endif

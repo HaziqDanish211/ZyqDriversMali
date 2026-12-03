@@ -176,7 +176,7 @@ os_log_message(const char *message)
  *
  */
 static char *
-os_get_android_option_uncached(const char *name)
+os_get_android_option(const char *name)
 {
    static thread_local char os_android_option_value[PROP_VALUE_MAX];
    char key[PROP_NAME_MAX];
@@ -194,15 +194,7 @@ os_get_android_option_uncached(const char *name)
    }
 
    /* prefixes to search sorted by preference */
-   const char *prefices[] =
-   {
-      "debug.",
-      "vendor.",
-#if ANDROID_API_LEVEL < 33
-      /* Before Android T, non-prefixed sysprops were allowed */
-      "",
-#endif
-   };
+   const char *prefices[] = { "debug.", "vendor.", "" };
    char full_key[PROP_NAME_MAX];
    int len = 0;
    for (int i = 0; i < ARRAY_SIZE(prefices); i++) {
@@ -215,45 +207,40 @@ os_get_android_option_uncached(const char *name)
    return NULL;
 }
 
-/* Cache every answer, "not set" included: some options are read per shader, and each miss probes
- * debug./vendor./mesa. properties (vendor.* denials spam the log). */
-#define OS_ANDROID_OPTION_CACHE_SIZE 64
-static struct {
-   char *name;
-   char *value;
-} os_android_option_cache[OS_ANDROID_OPTION_CACHE_SIZE];
-static unsigned os_android_option_cache_count;
-static simple_mtx_t os_android_option_cache_mtx = SIMPLE_MTX_INITIALIZER;
+/* Every miss above is three property lookups, and for an app context each
+ * denied lookup is also logged by libc: about 1 ms per call. Some options are
+ * read per object (vkCreateImage reads two), which added up to over 100 ms
+ * of a game's load. Look each name up once; properties are not expected to
+ * change while the driver runs.
+ */
+static struct hash_table *android_option_tbl;
+static simple_mtx_t android_option_mtx = SIMPLE_MTX_INITIALIZER;
 
 static const char *
-os_get_android_option(const char *name)
+os_get_android_option_cached(const char *name)
 {
-   const char *ret;
-   simple_mtx_lock(&os_android_option_cache_mtx);
-   for (unsigned i = 0; i < os_android_option_cache_count; i++) {
-      if (!strcmp(os_android_option_cache[i].name, name)) {
-         ret = os_android_option_cache[i].value;
-         simple_mtx_unlock(&os_android_option_cache_mtx);
-         return ret;
+   const char *opt;
+
+   simple_mtx_lock(&android_option_mtx);
+   if (!android_option_tbl)
+      android_option_tbl = _mesa_hash_table_create(NULL, _mesa_hash_string,
+                                                   _mesa_key_string_equal);
+   struct hash_entry *entry =
+      android_option_tbl ? _mesa_hash_table_search(android_option_tbl, name)
+                         : NULL;
+   if (entry) {
+      opt = entry->data;
+   } else {
+      opt = os_get_android_option(name);
+      char *key = android_option_tbl ? ralloc_strdup(android_option_tbl, name)
+                                     : NULL;
+      if (key) {
+         opt = ralloc_strdup(android_option_tbl, opt);
+         _mesa_hash_table_insert(android_option_tbl, key, (void *)opt);
       }
    }
-   const char *value = os_get_android_option_uncached(name);
-   ret = value;
-   if (os_android_option_cache_count < OS_ANDROID_OPTION_CACHE_SIZE) {
-      char *name_dup = strdup(name);
-      char *value_dup = value ? strdup(value) : NULL;
-      if (name_dup && (!value || value_dup)) {
-         os_android_option_cache[os_android_option_cache_count].name = name_dup;
-         os_android_option_cache[os_android_option_cache_count].value = value_dup;
-         os_android_option_cache_count++;
-         ret = value_dup;
-      } else {
-         free(name_dup);
-         free(value_dup);
-      }
-   }
-   simple_mtx_unlock(&os_android_option_cache_mtx);
-   return ret;
+   simple_mtx_unlock(&android_option_mtx);
+   return opt;
 }
 #endif
 
@@ -288,7 +275,7 @@ os_get_option_internal(const char *name, bool use_secure_getenv)
    }
 #if DETECT_OS_ANDROID
    if (!opt) {
-      opt = os_get_android_option(name);
+      opt = os_get_android_option_cached(name);
    }
 #endif
    return opt;
@@ -408,7 +395,7 @@ os_set_option(const char *name, const char *value, bool override)
 bool
 os_get_total_physical_memory(uint64_t *size)
 {
-#if HAVE_SYSCONF && HAVE_SC_PHYS_PAGES
+#if HAVE_SYSCONF
    const long phys_pages = sysconf(_SC_PHYS_PAGES);
    const long page_size = sysconf(_SC_PAGESIZE);
 

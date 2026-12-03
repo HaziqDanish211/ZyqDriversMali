@@ -51,10 +51,6 @@ extern "C" {
 #define UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY      (1 << 0)
 #define UTIL_QUEUE_INIT_RESIZE_IF_FULL            (1 << 1)
 #define UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY  (1 << 2)
-/* Wake a thread which waits for a free slot in a full queue once the queue
- * is half empty instead of after every job.
- */
-#define UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY        (1 << 3)
 
 #if UTIL_FUTEX_SUPPORTED
 #define UTIL_QUEUE_FENCE_FUTEX
@@ -236,6 +232,9 @@ struct util_queue {
    int num_queued;
    unsigned max_threads;
    unsigned num_threads; /* decreasing this number will terminate threads */
+   /* Set in a fork() child: the workers stayed in the parent, so the child
+    * starts its own worker at its first util_queue_add_job. */
+   bool respawn_after_fork;
    int max_jobs;
    int write_idx, read_idx; /* ring buffer pointers */
    size_t total_jobs_size;  /* memory use of all jobs in the queue */

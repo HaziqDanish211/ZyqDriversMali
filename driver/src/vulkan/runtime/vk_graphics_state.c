@@ -1,7 +1,6 @@
 #include "vk_graphics_state.h"
 
 #include "vk_alloc.h"
-#include "vk_android.h"
 #include "vk_command_buffer.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device.h"
@@ -516,24 +515,6 @@ vk_viewport_state_init(struct vk_viewport_state *vp,
                               PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT);
       if (vp_dcc_info != NULL)
          vp->depth_clip_negative_one_to_one = vp_dcc_info->negativeOneToOne;
-   }
-
-   /* VK_NV_viewport_swizzle. There is no dynamic state for this in RADV -- the
-    * swizzle is compiled into the last pre-rasterization stage.
-    */
-   const VkPipelineViewportSwizzleStateCreateInfoNV *vp_sw_info =
-      vk_find_struct_const(vp_info->pNext,
-                           PIPELINE_VIEWPORT_SWIZZLE_STATE_CREATE_INFO_NV);
-   if (vp_sw_info != NULL && vp_sw_info->viewportCount > 0) {
-      assert(vp_sw_info->viewportCount <= MESA_VK_MAX_VIEWPORTS);
-      vp->swizzle_count = MIN2(vp_sw_info->viewportCount, MESA_VK_MAX_VIEWPORTS);
-
-      for (uint32_t i = 0; i < vp->swizzle_count; i++) {
-         vp->swizzles[i][0] = vp_sw_info->pViewportSwizzles[i].x;
-         vp->swizzles[i][1] = vp_sw_info->pViewportSwizzles[i].y;
-         vp->swizzles[i][2] = vp_sw_info->pViewportSwizzles[i].z;
-         vp->swizzles[i][3] = vp_sw_info->pViewportSwizzles[i].w;
-      }
    }
 
    if (!IS_DYNAMIC(VP_DEPTH_CLAMP_RANGE)) {
@@ -1327,14 +1308,6 @@ vk_render_pass_state_init(struct vk_render_pass_state *rp,
    if (r_info == NULL)
       return;
 
-   VkPipelineRenderingCreateInfo local_rendering_info;
-   VkFormat local_color_format;
-   if (vk_android_is_efr_pipeline_rendering_info(info, r_info)) {
-      r_info = vk_android_get_efr_pipeline_rendering_info(
-         info, r_info, &local_rendering_info,
-         &local_color_format);
-   }
-
    const VkCustomResolveCreateInfoEXT *crc_info =
       vk_find_struct_const(info->pNext, CUSTOM_RESOLVE_CREATE_INFO_EXT);
    rp->custom_resolve = crc_info != NULL && crc_info->customResolve;
@@ -1846,12 +1819,10 @@ vk_graphics_pipeline_state_fill(const struct vk_device *device,
    const VkPipelineFragmentShadingRateStateCreateInfoKHR *fsr_info =
       vk_find_struct_const(info->pNext, PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR);
 
-   const VkRenderingInputAttachmentIndexInfoKHR *ial_info = NULL;
-   if (needs & MESA_VK_GRAPHICS_STATE_INPUT_ATTACHMENT_MAP_BIT) {
-      ial_info = !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
-                            : vk_find_struct_const(
-                                info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
-   }
+   const VkRenderingInputAttachmentIndexInfoKHR *ial_info =
+      !driver_rp ? vk_get_pipeline_rendering_ial_info(info)
+                 : vk_find_struct_const(
+                      info->pNext, RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR);
 
    const VkRenderingAttachmentLocationInfoKHR *cal_info =
       vk_find_struct_const(info->pNext, RENDERING_ATTACHMENT_LOCATION_INFO_KHR);

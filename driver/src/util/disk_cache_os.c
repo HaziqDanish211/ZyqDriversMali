@@ -37,6 +37,7 @@
 #include "util/u_debug.h"
 #include "util/disk_cache.h"
 #include "util/disk_cache_os.h"
+#include "util/u_android_app_dir.h"
 
 #if DETECT_OS_WINDOWS
 
@@ -95,7 +96,6 @@ disk_cache_get_function_identifier(void *ptr, blake3_hasher *ctx)
 #include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <unistd.h>
 #include "utime.h"
 
@@ -483,7 +483,7 @@ write_all(int fd, const void *buf, size_t count)
 }
 
 /* Evict least recently used cache item */
-bool
+void
 disk_cache_evict_lru_item(struct disk_cache *cache)
 {
    char *dir_path;
@@ -495,7 +495,7 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
     */
    uint64_t rand64 = rand_xorshift128plus(cache->seed_xorshift128plus);
    if (asprintf(&dir_path, "%s/%02" PRIx64 , cache->path, rand64 & 0xff) < 0)
-      return false;
+      return;
 
    size_t size = unlink_lru_file_from_directory(dir_path);
 
@@ -503,7 +503,7 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
 
    if (size) {
       p_atomic_add(&cache->size->value, - (uint64_t)size);
-      return true;
+      return;
    }
 
    /* In the case where the random choice of directory didn't find
@@ -517,7 +517,7 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
    struct list_head *lru_file_list =
       choose_lru_file_matching(cache->path, is_two_character_sub_directory);
    if (lru_file_list == NULL)
-      return false;
+      return;
 
    assert(!list_is_empty(lru_file_list));
 
@@ -530,82 +530,6 @@ disk_cache_evict_lru_item(struct disk_cache *cache)
 
    if (size)
       p_atomic_add(&cache->size->value, - (uint64_t)size);
-
-   return size > 0;
-}
-
-bool
-disk_cache_size_is_valid(struct disk_cache *cache)
-{
-   uint64_t size = p_atomic_read_relaxed(&cache->size->value);
-
-   if (size % 512)
-      return false;
-
-   struct statvfs vfs;
-   if (statvfs(cache->path, &vfs) == 0 &&
-       size > (uint64_t)vfs.f_blocks * vfs.f_frsize)
-      return false;
-
-   return true;
-}
-
-#define DISK_CACHE_STALE_TMP_AGE (60 * 60)
-
-void
-disk_cache_recompute_size(struct disk_cache *cache)
-{
-   uint64_t total = 0;
-   time_t now = time(NULL);
-
-   for (unsigned i = 0; i < 256; i++) {
-      char *dir_path;
-      if (asprintf(&dir_path, "%s/%02x", cache->path, i) < 0)
-         continue;
-
-      DIR *dir = opendir(dir_path);
-      free(dir_path);
-      if (dir == NULL)
-         continue;
-
-      const int dir_fd = dirfd(dir);
-      struct dirent *dir_ent;
-      while ((dir_ent = readdir(dir)) != NULL) {
-         struct stat sb;
-         if (fstatat(dir_fd, dir_ent->d_name, &sb, AT_SYMLINK_NOFOLLOW) != 0 ||
-             !S_ISREG(sb.st_mode))
-            continue;
-
-         size_t len = strlen(dir_ent->d_name);
-         if (len >= 4 && strcmp(&dir_ent->d_name[len - 4], ".tmp") == 0) {
-            if (now - sb.st_mtime > DISK_CACHE_STALE_TMP_AGE) {
-               int fd = openat(dir_fd, dir_ent->d_name, O_WRONLY | O_CLOEXEC);
-               if (fd != -1) {
-#ifdef HAVE_FLOCK
-                  int err = flock(fd, LOCK_EX | LOCK_NB);
-#else
-                  struct flock lock = {
-                     .l_start = 0,
-                     .l_len = 0,
-                     .l_type = F_WRLCK,
-                     .l_whence = SEEK_SET
-                  };
-                  int err = fcntl(fd, F_SETLK, &lock);
-#endif
-                  if (err == 0)
-                     unlinkat(dir_fd, dir_ent->d_name, 0);
-                  close(fd);
-               }
-            }
-            continue;
-         }
-
-         total += (uint64_t)sb.st_blocks * 512;
-      }
-      closedir(dir);
-   }
-
-   p_atomic_set(&cache->size->value, total);
 }
 
 void
@@ -617,10 +541,10 @@ disk_cache_evict_item(struct disk_cache *cache, char *filename)
       return;
    }
 
-   int ret = unlink(filename);
+   unlink(filename);
    free(filename);
 
-   if (ret == 0 && sb.st_blocks)
+   if (sb.st_blocks)
       p_atomic_add(&cache->size->value, - (uint64_t)sb.st_blocks * 512);
 }
 
@@ -967,18 +891,6 @@ disk_cache_write_item_to_disk(struct disk_cache_put_job *dc_job,
  * If the mkdir param is set we create the directory if it doesn't already
  * exist, if it does not exist and the param is false NULL will be returned.
  */
-/* Xclipse (Android): see disk_cache_set_default_dir() in disk_cache.h. */
-static char disk_cache_default_dir[512];
-
-void
-disk_cache_set_default_dir(const char *dir)
-{
-   if (!dir)
-      disk_cache_default_dir[0] = '\0';
-   else
-      snprintf(disk_cache_default_dir, sizeof(disk_cache_default_dir), "%s", dir);
-}
-
 const char *
 disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
                               const char *driver_id,
@@ -1015,23 +927,37 @@ disk_cache_generate_cache_dir(void *mem_ctx, const char *gpu_name,
          return NULL;
    }
 
-   /* Android: the driver-supplied app-private directory, ahead of XDG/HOME. */
-   if (path == NULL && disk_cache_default_dir[0]) {
-      path = concatenate_and_mkdir(mem_ctx, disk_cache_default_dir, cache_dir_name, mkdir);
-      if (!path)
-         return NULL;
-   }
-
    if (path == NULL) {
       const char *xdg_cache_home = os_get_option_secure("XDG_CACHE_HOME");
 
       if (xdg_cache_home) {
          path = concatenate_and_mkdir(mem_ctx, xdg_cache_home, cache_dir_name,
                                       mkdir);
+#if !DETECT_OS_ANDROID
+         /* On Android an unwritable XDG_CACHE_HOME falls back to the app
+          * cache directory below. */
          if (!path)
             return NULL;
+#endif
       }
    }
+
+#if DETECT_OS_ANDROID
+   /* Android app processes usually have no writable $HOME/.cache (HOME is
+    * often /data), so the cache stayed off and every process compiled its
+    * pipelines again (panvk's BC transcoders cost seconds each). Use the
+    * app's cache directory, /data/user/<user>/<package>/cache or
+    * /data/data/<package>/cache. The package comes from the process name,
+    * the parent's (for a helper the app execve()d, whose cmdline is its
+    * path), the /data/app path of the binary or an app directory in
+    * TMPDIR/cwd/HOME (u_android_app_dir.h). Falls through to $HOME. */
+   if (!path) {
+      char dir[512];
+
+      if (u_android_app_cache_dir(dir, sizeof(dir)))
+         path = concatenate_and_mkdir(mem_ctx, dir, cache_dir_name, mkdir);
+   }
+#endif
 
    if (!path) {
       const char *home = os_get_option("HOME");
@@ -1103,22 +1029,16 @@ disk_cache_enabled()
       return false;
 
    /* At user request, disable shader cache entirely.
-    * Disk cache is not enabled by default for android, for most
-    * applications the EGL layer uses EGL_ANDROID_blob_cache to manage
-    * the cache itself, however those that wish to use the cache directly
-    * can set `mesa.shader.cache.disable=false` property.
-    * Don't forget to also set the shader cache path to something readable
-    * and writable by the application via `mesa.shader.cache.dir`.
+    * Upstream disables the disk cache by default on Android because the EGL
+    * layer manages its own blob cache. This build is a Vulkan-only driver
+    * that mostly runs under Wine/DXVK, where nothing else caches shaders:
+    * keep it on. Without a writable $MESA_SHADER_CACHE_DIR, $XDG_CACHE_HOME
+    * or $HOME/.cache the path init fails and the cache stays inert.
     */
-#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT) || DETECT_OS_ANDROID
+#if defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
    bool disable_by_default = true;
 #else
    bool disable_by_default = false;
-#endif
-#if DETECT_OS_ANDROID && !defined(SHADER_CACHE_DISABLE_BY_DEFAULT)
-   /* Xclipse: a driver that supplied a writable app-private directory opts in by default. */
-   if (disk_cache_default_dir[0])
-      disable_by_default = false;
 #endif
    char *envvar_name = "MESA_SHADER_CACHE_DISABLE";
 #if !DETECT_OS_ANDROID
@@ -1261,21 +1181,11 @@ disk_cache_mmap_cache_index(void *mem_ctx, struct disk_cache *cache)
     * guarantees of the cryptographic hash, a corrupt entry is
     * unlikely to ever match a real cache key).
     */
-   const size_t page_size = sysconf(_SC_PAGESIZE);
-   const size_t reserve_size = ALIGN_POT(size, page_size) + 2 * page_size;
-   uint8_t *reserve = mmap(NULL, reserve_size, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-   if (reserve == MAP_FAILED)
+   cache->index_mmap = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                            MAP_SHARED, fd, 0);
+   if (cache->index_mmap == MAP_FAILED)
       goto path_fail;
-
-   cache->index_mmap = mmap(reserve + page_size, size, PROT_READ | PROT_WRITE,
-                            MAP_SHARED | MAP_FIXED, fd, 0);
-   if (cache->index_mmap == MAP_FAILED) {
-      munmap(reserve, reserve_size);
-      goto path_fail;
-   }
-   cache->index_reserve = reserve;
-   cache->index_reserve_size = reserve_size;
+   cache->index_mmap_size = size;
 
    cache->size = (p_atomic_uint64_t *) cache->index_mmap;
    cache->stored_keys = cache->index_mmap + sizeof(uint64_t);
@@ -1291,7 +1201,7 @@ path_fail:
 void
 disk_cache_destroy_mmap(struct disk_cache *cache)
 {
-   munmap(cache->index_reserve, cache->index_reserve_size);
+   munmap(cache->index_mmap, cache->index_mmap_size);
 }
 
 void *

@@ -42,7 +42,6 @@ extern "C" {
 struct vk_acceleration_structure_build_ops;
 struct vk_command_buffer_ops;
 struct vk_device_shader_ops;
-struct vk_frame_pacer;
 struct vk_sync_signal;
 struct vk_sync_wait;
 
@@ -237,12 +236,6 @@ struct vk_device {
                                   uint32_t signal_count,
                                   const struct vk_sync_signal *signals);
 
-   /* Wait for an imported sync_file to signal on the CPU before handing it to the kernel. Only for
-    * kernels that cannot take a foreign dma_fence as a dependency (Xclipse 920, Samsung sgpu):
-    * everywhere else it makes every present wait for the whole frame on the CPU.
-    */
-   bool sync_file_import_cpu_wait;
-
    /* Set by vk_device_set_drm_fd() */
    struct util_sync_provider *sync;
 
@@ -318,8 +311,6 @@ struct vk_device {
    struct hash_table *swapchain_private;
    mtx_t swapchain_name_mtx;
    struct hash_table *swapchain_name;
-
-   struct vk_frame_pacer *frame_pacer;
 
    /* For VK_KHR_pipeline_binary */
    bool disable_internal_cache;

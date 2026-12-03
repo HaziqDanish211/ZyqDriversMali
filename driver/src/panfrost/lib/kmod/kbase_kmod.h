@@ -1,197 +1,207 @@
 /*
- * Copyright 2026 XclipseTools
+ * Copyright © 2026 Collabora, Ltd.
  * SPDX-License-Identifier: MIT
- *
- * The part of the kbase backend that is NOT a pan_kmod op: job submission.
- *
- * pan_kmod deliberately stops at memory and VMs -- submission is per-driver and lives in the
- * Vulkan driver, which is why panvk has separate jm/ and csf/ queue backends. kbase is a third
- * shape, so it needs a third door, and this is it.
  */
 
-#ifndef KBASE_KMOD_H
-#define KBASE_KMOD_H
+#pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
 
-struct pan_kmod_dev;
-struct pan_kmod_bo;
-
-/* core_req values are TAKEN VERBATIM from the vendor driver's own atoms, captured while it
- * rendered a triangle. The frame arrived as ONE
- * JOB_SUBMIT carrying two atoms:
- *
- *    atom 1  jc=...1040  core_req=0x4e    pre_dep = none
- *    atom 2  jc=...1540  core_req=0x8001  pre_dep = {atom 1, type 1}
- *
- * which is exactly the shape panvk already produces -- a vertex/tiler chain and a fragment chain
- * that waits for it. Guessing these from a bit table would have been an invitation to be subtly
- * wrong; the numbers below are what the hardware was actually asked for.
- */
-#define KBASE_JD_REQ_VERTEX_TILER 0x4eu
-#define KBASE_JD_REQ_FRAGMENT     0x8001u
-/* BASE_JD_REQ_PERMON: kbase starts the cycle counter for the atom, which is also what makes the
- * GPU's system timestamp propagate (WRITE_VALUE SYSTEM_TIMESTAMP stores 0 without it). */
-#define KBASE_JD_REQ_PERMON       0x80u
-
-/* Dependency type 1, as observed. kbase names 0 invalid, 1 data, 2 order. */
-#define KBASE_JD_DEP_DATA 1u
-
-/* Ordering tracks. The kmod remembers the newest atom in flight on each, across submissions, so
- * an atom can be ordered after part of the earlier work instead of all of it: a vertex/tiler
- * atom that waits for the previous vertex/tiler atom and for the last fragment atom that read its
- * tiler heap runs alongside the fragment atom of the batch before it, as the vendor driver's do.
- * Every vertex/tiler atom joins VTC and every fragment atom FRAG, so those two hold everything. */
-#define PAN_KMOD_KBASE_TRACK_VTC   (1u << 0)
-#define PAN_KMOD_KBASE_TRACK_FRAG  (1u << 1)
-#define PAN_KMOD_KBASE_TRACK_HEAP0 (1u << 2) /* HEAP0 << i: tiler heap i */
-#define PAN_KMOD_KBASE_NR_TRACKS   4
-
-struct pan_kmod_kbase_atom {
-   uint64_t jc;           /* GPU VA of the job chain head */
-   uint32_t core_req;     /* one of the KBASE_JD_REQ_* above */
-   uint8_t atom_number;   /* 1..255; kbase treats 0 as unset */
-   uint8_t dep_atom;      /* atom_number this one waits for, or 0 for none */
-   /* Tracks this atom is ordered after, and tracks it becomes the newest atom of. Both 0: it
-    * runs after everything submitted before (only after dep_atom when it has one, which is
-    * itself after everything) and joins every track. At most two waits in all, dep_atom
-    * included: that is what a kbase atom holds. */
-   uint8_t wait;
-   uint8_t join;
-};
-
-/* True when this device is driven by kbase rather than a DRM node. Every caller that would
- * otherwise reach for a DRM ioctl has to ask, because -- measured, see kbase_kmod.c -- this
- * kernel returns SUCCESS for DRM ioctls it does not implement. */
-bool pan_kmod_dev_is_kbase(const struct pan_kmod_dev *dev);
-
-/* Sync objects for kbase, which has none: binary objects kept in this process, with the DRM
- * syncobj semantics Mesa's runtime expects (see kbase_kmod.c). Each call returns a new provider
- * over the same process-wide table; finalize frees the provider, not the objects. */
-struct util_sync_provider *pan_kmod_kbase_sync_provider(void);
-
-/* The most atoms one submission takes: atom numbers are 1..255 and unique among the atoms in
- * flight, and a submission may add a fence-trigger atom. */
-#define PAN_KMOD_KBASE_MAX_ATOMS 253
-
-/* Submit atoms without waiting for them. atom_number is 1..nr_atoms within the call and dep_atom
- * refers to those (0: none). The atoms are ordered as wait and join say (see above). When
- * fence_fd is not NULL it receives a sync file (the caller owns it) that signals once they have
- * all run, or -1 when there is nothing to wait for. done, if set, is called on the kmod's event
- * thread when every atom has reported, with ok false if one faulted. Returns the submission's
- * sequence number, or 0 when the kernel refused it (done is not called then). */
-typedef void (*pan_kmod_kbase_done_cb)(void *data, bool ok);
-uint64_t pan_kmod_kbase_submit_async(struct pan_kmod_dev *dev,
-                                     const struct pan_kmod_kbase_atom *atoms, unsigned nr_atoms,
-                                     int *fence_fd, pan_kmod_kbase_done_cb done, void *data);
-
-/* Wait until submission seq, and every one before it, has completed and run its callback. 0
- * waits for everything submitted so far. */
-void pan_kmod_kbase_wait_seq(struct pan_kmod_dev *dev, uint64_t seq);
-
-/* Wait for submission seq and every one before it, until abs_timeout_ns on CLOCK_MONOTONIC
- * (INT64_MAX: no limit). True when it has completed; seq 0 (never submitted) always has. */
-bool pan_kmod_kbase_wait_seq_timeout(struct pan_kmod_dev *dev, uint64_t seq,
-                                     int64_t abs_timeout_ns);
-
-/* Submit atoms and wait for them. Returns false if the kernel refused the submission or an atom
- * completed with a fault. */
-bool pan_kmod_kbase_submit(struct pan_kmod_dev *dev,
-                           const struct pan_kmod_kbase_atom *atoms, unsigned nr_atoms);
-
-/* Sync objects (see pan_kmod_kbase_sync_provider) whose signal operation has been submitted: they
- * satisfy WAIT_AVAILABLE until the completion signals them. attach_fd gives the ones still
- * submitted a sync file that signals with the GPU work, for sync file exports. */
-void pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count);
-void pan_kmod_kbase_sync_attach_fd(const uint32_t *handles, unsigned count, int fd);
-/* One sync file for all of handles: -1 when all are signaled, -2 when one of them has no sync
- * file to stand for it (not submitted yet, or submitted without one). */
-int pan_kmod_kbase_sync_merged_fd(const uint32_t *handles, unsigned count);
-/* Records that handles are signaled by submission seq of a CSF group. */
-void pan_kmod_kbase_sync_attach_csf(const uint32_t *handles, unsigned count, const void *group,
-                                    uint64_t seq);
-/* True when every handle is signaled or pending on a submission of group; *seq is the latest of
- * those (0 for none), which a submission on the group can wait for on the GPU. */
-bool pan_kmod_kbase_sync_csf_wait_seq(const uint32_t *handles, unsigned count, const void *group,
-                                      uint64_t *seq);
-
-/* Maps the whole BO count times back to back (MEM_ALIAS) at a VA aligned to align, which is
- * both its GPU and CPU address (CPU read-only). 0 on failure. */
-uint64_t pan_kmod_kbase_bo_map_repeated(struct pan_kmod_bo *bo, unsigned count, uint64_t align);
-void pan_kmod_kbase_unmap_repeated(struct pan_kmod_bo *bo, uint64_t va, unsigned count);
-
-/* ---- CSF (Valhall 2nd gen and later: command stream frontend, kbase UAPI 1.x) -------------- */
+#if defined(__cplusplus)
+extern "C" {
+#endif
 
 struct drm_panthor_csif_info;
 
-/* True when the context speaks the CSF interface (queue groups and rings, no job atoms). */
-bool pan_kmod_kbase_is_csf(const struct pan_kmod_dev *dev);
+struct pan_kmod_dev;
+struct pan_kmod_bo;
 
-/* The firmware's interface, in the shape panthor reports it, so the CS builders size themselves
- * the same way on both kernels. */
-const struct drm_panthor_csif_info *pan_kmod_kbase_csif_props(const struct pan_kmod_dev *dev);
-
-/* JM: the fragment job slot runs WRITE_VALUE jobs (JS0_FEATURES bit 2), so an atom made only of
- * those can be submitted as a fragment atom and run in line with the fragment work. */
-bool pan_kmod_kbase_frag_slot_writes(const struct pan_kmod_dev *dev);
-
-#define PAN_KMOD_KBASE_CSF_MAX_QUEUES 4
-
-/* kbase queue group priorities (BASE_QUEUE_GROUP_PRIORITY_*). */
-#define PAN_KMOD_KBASE_CSF_PRIORITY_HIGH     0
-#define PAN_KMOD_KBASE_CSF_PRIORITY_MEDIUM   1
-#define PAN_KMOD_KBASE_CSF_PRIORITY_LOW      2
-#define PAN_KMOD_KBASE_CSF_PRIORITY_REALTIME 3
-
-struct pan_kmod_kbase_csf_group;
-
-/* A pan_kmod_bo_alloc flag only the kbase backend knows: the BO holds sync objects a command
- * stream waits on (SYNC_WAIT). On a CSF context it becomes CSF_EVENT memory. A group whose
- * queues all wait is idle, and kbase suspends it; it is resumed only when the kernel re-reads
- * the awaited object, which it can do for CSF_EVENT memory alone. On any other memory the queue
- * group stays suspended for good (measured: all three subqueues of a PanVK queue stuck in
- * their streams, intermittently, depending on when the scheduler looked). Not for anything
- * else: kbase maps CSF_EVENT memory GPU-uncached here, and the tiler does not work out of it. */
-#define PAN_KMOD_BO_FLAG_KBASE_SYNC (1u << 31)
-
-struct pan_kmod_kbase_csf_group *
-pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
-                                uint64_t compute_mask, uint64_t fragment_mask,
-                                uint8_t max_compute, uint8_t max_fragment, uint8_t priority);
-void pan_kmod_kbase_csf_group_destroy(struct pan_kmod_kbase_csf_group *group);
-
-bool pan_kmod_kbase_csf_tiler_heap_create(struct pan_kmod_dev *dev, uint32_t chunk_size,
-                                          uint32_t initial_chunks, uint32_t max_chunks,
-                                          uint16_t target_in_flight, uint64_t *heap_ctx_va,
-                                          uint64_t *first_chunk_va);
-void pan_kmod_kbase_csf_tiler_heap_destroy(struct pan_kmod_dev *dev, uint64_t heap_ctx_va);
-
-/* A command stream to CALL from a queue's ring. size == 0 only marks the queue as part of the
- * submission, so it signals with it. */
-struct pan_kmod_kbase_cs_call {
-   uint32_t queue;
-   uint32_t size;
-   uint64_t addr;
+struct base_external_resource {
+   uint64_t ext_resource;
 };
 
-/* Writes the calls into the rings in order, then a completion signal on every queue that has a
- * call or is in signal_queue_mask, and kicks them. done runs on the kmod's event thread once all
- * of those queues are past it (ok = false if the group faulted). Returns the submission's
- * sequence number, 0 if nothing was submitted (done has not run then). */
-uint64_t pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *group,
-                                   const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
-                                   uint32_t signal_queue_mask, uint64_t wait_seq,
-                                   pan_kmod_kbase_done_cb done, void *data);
+#define BASE_JD_DEP_TYPE_DATA 1
+#define BASE_JD_DEP_TYPE_ORDER 2
 
-/* Waits for the submission seq (0: the latest) to complete. False on timeout. */
-bool pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t seq,
-                             int64_t abs_timeout_ns);
+#define BASE_JD_REQ_FS                 (1u << 0)
+#define BASE_JD_REQ_CS                 (1u << 1)
+#define BASE_JD_REQ_T                  (1u << 2)
+#define BASE_JD_REQ_CF                 (1u << 3)
+#define BASE_JD_REQ_V                  (1u << 4)
+/* Keeps the GPU timestamp counter running while the atom runs (JM). */
+#define BASE_JD_REQ_PERMON             (1u << 7)
+#define BASE_JD_REQ_EXTERNAL_RESOURCES (1u << 8)
+#define BASE_JD_REQ_ONLY_COMPUTE       (1u << 10)
 
-/* Whether kbase reported a fatal error on the group. */
-/* A sync file signaling when submission `seq` is done, or -1 when it is done already (or none
- * could be made: the caller then waits on the CPU as before). */
-int pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *group, uint64_t seq);
-bool pan_kmod_kbase_csf_group_faulted(const struct pan_kmod_kbase_csf_group *group);
+uint64_t kbase_kmod_job_submit(struct pan_kmod_dev *dev, uint64_t jc,
+                              uint32_t core_req, struct pan_kmod_bo **bos,
+                              uint32_t nbo,
+                              struct base_external_resource *ext_res,
+                              uint32_t next_res);
+uint64_t kbase_kmod_job_submit_dep(struct pan_kmod_dev *dev, uint64_t jc,
+                                  uint32_t core_req, struct pan_kmod_bo **bos,
+                                  uint32_t nbo, uint64_t dep0, uint8_t dep0_type,
+                                  uint64_t dep1, uint8_t dep1_type,
+                                  bool no_waiter);
+bool kbase_kmod_job_submit_retry(struct pan_kmod_dev *dev, uint64_t jc,
+                                uint32_t core_req, struct pan_kmod_bo **bos,
+                                uint32_t nbo,
+                                struct base_external_resource *ext_res,
+                                uint32_t next_res, int max_attempts);
+bool kbase_kmod_wait_atom(struct pan_kmod_dev *dev, uint64_t atom_number,
+                         int64_t timeout_ns);
+void kbase_kmod_atom_release(struct pan_kmod_dev *dev, uint64_t atom_num);
+void kbase_kmod_jm_clean_imports(struct pan_kmod_dev *dev);
+/* JM only: track the time with atoms in flight (enable once, for
+ * PANVK_GPU_STATS), and read it in ns. */
+void kbase_kmod_jm_busy_track(struct pan_kmod_dev *dev);
+uint64_t kbase_kmod_jm_busy_ns(struct pan_kmod_dev *dev);
+/* Bytes of the BO backed by pages (a GROW_ON_GPF region commits on GPU page
+ * faults), one KBASE_IOCTL_MEM_QUERY; the BO size off kbase or on error. */
+uint64_t kbase_kmod_bo_committed_size(struct pan_kmod_dev *dev,
+                                      struct pan_kmod_bo *bo);
+struct pan_kmod_bo *kbase_kmod_bo_import_host(struct pan_kmod_dev *dev,
+                                            void *host_ptr, uint64_t size);
 
-#endif /* KBASE_KMOD_H */
+/* CSF interface information for a kbase CSF device, presented in the
+ * panthor uAPI layout so CSF-generic code can consume either backend.
+ * Filled from KBASE_IOCTL_CS_GET_GLB_IFACE at device-create time.
+ * Only valid for CSF (arch >= 10) kbase devices.
+ */
+const struct drm_panthor_csif_info *
+kbase_kmod_get_csif_props(const struct pan_kmod_dev *dev);
+
+/* Current LATEST_FLUSH value from the CSF USER register page (the kbase
+ * equivalent of panthor_kmod_get_flush_id()). */
+uint32_t kbase_kmod_get_flush_id(const struct pan_kmod_dev *dev);
+
+/* True when this kbase context can allocate dma-bufs for sharing with WSI. */
+bool kbase_kmod_supports_dmabuf(const struct pan_kmod_dev *dev);
+
+/* CSF queue group / queue / tiler heap primitives (CSF only).
+ *
+ * A queue is a ring buffer in a GPU BO: bind it to a group at a CS index,
+ * mmap the returned USER_IO pages (doorbell / input / output), write CS
+ * instructions into the ring, publish the new insert offset in the input
+ * page and kick.  Progress is visible through CS_EXTRACT / CS_ACTIVE in
+ * the output page.
+ */
+/* tiler_oom_handler: request BASE_CSF_TILER_OOM_EXCEPTION_FLAG (uAPI 1.12+;
+ * ignored on older kernels). */
+int kbase_kmod_csf_group_create(struct pan_kmod_dev *dev,
+                                uint32_t cs_queue_count, bool tiler_oom_handler,
+                                uint32_t *group_handle);
+
+/* kbase counts va_pages, alias lengths and mmap handle offsets in kernel
+ * (CPU) pages: 4 KiB or 16 KiB.  Cached sysconf(_SC_PAGESIZE). */
+uint64_t kbase_kmod_page_size(void);
+
+/* CSF uAPI layouts, named by ioctl size in bytes (public
+ * mali_kbase_csf_ioctl.h, r3x-r5x):
+ *  CS_QUEUE_GROUP_CREATE: 32 = _1_6 (nr 42, all CSF uAPIs),
+ *    40 = _1_18 (nr 58, 1.7+; csi_handlers 1.12+), 112 = current (nr 58,
+ *    1.19+; cs_fault_report_enable 1.25+).
+ *  CS_TILER_HEAP_INIT: 16 = _1_13 (all), 24 = + buf_desc_va (1.14+).
+ * Newer kernels keep the older layouts as compat cases, so the
+ * device-proven layout goes first and the others are tried on
+ * EINVAL/ENOTTY in the order returned. */
+static inline unsigned
+kbase_csf_group_create_layouts(unsigned major, unsigned minor,
+                               unsigned out[3])
+{
+   const unsigned v = major * 1000 + minor;
+   unsigned n = 0;
+
+   if (v >= 1025)
+      out[n++] = 112;
+   out[n++] = 32;
+   if (v >= 1019 && v < 1025)
+      out[n++] = 112;
+   if (v >= 1007)
+      out[n++] = 40;
+   return n;
+}
+
+static inline unsigned
+kbase_csf_tiler_heap_init_layouts(unsigned major, unsigned minor,
+                                  unsigned out[2])
+{
+   unsigned n = 0;
+
+   out[n++] = 16;
+   if (major * 1000 + minor >= 1014)
+      out[n++] = 24;
+   return n;
+}
+void kbase_kmod_csf_group_destroy(struct pan_kmod_dev *dev,
+                                  uint32_t group_handle);
+
+/* Registers and binds the ring buffer at ringbuf_va; returns the mmap()ed
+ * USER_IO pages (BASEP_QUEUE_NR_MMAP_USER_PAGES) or NULL on failure. */
+void *kbase_kmod_csf_queue_bind(struct pan_kmod_dev *dev,
+                                uint32_t group_handle, uint32_t csi_index,
+                                uint64_t ringbuf_va, uint32_t ringbuf_size);
+void kbase_kmod_csf_queue_term(struct pan_kmod_dev *dev, uint64_t ringbuf_va,
+                               void *user_io);
+int kbase_kmod_csf_queue_kick(struct pan_kmod_dev *dev, uint64_t ringbuf_va);
+
+/* Block (up to timeout_ns) until the kernel has a CSF notification, then
+ * consume one notification with read().  Lets the kernel event/OOM/
+ * scheduler path make progress while userspace waits for completion.
+ * Returns 0 on success (event consumed or timeout), -1 on error. */
+int kbase_kmod_csf_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns);
+
+/* Wait for a 64-bit CSF event object to become greater than target_minus_one
+ * using a kernel CPU queue and a sync_file fence.  The event address must
+ * refer to a 16-byte-aligned BASE_MEM_CSF_EVENT allocation.  Returns 1 when
+ * satisfied, 0 on timeout, and -1 when the path is unavailable so callers can
+ * retain their notification/read fallback. */
+int kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
+                              uint64_t target_minus_one,
+                              int64_t timeout_ns);
+
+int kbase_kmod_csf_export_cqs64_fence(struct pan_kmod_dev *dev,
+                                      const uint64_t *addrs,
+                                      const uint64_t *targets_minus_one,
+                                      unsigned count);
+
+/* Report whether this kbase context has seen a queue-group error.  The error
+ * state is latched while completion waits consume the notification stream. */
+bool kbase_kmod_csf_has_error(const struct pan_kmod_dev *dev);
+
+int kbase_kmod_csf_tiler_heap_create(struct pan_kmod_dev *dev,
+                                     uint32_t chunk_size,
+                                     uint32_t initial_chunks,
+                                     uint32_t max_chunks,
+                                     uint32_t target_in_flight,
+                                     uint32_t mem_group_id,
+                                     uint64_t *heap_ctx_va,
+                                     uint64_t *first_chunk_va);
+void kbase_kmod_csf_tiler_heap_destroy(struct pan_kmod_dev *dev,
+                                       uint64_t heap_ctx_va);
+
+/* Map a (GPU-cached, SAME_VA) BO `nents` times back-to-back at a single
+ * VA using KBASE_IOCTL_MEM_ALIAS — the kbase substitute for mapping one
+ * BO at several chosen addresses (used for wraparound ring buffers).
+ * The kernel picks the address (kbase rejects address hints); the
+ * mapping is guaranteed not to cross a 4G boundary.  Returns the base VA
+ * of the repeated mapping (CPU == GPU), or 0 on failure.  Release with
+ * kbase_kmod_alias_destroy(). */
+uint64_t kbase_kmod_alias_create(struct pan_kmod_dev *dev, uint64_t bo_va,
+                                 uint64_t size, uint32_t nents);
+void kbase_kmod_alias_destroy(struct pan_kmod_dev *dev, uint64_t va,
+                              uint64_t size, uint32_t nents);
+
+/* Marks a native, fully committed BO evictable (BASE_MEM_DONT_NEED): under
+ * memory pressure the kernel may take its pages. Neither the CPU nor the GPU
+ * may touch it until kbase_kmod_bo_set_evictable(bo, false) returns 0, which
+ * means the region is needed again and every page is backed (the contents
+ * are undefined if the pages were taken). Returns 0 or a negative errno;
+ * on failure to clear the flag, free the BO. Not for imported or aliased
+ * BOs. */
+int kbase_kmod_bo_set_evictable(struct pan_kmod_bo *bo, bool evictable);
+
+#if defined(__cplusplus)
+} // extern "C"
+#endif

@@ -136,6 +136,11 @@ struct wsi_device {
       /* Never report VK_SUBOPTIMAL_KHR. Used to workaround
        * games that cannot handle SUBOPTIMAL correctly. */
       bool ignore_suboptimal;
+
+      /* sw MIT-SHM present: collect the GetGeometry reply of each put on
+       * the event thread instead of blocking the present thread on the
+       * round trip. */
+      bool sw_defer_reply;
    } x11;
 
    struct {
@@ -165,16 +170,17 @@ struct wsi_device {
 
    bool sw;
 
-   /* X11 only: an X connection without DRI3 gets CPU-image swapchains (as `sw`, no MIT-SHM)
-    * instead of no presentation support; one with DRI3 keeps the DRM path. For a GPU whose
-    * userspace may face either kind of X server (Xclipse in a Termux PRoot: Termux:X11 has DRI3,
-    * a VNC server does not). */
-   bool x11_sw_fallback;
+   /* sw only: when no HOST_COHERENT|HOST_CACHED memory type exists, read
+    * the image back through a HOST_CACHED type that is not coherent
+    * instead of an uncached (write-combined) one.  Every CPU read of
+    * wsi_image::cpu_map is then preceded by wsi_image_invalidate_cpu_map().
+    */
+   bool sw_cached_noncoherent;
 
-   /* Wayland only: a compositor without zwp_linux_dmabuf_v1 (one that renders on the CPU, as in a
-    * Termux PRoot) gets CPU-image swapchains copied into wl_shm buffers instead of no presentation
-    * support; one with dma-buf keeps the DRM path. */
-   bool wl_sw_fallback;
+   /* sw X11 MIT-SHM present only: sw_cached_noncoherent is the starting
+    * mode, and each swapchain measures its frame interval in both modes and
+    * keeps the faster (re-measured when the frame rate drifts). */
+   bool sw_cached_auto;
 
    /* Set to true if the implementation is ok with linear WSI images. */
    bool wants_linear;
@@ -266,6 +272,7 @@ struct wsi_device {
    WSI_CB(WaitForFences);
    WSI_CB(MapMemory);
    WSI_CB(UnmapMemory);
+   WSI_CB(InvalidateMappedMemoryRanges);
    WSI_CB(WaitSemaphores);
 #undef WSI_CB
 

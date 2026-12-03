@@ -4,5 +4,12 @@
 /subprojects/*/
 !/subprojects/packagefiles/
 /subprojects/packagecache/
+.cache
+.vscode*
+*.kdev4
+*.out
+.venv/
+*.mda.tar
 *.pyc
+*.pyo
 __pycache__/

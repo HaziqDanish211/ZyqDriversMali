@@ -37,12 +37,16 @@
 #include "util/sparse_array.h"
 #include "util/u_atomic.h"
 #include "util/u_dynarray.h"
-#include "util/u_sync_provider.h"
 
 #include "kmod/panthor_kmod.h"
 #include "pan_props.h"
 #include "pan_trace.h"
 #include "perf/mali_perf.h"
+
+/* Maximum number of /dev/mali* device nodes to probe. */
+#if defined(HAVE_PAN_KMOD_KBASE)
+#define PAN_KBASE_MAX_NODES 8
+#endif
 
 #if defined(__cplusplus)
 extern "C" {
@@ -130,6 +134,16 @@ enum pan_kmod_bo_flags {
     * the KMD to force non-coherent mappings on IO coherent setup.
     */
    PAN_KMOD_BO_FLAG_IO_COHERENT = BITFIELD_BIT(7),
+
+   /* kbase CSF event memory monitored for cross-CSG synchronization. */
+   PAN_KMOD_BO_FLAG_CSF_EVENT = BITFIELD_BIT(8),
+
+   /* kbase: leave the committed pages as the kernel hands them out instead
+    * of clearing them in user space. Pages come zeroed from the kernel and
+    * the device pool; only pages this context freed come back with their
+    * old contents, so a BO never sees another process's data.
+    */
+   PAN_KMOD_BO_FLAG_NO_ZERO = BITFIELD_BIT(9),
 };
 
 /* Allowed group priority flags. */
@@ -197,9 +211,6 @@ struct pan_kmod_dev_props {
 
    /* GPU variant. */
    uint32_t gpu_variant;
-
-   /* GPU features. */
-   uint64_t gpu_features;
 
    /* Bitmask encoding the number of shader cores exposed by the GPU. */
    uint64_t shader_present;
@@ -457,7 +468,8 @@ struct pan_kmod_ops {
    /* Create a pan_kmod_dev object.
     * Return NULL if the creation fails for any reason.
     */
-   struct pan_kmod_dev *(*dev_create)(int fd, uint32_t flags,
+   struct pan_kmod_dev *(*dev_create)(
+      int fd, uint32_t flags, const struct pan_kmod_driver *drv_info,
       const struct pan_kmod_allocator *allocator);
 
    /* Destroy a pan_kmod_dev object. */
@@ -484,20 +496,58 @@ struct pan_kmod_ops {
    /* Import a buffer object.
     * Return NULL if the import fails for any reason.
     */
-   struct pan_kmod_bo *(*bo_import)(struct pan_kmod_dev *dev, int fd);
+   struct pan_kmod_bo *(*bo_import)(struct pan_kmod_dev *dev, uint32_t handle,
+                                    uint64_t size);
 
-   /* Export buffer object. */
-   int (*bo_export)(struct pan_kmod_bo *bo);
+   /* Import a dma-buf directly, without converting it to a DRM GEM handle.
+    * Non-DRM backends such as kbase can implement this instead of bo_import.
+    * This method is optional.
+    */
+   struct pan_kmod_bo *(*bo_import_fd)(struct pan_kmod_dev *dev, int fd,
+                                      uint64_t size);
 
-   /* Whether bo_mmap can map a subrange of a buffer object. */
-   bool bo_mmap_range_supported;
+   /* Export a dma-buf directly, without converting a DRM GEM handle.  Returns
+    * a new close-on-exec fd on success, -1 otherwise.  This method is
+    * optional.
+    */
+   int (*bo_export_fd)(struct pan_kmod_bo *bo);
 
-   /* Map a buffer object range to device memory. */
-   void *(*bo_mmap)(struct pan_kmod_bo *bo, uint64_t bo_offset, uint64_t size,
-                    int prot, int flags, void *host_addr);
+   /* Post export operations.
+    * Return 0 on success, -1 otherwise.
+    * This method is optional.
+    */
+   int (*bo_export)(struct pan_kmod_bo *bo, int dmabuf_fd);
+
+   /* Get the file offset to use to mmap() a buffer object. */
+   off_t (*bo_get_mmap_offset)(struct pan_kmod_bo *bo);
+
+   /* Map a buffer object for CPU access.
+    * This method is optional. When missing, the BO is mapped by calling
+    * mmap() on the device fd with the offset returned by
+    * bo_get_mmap_offset().
+    * Backends where the CPU mapping is established at allocation time
+    * (kbase SAME_VA) implement this to return the existing mapping.
+    * Returns MAP_FAILED on error.
+    */
+   void *(*bo_mmap)(struct pan_kmod_bo *bo, int prot, int flags,
+                    void *host_addr);
+
+   /* Unmap a CPU mapping previously returned by pan_kmod_bo_mmap().
+    * This method is optional. When missing, munmap() is called directly.
+    * Backends where the CPU mapping is owned by the BO (kbase SAME_VA)
+    * implement this as a no-op and tear the mapping down at bo_free time.
+    * Returns 0 on success, -1 otherwise.
+    */
+   int (*bo_munmap)(struct pan_kmod_bo *bo, void *host_addr, size_t size);
 
    /* Flush the pending BO map syncs. */
    int (*flush_bo_map_syncs)(struct pan_kmod_dev *dev);
+
+   /* Tell the kernel a CPU-side CSF event word changed, so a CSG evicted
+    * while waiting on it gets re-evaluated. Optional: NULL on backends that
+    * share one CSG and do not need the notification. Returns 0 or -1.
+    */
+   int (*cs_event_signal)(struct pan_kmod_dev *dev);
 
    /* Wait for a buffer object to be ready for read or read/write accesses. */
    bool (*bo_wait)(struct pan_kmod_bo *bo, int64_t timeout_ns,
@@ -596,9 +646,6 @@ struct pan_kmod_dev {
    /* KMD-agnostic device properties. */
    struct pan_kmod_dev_props props;
 
-   /* Kmod sync operations */
-   struct util_sync_provider *sync_ops;
-
    /* kmod backend ops assigned at device creation. */
    const struct pan_kmod_ops *ops;
 
@@ -636,6 +683,12 @@ struct pan_kmod_dev {
 struct pan_kmod_dev *
 pan_kmod_dev_create(int fd, uint32_t flags,
                     const struct pan_kmod_allocator *allocator);
+
+struct pan_kmod_dev *
+pan_kmod_dev_create_with_driver(int fd, uint32_t flags,
+                                const char *driver_name,
+                                const struct pan_kmod_driver *driver,
+                                const struct pan_kmod_allocator *allocator);
 
 void pan_kmod_dev_destroy(struct pan_kmod_dev *dev);
 
@@ -708,7 +761,29 @@ struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd);
 static inline int
 pan_kmod_bo_export(struct pan_kmod_bo *bo)
 {
-   return bo->dev->ops->bo_export(bo);
+   PAN_TRACE_FUNC(PAN_TRACE_LIB_KMOD);
+
+   int fd;
+
+   if (bo->dev->ops->bo_export_fd) {
+      fd = bo->dev->ops->bo_export_fd(bo);
+      if (fd < 0)
+         return -1;
+   } else {
+      if (drmPrimeHandleToFD(bo->dev->fd, bo->handle,
+                             DRM_CLOEXEC | DRM_RDWR, &fd)) {
+         mesa_loge("drmPrimeHandleToFD() failed (err=%d)", errno);
+         return -1;
+      }
+   }
+
+   if (bo->dev->ops->bo_export && bo->dev->ops->bo_export(bo, fd)) {
+      close(fd);
+      return -1;
+   }
+
+   bo->flags |= PAN_KMOD_BO_FLAG_EXPORTED;
+   return fd;
 }
 
 static inline bool
@@ -737,33 +812,49 @@ pan_kmod_bo_make_unevictable(struct pan_kmod_bo *bo)
 }
 
 static inline void *
-pan_kmod_bo_mmap(struct pan_kmod_bo *bo, uint64_t bo_offset, uint64_t size,
-                 int prot, int flags, void *host_addr)
+pan_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags, void *host_addr)
 {
    PAN_TRACE_FUNC(PAN_TRACE_LIB_KMOD);
 
-   if (bo_offset > bo->size || size > bo->size - bo_offset || !size) {
-      errno = EINVAL;
-      return MAP_FAILED;
-   }
-   if ((bo_offset || size != bo->size) &&
-       !bo->dev->ops->bo_mmap_range_supported) {
-      errno = ENOTSUP;
-      return MAP_FAILED;
-   }
+   off_t mmap_offset;
 
    /* Don't bother trying an mmap() if it's not allowed. */
    if (bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP)
       return MAP_FAILED;
 
-   host_addr = bo->dev->ops->bo_mmap(bo, bo_offset, size, prot, flags,
-                                     host_addr);
+   if (bo->dev->ops->bo_mmap) {
+      host_addr = bo->dev->ops->bo_mmap(bo, prot, flags, host_addr);
+      if (host_addr == MAP_FAILED)
+         mesa_loge("bo_mmap(..., size=%" PRIu64 ", prot=%d, flags=0x%x) failed: %s",
+                   bo->size, prot, flags, strerror(errno));
+      return host_addr;
+   }
+
+   mmap_offset = bo->dev->ops->bo_get_mmap_offset(bo);
+   if (mmap_offset < 0)
+      return MAP_FAILED;
+
+   host_addr =
+      os_mmap(host_addr, bo->size, prot, flags, bo->dev->fd, mmap_offset);
    if (host_addr == MAP_FAILED)
-      mesa_loge("mmap(..., bo_offset=%" PRIu64 ", size=%" PRIu64
-                ", prot=%d, flags=0x%x) failed: %s",
-                bo_offset, size, prot, flags, strerror(errno));
+      mesa_loge("mmap(..., size=%" PRIu64 ", prot=%d, flags=0x%x) failed: %s",
+                bo->size, prot, flags, strerror(errno));
 
    return host_addr;
+}
+
+/* Unmap a CPU mapping obtained from pan_kmod_bo_mmap(). Callers must use
+ * this instead of munmap()/os_munmap(): on some backends (kbase SAME_VA)
+ * unmapping would destroy the GPU mapping too, so the backend keeps the
+ * mapping alive until the BO is freed.
+ */
+static inline int
+pan_kmod_bo_munmap(struct pan_kmod_bo *bo, void *host_addr, size_t size)
+{
+   if (bo->dev->ops->bo_munmap)
+      return bo->dev->ops->bo_munmap(bo, host_addr, size);
+
+   return os_munmap(host_addr, size);
 }
 
 static inline bool
@@ -778,6 +869,15 @@ void pan_kmod_queue_bo_map_sync(struct pan_kmod_bo *bo, uint64_t bo_offset,
                                 enum pan_kmod_bo_sync_type type);
 
 void pan_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev);
+
+/* Notify the kernel that a CPU write to CSF event memory may have satisfied
+ * a SYNC_WAIT. Returns 0 when the backend has nothing to do or the signal
+ * was delivered, -1 when the backend reports a failure.
+ *
+ * Not inline: at -O3 a static inline sees a NULL slot on every backend the
+ * compiler can prove and deletes the call, so kbase never gets the ioctl.
+ */
+int pan_kmod_cs_event_signal(struct pan_kmod_dev *dev);
 
 static inline void
 pan_kmod_set_bo_label(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo, const char *label)
@@ -852,7 +952,7 @@ pan_kmod_get_dummy_object(struct pan_kmod_vm *vm)
    simple_mtx_lock(&vm->sparse_dummy.lock);
 
    if (!vm->sparse_dummy.bo) {
-      struct pan_kmod_bo *bo = pan_kmod_bo_alloc(vm->dev, vm, PAN_PGSIZE_2M,
+      struct pan_kmod_bo *bo = pan_kmod_bo_alloc(vm->dev, NULL, PAN_PGSIZE_2M,
                                                  PAN_KMOD_BO_FLAG_NO_MMAP);
       if (!bo)
          goto dummy_exit;
@@ -1053,103 +1153,6 @@ static inline void
 pan_kmod_perf_destroy(struct pan_kmod_perf_session *session)
 {
    session->dev->ops->perf_destroy(session);
-}
-
-static inline int
-pan_kmod_sync_reset(const struct pan_kmod_dev *dev, const uint32_t *handles,
-                    uint32_t handle_count)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->reset(sync_ops, handles, handle_count);
-}
-
-static inline int
-pan_kmod_sync_fd_to_handle(const struct pan_kmod_dev *dev, int obj_fd,
-                           uint32_t *handle)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->fd_to_handle(sync_ops, obj_fd, handle);
-}
-
-static inline int
-pan_kmod_sync_create(const struct pan_kmod_dev *dev, uint32_t flags,
-                     uint32_t *handle)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->create(sync_ops, flags, handle);
-}
-
-static inline int
-pan_kmod_sync_destroy(const struct pan_kmod_dev *dev, uint32_t handle)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->destroy(sync_ops, handle);
-}
-
-static inline int
-pan_kmod_sync_wait(const struct pan_kmod_dev *dev, uint32_t *handles,
-                   unsigned num_handles, int64_t timeout_nsec, unsigned flags,
-                   uint32_t *first_signaled)
-{
-   PAN_TRACE_FUNC(PAN_TRACE_LIB_KMOD);
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->wait(sync_ops, handles, num_handles, timeout_nsec, flags,
-                         first_signaled);
-}
-
-static inline int
-pan_kmod_sync_timeline_wait(const struct pan_kmod_dev *dev, uint32_t *handles,
-                            uint64_t *points, unsigned num_handles,
-                            int64_t timeout_nsec, unsigned flags,
-                            uint32_t *first_signaled)
-{
-   PAN_TRACE_FUNC(PAN_TRACE_LIB_KMOD);
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->timeline_wait(sync_ops, handles, points, num_handles,
-                                  timeout_nsec, flags, first_signaled);
-}
-
-static inline int
-pan_kmod_sync_transfer(const struct pan_kmod_dev *dev, uint32_t dst_handle,
-                       uint64_t dst_point, uint32_t src_handle,
-                       uint64_t src_point, uint32_t flags)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->transfer(sync_ops, dst_handle, dst_point, src_handle,
-                             src_point, flags);
-}
-
-static inline int
-pan_kmod_sync_import_file(const struct pan_kmod_dev *dev,
-                          uint32_t handle, int sync_file_fd)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->import_sync_file(sync_ops, handle, sync_file_fd);
-}
-
-static inline int
-pan_kmod_sync_export_file(const struct pan_kmod_dev *dev,
-                          uint32_t handle, int *sync_file_fd)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->export_sync_file(sync_ops, handle, sync_file_fd);
-}
-
-static inline struct util_sync_provider *
-pan_kmod_sync_clone(const struct pan_kmod_dev *dev)
-{
-   struct util_sync_provider *sync_ops = dev->sync_ops;
-
-   return sync_ops->clone(sync_ops);
 }
 
 #if defined(__cplusplus)

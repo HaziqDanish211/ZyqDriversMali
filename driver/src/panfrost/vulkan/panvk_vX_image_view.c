@@ -15,7 +15,6 @@
 #include "vk_log.h"
 #include "vk_ycbcr_conversion.h"
 
-#include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
@@ -52,6 +51,9 @@ panvk_storage_pview(const struct panvk_image_view *view,
                     const struct pan_image_view *pview)
 {
    struct pan_image_view spview = *pview;
+
+   if (spview.dim == MALI_TEXTURE_DIMENSION_CUBE)
+      spview.dim = MALI_TEXTURE_DIMENSION_2D;
 
    /* A storage view only sees its Z-slice range. The range defaults to the
     * full view depth, so non-sliced views are left unchanged
@@ -95,9 +97,15 @@ prepare_tex_descs(struct panvk_image_view *view)
       util_format_compose_swizzles(r001, view->pview.swizzle, pview.swizzle);
    }
 #if PAN_ARCH == 7
-   /* v7 requires AFBC reswizzle. */
+   /* v7 requires AFBC reswizzle. With customBorderColorWithoutFormat
+    * enabled, only AFBC images get it (jm-v7 044): the sampler cannot
+    * pre-swizzle a border color without a format, so R/B-swapped formats
+    * do not use AFBC then (panvk_image_can_use_mod()) and keep their native
+    * component order, which the border color matches. */
    else if (!pan_format_is_yuv(view->pview.format) &&
-            pan_afbc_supports_format(PAN_ARCH, view->pview.format))
+            pan_afbc_supports_format(PAN_ARCH, view->pview.format) &&
+            (drm_is_afbc(image->vk.drm_format_mod) ||
+             !dev->vk.enabled_features.customBorderColorWithoutFormat))
       GENX(pan_texture_afbc_reswizzle)(&pview);
 #endif
 
@@ -130,7 +138,6 @@ prepare_tex_descs(struct panvk_image_view *view)
 #endif
 
    view->mem = panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
-   view->mem_size = alloc_info.size;
    if (!panvk_priv_mem_check_alloc(view->mem))
       return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
@@ -343,25 +350,6 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
          view->vk.view_format = vk_format_stencil_only(view->vk.view_format);
    }
 
-   /* BC4-BC7 emulated on this texture unit (panvk_bc_emu.h): a view in a BC format samples the
-    * hidden plane 1 in its carrier format. The transcoder's storage view names PLANE_1 itself; when
-    * the carrier is not block-compressed, that view is in texels rather than blocks. */
-   bool bc_emu_view = false, bc_emu_alpha = false;
-   const struct panvk_physical_device *bc_pdev = to_panvk_physical_device(device->vk.physical);
-   if (panvk_bc_emu_format(bc_pdev, image->vk.format)) {
-      const VkFormat carrier = panvk_bc_emu_carrier(bc_pdev, view->vk.view_format);
-      if (view->vk.aspects == VK_IMAGE_ASPECT_PLANE_1_BIT) {
-         if (!vk_format_is_compressed(panvk_bc_emu_carrier(bc_pdev, image->vk.format)))
-            view->vk.extent = vk_image_mip_level_extent(&image->vk, view->vk.base_mip_level);
-      } else if (carrier != VK_FORMAT_UNDEFINED) {
-         bc_emu_view = true;
-         bc_emu_alpha = view->vk.view_format == VK_FORMAT_BC4_UNORM_BLOCK &&
-                        carrier == VK_FORMAT_BC3_UNORM_BLOCK;
-         view->vk.view_format = carrier;
-         view->vk.format = carrier;
-      }
-   }
-
    enum pipe_format pfmt = vk_format_to_pipe_format(view->vk.view_format);
    const VkImageViewASTCDecodeModeEXT *astc_decode =
       vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_ASTC_DECODE_MODE_EXT);
@@ -414,14 +402,6 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
       }
    }
    vk_component_mapping_to_pipe_swizzle(view->vk.swizzle, view->pview.swizzle);
-   if (bc_emu_alpha) {
-      /* BC4 rides in BC3's alpha half: (A, 0, 0, 1) under the view's own swizzle. */
-      static const unsigned char a001[4] = {PIPE_SWIZZLE_W, PIPE_SWIZZLE_0, PIPE_SWIZZLE_0,
-                                            PIPE_SWIZZLE_1};
-      unsigned char app[4];
-      memcpy(app, view->pview.swizzle, sizeof(app));
-      util_format_compose_swizzles(a001, app, view->pview.swizzle);
-   }
 
    u_foreach_bit(aspect_bit, view->vk.aspects) {
       uint8_t image_plane = panvk_plane_index(image, 1u << aspect_bit);
@@ -436,13 +416,6 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
       view->pview.planes[view_plane] = (struct pan_image_plane_ref){
          .image = PAN_IMAGE_FROM(PAN_ARCH, image, image_plane),
          .plane_idx = PAN_IMAGE_PLANE_INDEX_FROM(PAN_ARCH, image, image_plane),
-      };
-   }
-
-   if (bc_emu_view) {
-      view->pview.planes[0] = (struct pan_image_plane_ref){
-         .image = &image->planes[1].image,
-         .plane_idx = 0,
       };
    }
 
@@ -464,6 +437,28 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
       view->pview.format = panvk_image_stencil_only_pfmt(image);
    else if (view->vk.aspects == VK_IMAGE_ASPECT_DEPTH_BIT)
       view->pview.format = panvk_image_depth_only_pfmt(image);
+
+   if (image->bc_emul && panvk_format_is_bc(view->vk.view_format)) {
+      view->pview.format = panvk_bc_view_pfmt(image, view->vk.view_format);
+      /* The BC6H ASTC shadow (csf-v11/202) is HDR: the flag computed from
+       * the BC view format above must follow the format swap. */
+      view->pview.astc.hdr = util_format_is_astc_hdr(view->pview.format);
+      view->pview.planes[0] = (struct pan_image_plane_ref){
+         .image = &image->bc_decoded.image,
+         .plane_idx = 0,
+      };
+
+      if (view->vk.view_format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||
+          view->vk.view_format == VK_FORMAT_BC1_RGB_SRGB_BLOCK) {
+         static const unsigned char rgb1[4] = {
+            PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_1,
+         };
+         unsigned char swz[4];
+
+         util_format_compose_swizzles(rgb1, view->pview.swizzle, swz);
+         memcpy(view->pview.swizzle, swz, sizeof(swz));
+      }
+   }
 
    VkImageUsageFlags tex_usage_mask = VK_IMAGE_USAGE_SAMPLED_BIT;
 

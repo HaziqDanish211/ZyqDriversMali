@@ -79,13 +79,17 @@ pan_nir_load_va_desc(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static inline nir_def *
-pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
+pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle, unsigned arch)
 {
    /* Dword 7 of the buffer descriptor type is unused by hardware and is
     * reserved for software to do whatever it wants with it.  By convention,
     * we place the conversion in dw7 so that we can fetch it from the shader.
     */
    nir_def *cvt = pan_nir_load_va_desc(b, 1, 32, handle, 7 * 4);
+
+   /* v9/v10 also keep PAN_VA_BUF_CVT_NO_ALPHA there. */
+   if (arch < 11)
+      cvt = nir_iand_imm(b, cvt, ~PAN_VA_BUF_CVT_NO_ALPHA);
 
    /* CONSTANT 0000 L */
    nir_def *zero_cvt = nir_imm_int(b, 95 << 12 | 231);
@@ -242,13 +246,14 @@ bool pan_nir_lower_image_64bit(nir_shader *shader);
 bool pan_nir_lower_var_special_pan(nir_shader *shader);
 bool pan_nir_lower_noperspective_vs(nir_shader *shader);
 
-bool pan_nir_lower_vs_inputs(nir_shader *shader);
+bool pan_nir_lower_vs_inputs(nir_shader *shader, uint64_t gpu_id);
+bool pan_nir_lower_vs_inputs_poly(nir_shader *shader, uint64_t gpu_id);
 
-bool pan_nir_lower_vs_outputs(nir_shader *shader, unsigned arch,
+bool pan_nir_lower_vs_outputs(nir_shader *shader, uint64_t gpu_id,
                               const struct pan_varying_layout *varying_layout,
                               bool has_idvs, bool *needs_extended_fifo);
 
-bool pan_nir_lower_fs_inputs(nir_shader *shader, unsigned arch,
+bool pan_nir_lower_fs_inputs(nir_shader *shader, uint64_t gpu_id,
                              const struct pan_varying_layout *varying_layout,
                              struct pan_shader_info *info);
 
@@ -290,16 +295,10 @@ nir_intrinsic_pan_bi_tex_flags(const nir_intrinsic_instr *instr)
    return flags;
 }
 
-enum pan_bi_sample_loc {
-   PAN_SAMPLE_LOC_CENTER,
-   PAN_SAMPLE_LOC_CENTROID,
-   PAN_SAMPLE_LOC_SAMPLE,
-   PAN_SAMPLE_LOC_EXPLICIT,
-};
-
 PRAGMA_DIAGNOSTIC_PUSH
 PRAGMA_DIAGNOSTIC_ERROR(-Wpadded)
 struct pan_va_tex_flags {
+   bool skip : 1;
    bool wide_indices : 1;
    bool array_enable : 1;
    bool texel_offset : 1;
@@ -309,18 +308,17 @@ struct pan_va_tex_flags {
    bool force_delta_enable : 1;
    bool lod_bias_disable : 1;
    bool lod_clamp_disable : 1;
-   /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
-    * coordinate and divide the other coordinates by it. For cube maps, it
-    * instead makes the hardware build the cube map descriptor internally
-    * from the raw direction vector.
-    */
-   bool projection_enable : 1;
-   enum pan_bi_sample_loc var_sample_loc : 2;
-   bool var_buf_src_f16 : 1;
-   unsigned _pad : 17;
+   unsigned _pad : 20;
 };
 PRAGMA_DIAGNOSTIC_POP
 static_assert(sizeof(struct pan_va_tex_flags) == 4, "Must fit in uint32_t");
+
+enum pan_bi_sample_loc {
+   PAN_SAMPLE_LOC_CENTER,
+   PAN_SAMPLE_LOC_CENTROID,
+   PAN_SAMPLE_LOC_SAMPLE,
+   PAN_SAMPLE_LOC_EXPLICIT,
+};
 
 enum pan_bi_varying_name {
    PAN_VARYING_NAME_POINT = 0,
@@ -340,9 +338,8 @@ static_assert(sizeof(struct pan_bi_var_special_flags) == 4, "Must fit in uint32_
 
 void pan_nir_lower_mediump_io(nir_shader *nir);
 
-bool pan_nir_lower_tex(nir_shader *nir, unsigned arch);
-bool pan_nir_lower_image(nir_shader *nir, unsigned arch);
-bool pan_nir_opt_var_tex(nir_shader *nir, unsigned arch);
+bool pan_nir_lower_tex(nir_shader *nir, uint64_t gpu_id);
+bool pan_nir_lower_image(nir_shader *nir, uint64_t gpu_id);
 
 bool pan_nir_lower_mem_to_global(nir_shader *nir);
 
@@ -364,7 +361,7 @@ bool pan_nir_resize_varying_io(nir_shader *nir,
                                struct pan_varying_layout *varying_fmt,
                                const struct pan_varying_layout *varying_layout);
 
-bool pan_nir_fuse_io_cvt(nir_shader *nir,
+bool pan_nir_fuse_io_cvt(nir_shader *nir, uint64_t gpu_id,
                          const struct pan_varying_layout *layout);
 
 bool pan_nir_opt_push_ubo(nir_shader *nir,

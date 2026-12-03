@@ -1,178 +1,30 @@
 # Third-party notices
 
-This repository is a subset of Mesa 27.0.0-devel, based on JimVulkan's mali-panvk project,
-with additional changes and packaging maintained by HaziqDanish211 (Ziquや). Every file
-keeps the license stated in its header, and most are MIT (`LICENSE`); `docs/license.rst`
-is Mesa's own overview. The files below are under other licenses. Full license texts
-are in `LICENSES/`.
+The current driver source is Mesa 26.3.0-devel at commit
+[`5a07217f034b3e50d8c7c7794f97a2df1742613b`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a07217f034b3e50d8c7c7794f97a2df1742613b).
+It was prepared with the universal patch series from
+[zenithblue-oss/panvk-kbase-android v26.3.1](https://github.com/zenithblue-oss/panvk-kbase-android/tree/panvk-kbase-v26.3.1),
+commit `3c82008657f3edd44cc5fbed4c2f80f8a29c90fc`. The original source lineage
+includes [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk).
+The strictly prepared universal source base is commit
+`0c5a31c445f11edeb909ff4e617da96ec66a096a` (patch level `p0175`).
 
-`android/gralloc/include` holds Android Open Source Project headers (Apache-2.0) and
-`android/gralloc/abi_override` an LLVM libc++ header (Apache-2.0 WITH LLVM-exception);
-`android/gralloc/NOTICE.md` lists where each comes from.
+Mesa files and Mesa-derived patches retain their per-file license and copyright
+notices; this project does not relicense upstream code. Consult `docs/license.rst`,
+the SPDX headers, and Mesa's `licenses/` directory. Project-specific build,
+packaging and documentation changes are MIT licensed (`LICENSE`).
 
-Meson fetches these at configure time (not in this repository): libdrm 2.4.133 (MIT) and
-zlib 1.3.1 (Zlib), both linked into the driver, and Expat 2.5.0 (MIT), which is not. The
-notices for everything compiled into the driver are in `android/NOTICE.txt`, which the
-package includes.
+The following non-MIT licenses are relevant to the Android build:
 
-## Related PanVK/kbase projects
+- Arm Mali kbase UAPI headers, including `src/panfrost/lib/kmod/kbase_uapi.h`:
+  GPL-2.0 WITH Linux-syscall-note. This userspace interface header retains its
+  upstream SPDX notice.
+- Android platform stub headers under `include/android_stub/`: Apache-2.0,
+  copyright the Android Open Source Project.
+- libdrm and Expat: MIT. zlib: Zlib license. These are fetched by Meson at
+  configure time; the build links libdrm and zlib into the driver.
 
-These are references, not additional source trees included in this build:
-
-- [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)
-  publishes a Mesa 26.3.0-devel-based patch stack. This repository's Mesa 27.0.0-devel
-  source is a separate base; its patch stack has not been applied wholesale. The
-  barrier-triggered decode of emulated BC images leaving the zero-initialized layout
-  was adapted to this tree's existing transcoder from
-  [jm-v9/031](https://github.com/zenithblue-oss/panvk-kbase-android/blob/cf70e02b918e1864cbcd746a7fefa57b96c673ce/patches/jm-v9/031-v9-jm-bc-emulation-decode-zero-initialized-images.patch)
-  and
-  [csf-v11/040](https://github.com/zenithblue-oss/panvk-kbase-android/blob/cf70e02b918e1864cbcd746a7fefa57b96c673ce/patches/csf-v11/040-bc-zero-initialized-decode.patch).
-  The upstream JM patch says build-only/not device-tested; the CSF patch reports
-  testing on Mali-G615. This port has been build-checked only, not device-tested.
-- [faux123/panvk-faux123-driver-rg556](https://github.com/faux123/panvk-faux123-driver-rg556)
-  documents a Mali-G57 driver build whose companion source repository is private.
-  No faux123 source or binary is included here.
-
-## Apache-2.0
-
-Text: `LICENSES/Apache-2.0.txt`
-
-- `include/CL/cl.h`
-- `include/CL/cl_d3d10.h`
-- `include/CL/cl_d3d11.h`
-- `include/CL/cl_dx9_media_sharing.h`
-- `include/CL/cl_dx9_media_sharing_intel.h`
-- `include/CL/cl_egl.h`
-- `include/CL/cl_ext.h`
-- `include/CL/cl_ext_intel.h`
-- `include/CL/cl_function_types.h`
-- `include/CL/cl_gl.h`
-- `include/CL/cl_gl_ext.h`
-- `include/CL/cl_half.h`
-- `include/CL/cl_icd.h`
-- `include/CL/cl_layer.h`
-- `include/CL/cl_platform.h`
-- `include/CL/cl_va_api_media_sharing_intel.h`
-- `include/CL/cl_version.h`
-- `include/CL/opencl.h`
-- `include/EGL/egl.h`
-- `include/EGL/eglext.h`
-- `include/EGL/eglplatform.h`
-- `include/GLES/egl.h`
-- `include/GLES/glplatform.h`
-- `include/GLES2/gl2platform.h`
-- `include/GLES3/gl3platform.h`
-- `include/android_stub/android/data_space.h`
-- `include/android_stub/android/hardware_buffer.h`
-- `include/android_stub/android/log.h`
-- `include/android_stub/android/native_window.h`
-- `include/android_stub/android/rect.h`
-- `include/android_stub/android/sync.h`
-- `include/android_stub/cutils/native_handle.h`
-- `include/android_stub/hardware/fb.h`
-- `include/android_stub/hardware/gralloc.h`
-- `include/android_stub/hardware/gralloc1.h`
-- `include/android_stub/hardware/hardware.h`
-- `include/android_stub/hardware/hwvulkan.h`
-- `include/android_stub/nativebase/nativebase.h`
-- `include/android_stub/ndk/sync.h`
-- `include/android_stub/sync/sync.h`
-- `include/android_stub/system/graphics.h`
-- `include/android_stub/system/window.h`
-- `include/android_stub/vndk/hardware_buffer.h`
-- `include/android_stub/vndk/window.h`
-- `include/vulkan/vk_android_native_buffer.h`
-
-## Apache-2.0 OR MIT
-
-Text: `LICENSES/Apache-2.0.txt`, `LICENSES/MIT.txt`
-
-- `include/vk_video/vulkan_video_codec_av1std.h`
-- `include/vk_video/vulkan_video_codec_av1std_decode.h`
-- `include/vk_video/vulkan_video_codec_av1std_encode.h`
-- `include/vk_video/vulkan_video_codec_h264std.h`
-- `include/vk_video/vulkan_video_codec_h264std_decode.h`
-- `include/vk_video/vulkan_video_codec_h264std_encode.h`
-- `include/vk_video/vulkan_video_codec_h265std.h`
-- `include/vk_video/vulkan_video_codec_h265std_decode.h`
-- `include/vk_video/vulkan_video_codec_h265std_encode.h`
-- `include/vk_video/vulkan_video_codec_vp9std.h`
-- `include/vk_video/vulkan_video_codec_vp9std_decode.h`
-- `include/vk_video/vulkan_video_codecs_common.h`
-- `include/vulkan/vk_icd.h`
-- `include/vulkan/vk_layer.h`
-- `include/vulkan/vk_platform.h`
-- `include/vulkan/vulkan.h`
-- `include/vulkan/vulkan_android.h`
-- `include/vulkan/vulkan_core.h`
-- `src/vulkan/registry/vk.xml`
-
-## BSD-2-Clause
-
-Text: `LICENSES/BSD-2-Clause.txt`
-
-- `src/util/xxhash.h`
-
-## BSD-3-Clause
-
-Text: `LICENSES/BSD-3-Clause.txt`
-
-- `src/compiler/glsl/float32.glsl`
-- `src/compiler/glsl/float64.glsl`
-- `src/gtest/include/gtest/gtest-assertion-result.h`
-- `src/gtest/include/gtest/gtest-death-test.h`
-- `src/gtest/include/gtest/gtest-matchers.h`
-- `src/gtest/include/gtest/gtest-message.h`
-- `src/gtest/include/gtest/gtest-param-test.h`
-- `src/gtest/include/gtest/gtest-printers.h`
-- `src/gtest/include/gtest/gtest-spi.h`
-- `src/gtest/include/gtest/gtest-test-part.h`
-- `src/gtest/include/gtest/gtest-typed-test.h`
-- `src/gtest/include/gtest/gtest.h`
-- `src/gtest/include/gtest/gtest_pred_impl.h`
-- `src/gtest/include/gtest/gtest_prod.h`
-- `src/gtest/include/gtest/internal/custom/gtest-port.h`
-- `src/gtest/include/gtest/internal/custom/gtest-printers.h`
-- `src/gtest/include/gtest/internal/custom/gtest.h`
-- `src/gtest/include/gtest/internal/gtest-death-test-internal.h`
-- `src/gtest/include/gtest/internal/gtest-filepath.h`
-- `src/gtest/include/gtest/internal/gtest-internal.h`
-- `src/gtest/include/gtest/internal/gtest-param-util.h`
-- `src/gtest/include/gtest/internal/gtest-port-arch.h`
-- `src/gtest/include/gtest/internal/gtest-port.h`
-- `src/gtest/include/gtest/internal/gtest-string.h`
-- `src/gtest/include/gtest/internal/gtest-type-util.h`
-- `src/gtest/include/gtest/internal/gtest-type-util.h.pump`
-- `src/gtest/src/gtest-all.cc`
-- `src/gtest/src/gtest-assertion-result.cc`
-- `src/gtest/src/gtest-death-test.cc`
-- `src/gtest/src/gtest-filepath.cc`
-- `src/gtest/src/gtest-internal-inl.h`
-- `src/gtest/src/gtest-matchers.cc`
-- `src/gtest/src/gtest-port.cc`
-- `src/gtest/src/gtest-printers.cc`
-- `src/gtest/src/gtest-test-part.cc`
-- `src/gtest/src/gtest-typed-test.cc`
-- `src/gtest/src/gtest.cc`
-- `src/gtest/src/gtest_main.cc`
-- `src/util/softfloat.c`
-- `src/util/softfloat.h`
-
-## BSL-1.0
-
-Text: `LICENSES/BSL-1.0.txt`
-
-- `src/c11/impl/threads_posix.c`
-- `src/c11/impl/threads_win32.c`
-- `src/c11/impl/time.c`
-- `src/c11/threads.h`
-
-## GPL-2.0 WITH Linux-syscall-note
-
-Text: `LICENSES/GPL-2.0-only.txt`, `LICENSES/Linux-syscall-note.txt`
-
-- `include/drm-uapi/dma-buf.h`
-
-## Public domain
-
-- `src/util/perf/gpuvis_trace_utils.h`
+The package includes this notice, Mesa's `licenses/` texts, and the project's
+`LICENSES/` texts. The root README lists other community repositories reviewed
+as research references; their source and binaries are not included unless
+explicitly identified above or in the relevant source-file notices.

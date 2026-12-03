@@ -12,11 +12,6 @@
 #include "vulkan/vulkan.h"
 
 struct panvk_device;
-struct AHardwareBuffer;
-
-/* ARM gralloc's first private usage bit, and GRALLOC_USAGE_HW_COMPOSER. See panvk_android.c. */
-#define MALI_GRALLOC_USAGE_NO_AFBC (1u << 29)
-#define GRALLOC_USAGE_HW_COMPOSER  (1u << 11)
 
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
 
@@ -30,15 +25,21 @@ VkResult panvk_android_get_wsi_memory(struct panvk_device *dev,
                                       const VkBindImageMemoryInfo *bind_info,
                                       VkDeviceMemory *out_mem_handle);
 
-bool panvk_android_needs_ahb_memory(
-   VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo);
+bool panvk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo);
+
+struct native_handle;
+struct AHardwareBuffer;
+
+int panvk_android_find_dma_buf_fd(
+   VkDevice device, const struct native_handle *handle, uint64_t *size_out);
 
 VkResult panvk_android_allocate_ahb_memory(
    VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory);
 
-VkResult panvk_android_get_ahb_memory_fd(
-   VkDevice device, struct AHardwareBuffer *ahb, int *fd);
+VkResult panvk_GetAndroidHardwareBufferPropertiesANDROID(
+   VkDevice device_h, const struct AHardwareBuffer *buffer,
+   VkAndroidHardwareBufferPropertiesANDROID *pProperties);
 
 #else /* VK_USE_PLATFORM_ANDROID_KHR */
 
@@ -66,8 +67,7 @@ panvk_android_get_wsi_memory(struct panvk_device *dev,
 }
 
 static inline bool
-panvk_android_needs_ahb_memory(VkDevice device,
-                               const VkMemoryAllocateInfo *pAllocateInfo)
+panvk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo)
 {
    return false;
 }
@@ -77,13 +77,6 @@ panvk_android_allocate_ahb_memory(VkDevice device,
                                   const VkMemoryAllocateInfo *pAllocateInfo,
                                   const VkAllocationCallbacks *pAllocator,
                                   VkDeviceMemory *pMemory)
-{
-   return VK_ERROR_FEATURE_NOT_PRESENT;
-}
-
-static inline VkResult
-panvk_android_get_ahb_memory_fd(VkDevice device, struct AHardwareBuffer *ahb,
-                                int *fd)
 {
    return VK_ERROR_FEATURE_NOT_PRESENT;
 }

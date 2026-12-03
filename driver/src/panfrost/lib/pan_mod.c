@@ -171,17 +171,6 @@ pan_mod_afbc_init_slice_layout(
    slayout->afbc.surface_stride_B = surf_stride_B;
    slayout->size_B = surf_stride_B * mip_extent_px.depth;
 
-   /* XCLIPSE: the producer of an import may put the body further out than Mesa does (ARM's
-    * gralloc: on a 1 KB boundary on MediaTek, 4 KB on Exynos, where Mesa takes 128 bytes).
-    * Reads follow the header offsets, but the plane size in the texture descriptor bounds them:
-    * Mesa's size ends short of the producer's body and its last superblocks read back as zero
-    * (G1-Ultra, 32x8 split). So cover the producer's whole plane when its size is known. */
-   if (use_explicit_layout && mip_extent_px.depth == 1 &&
-       layout_constraints->wsi_plane_size_B > slayout->size_B) {
-      slayout->afbc.surface_stride_B = layout_constraints->wsi_plane_size_B;
-      slayout->size_B = layout_constraints->wsi_plane_size_B;
-   }
-
    if (hdr_surf_size_B > UINT32_MAX)
       return false;
 
@@ -452,7 +441,7 @@ pan_mod_afrc_init_slice_layout(
        * the resource width to get the size. */
       if (!layout_constraints->strict) {
          slayout->tiled_or_linear.row_stride_B = pan_afrc_row_stride(
-            props->format, props->modifier, mip_extent_px.width);
+            props->format, props->modifier, aligned_extent_px.width);
       }
    } else {
       /* Align levels to cache-line as a performance improvement for
@@ -461,7 +450,7 @@ pan_mod_afrc_init_slice_layout(
          layout_constraints ? layout_constraints->offset_B : 0, align_mask + 1);
       slayout->tiled_or_linear.row_stride_B =
          ALIGN_POT(pan_afrc_row_stride(props->format, props->modifier,
-                                       mip_extent_px.width),
+                                       aligned_extent_px.width),
                    align_mask + 1);
    }
 

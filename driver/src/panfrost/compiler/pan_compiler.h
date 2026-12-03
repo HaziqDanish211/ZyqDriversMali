@@ -18,7 +18,6 @@
 #include "util/shader_stats.h"
 
 struct pan_shader_info;
-struct pan_model;
 
 uint32_t pan_get_compiler_flags(unsigned arch);
 
@@ -33,14 +32,14 @@ pan_get_nir_shader_compiler_options(unsigned arch,
 
 /* Inputs to the backend compiler */
 struct pan_compile_inputs {
-   unsigned arch;
-   const struct pan_model *model;
+   uint64_t gpu_id;
+   uint32_t gpu_variant;
    bool is_blend, is_blit;
    bool no_idvs;
-   /* A vertex shader feeding an emulated geometry stage: leave gl_Position in clip space. The
-    * viewport transform belongs to the stage that feeds the tiler, and applying it here as well
-    * loses the position whenever a scale is 0 (rasterizer discard, a flat depth range). */
-   bool vs_keep_clip_space;
+   /* Passthrough already wrote screen-space position for the selected
+    * viewport. Skip nir_lower_viewport_transform so it is not applied twice.
+    */
+   bool skip_viewport_transform;
    uint32_t view_mask;
 
    /* Number of colour buffers gl_FragColor broadcasts to.  Only useful for
@@ -79,7 +78,7 @@ struct pan_compile_inputs {
  * preprocess and postprocess.  Any code except sysval inlining put after
  * postprocess WILL BE NAKed.
  */
-void pan_preprocess_nir(nir_shader *nir, unsigned arch);
+void pan_preprocess_nir(nir_shader *nir, uint64_t gpu_id);
 void pan_postprocess_nir(nir_shader *nir,
                          const struct pan_compile_inputs *inputs,
                          struct pan_shader_info *info);
@@ -89,11 +88,6 @@ void pan_shader_compile(nir_shader *nir, struct pan_compile_inputs *inputs,
                         struct pan_shader_info *info);
 
 #define PAN_PRINTF_BUFFER_SIZE 16384
-
-/* Invocations per compute workgroup every Bifrost and later GPU runs,
- * whatever the register usage.
- */
-#define PAN_MAX_HW_WORKGROUP_SIZE 256
 
 /* Any address with the top bit set is treated OOB by the hardware when
  * accessed from a shader and any reads will return zero and writes will be
@@ -362,10 +356,10 @@ enum pipe_format
 pan_varying_format(nir_alu_type type, unsigned ncomps);
 
 void pan_build_varying_layout_compact(struct pan_varying_layout *layout,
-                                      nir_shader *nir, unsigned arch);
+                                      nir_shader *nir, uint64_t gpu_id);
 
 void pan_varying_collect_formats(struct pan_varying_layout *registry,
-                                 nir_shader *nir, unsigned arch);
+                                 nir_shader *nir, uint64_t gpu_id);
 
 struct pan_shader_varying {
    gl_varying_slot location;
@@ -525,13 +519,6 @@ struct pan_shader_info {
           * Stays zero for shaders that are not built by panfrost_compile.
           */
          uint8_t precomp_num_workgroups_mask;
-
-         /* Nonzero when the workgroup was larger than the hardware runs and
-          * the shader was lowered to a 1D workgroup of this many invocations,
-          * each doing the work of several (nir_lower_workgroup_size). It has
-          * to be dispatched at this size, not the API's.
-          */
-         uint16_t real_workgroup_size;
       } cs;
    };
 
@@ -583,7 +570,7 @@ struct pan_shader_info {
 };
 
 void pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
-                            unsigned arch);
+                            const struct pan_compile_inputs *inputs);
 
 uint16_t pan_to_bytemask(unsigned bytes, unsigned mask);
 
@@ -655,21 +642,16 @@ pan_res_handle(unsigned table, unsigned index)
    return (table << 24) | index;
 }
 
+/*
+ * Software flag in dword 7 of a v9/v10 texel buffer descriptor, next to the
+ * conversion. Set when the format has no alpha channel, so that robust
+ * out-of-bounds loads can return (0, 0, 0, 1). It is not part of the
+ * conversion and is masked off before the conversion is used.
+ */
+#define PAN_VA_BUF_CVT_NO_ALPHA BITFIELD_BIT(31)
+
 void pan_disassemble(FILE *fp, const void *code, size_t size, uint64_t gpu_id,
                      bool verbose);
-
-void pan_stats_verbose_prologue(FILE *f, const char *prefix, unsigned arch,
-                                const struct pan_model *model);
-
-void pan_valhall_stats_verbose(FILE *f, const struct valhall_stats *stats,
-                               const struct valhall_stats *min_stats,
-                               const struct valhall_stats *max_stats,
-                               unsigned tls_size);
-
-void pan_bifrost_stats_verbose(FILE *f, const struct bifrost_stats *stats,
-                               unsigned tls_size);
-
-void pan_stats_verbose_epilogue(FILE *f, const struct pan_shader_info *info);
 
 float pan_va_compute_alu_bound(uint8_t arch, float fma, float cvt, float sfu);
 

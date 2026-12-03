@@ -52,7 +52,7 @@ struct clc_file {
    unsigned bit_size;
    const char *static_data;
    size_t static_data_size;
-   const char *sys_paths[2];
+   const char *sys_path;
 };
 
 static const struct clc_file libclc_files[] = {
@@ -63,10 +63,7 @@ static const struct clc_file libclc_files[] = {
       .static_data_size = sizeof(libclc_spirv_mesa3d_spv),
 #endif
 #ifdef DYNAMIC_LIBCLC_PATH
-      .sys_paths = {
-         DYNAMIC_LIBCLC_PATH "spirv-mesa3d-.spv",
-         DYNAMIC_LIBCLC_PATH "spirv32-unknown-unknown/libclc.spv",
-      },
+      .sys_path = DYNAMIC_LIBCLC_PATH "spirv-mesa3d-.spv",
 #endif
    },
    {
@@ -76,10 +73,7 @@ static const struct clc_file libclc_files[] = {
       .static_data_size = sizeof(libclc_spirv64_mesa3d_spv),
 #endif
 #ifdef DYNAMIC_LIBCLC_PATH
-      .sys_paths = {
-         DYNAMIC_LIBCLC_PATH "spirv64-mesa3d-.spv",
-         DYNAMIC_LIBCLC_PATH "spirv64-unknown-unknown/libclc.spv",
-      },
+      .sys_path = DYNAMIC_LIBCLC_PATH "spirv64-mesa3d-.spv",
 #endif
    },
 };
@@ -151,18 +145,20 @@ map_clc_data(struct clc_data *clc)
    }
 
 #ifdef DYNAMIC_LIBCLC_PATH
-   if (clc->size % SPIRV_WORD_SIZE != 0) {
-      fprintf(stderr, "File length isn't a multiple of the word size\n");
-      return false;
-   }
+   if (clc->file->sys_path != NULL) {
+      if (clc->size % SPIRV_WORD_SIZE != 0) {
+         fprintf(stderr, "File length isn't a multiple of the word size\n");
+         return false;
+      }
 
-   clc->data = mmap(NULL, clc->size, PROT_READ, MAP_PRIVATE, clc->fd, 0);
-   if (clc->data == MAP_FAILED) {
-      fprintf(stderr, "Failed to mmap libclc SPIR-V: %m\n");
-      return false;
-   }
+      clc->data = mmap(NULL, clc->size, PROT_READ, MAP_PRIVATE, clc->fd, 0);
+      if (clc->data == MAP_FAILED) {
+         fprintf(stderr, "Failed to mmap libclc SPIR-V: %m\n");
+         return false;
+      }
 
-   return true;
+      return true;
+   }
 #endif
 
    return true;
@@ -179,10 +175,12 @@ close_clc_data(struct clc_data *clc)
    }
 
 #ifdef DYNAMIC_LIBCLC_PATH
-   if (clc->data)
-      munmap((void *)clc->data, clc->size);
-   clc->data = NULL;
-   close(clc->fd);
+   if (clc->file->sys_path != NULL) {
+      if (clc->data)
+         munmap((void *)clc->data, clc->size);
+      clc->data = NULL;
+      close(clc->fd);
+   }
 #endif
 }
 
@@ -200,18 +198,17 @@ open_clc_data(struct clc_data *clc, unsigned ptr_bit_size)
    }
 
 #ifdef DYNAMIC_LIBCLC_PATH
-   for (unsigned i = 0; i < ARRAY_SIZE(clc->file->sys_paths); i++) {
-      const char *sys_path = clc->file->sys_paths[i];
-      int fd = open(sys_path, O_RDONLY);
+   if (clc->file->sys_path != NULL) {
+      int fd = open(clc->file->sys_path, O_RDONLY);
       if (fd < 0)
-         continue;
+         return false;
 
       struct stat stat;
       int ret = fstat(fd, &stat);
       if (ret < 0) {
-         fprintf(stderr, "fstat failed on %s: %m\n", sys_path);
+         fprintf(stderr, "fstat failed on %s: %m\n", clc->file->sys_path);
          close(fd);
-         continue;
+         return false;
       }
 
       clc->fd = fd;
@@ -219,7 +216,7 @@ open_clc_data(struct clc_data *clc, unsigned ptr_bit_size)
 
       if (!map_clc_data(clc)) {
          close_clc_data(clc);
-         continue;
+         return false;
       }
 
       blake3_hasher ctx;

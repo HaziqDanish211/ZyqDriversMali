@@ -3,30 +3,21 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "panvk_android.h"
 
 #include "panvk_device.h"
 #include "panvk_image.h"
-#include "panvk_entrypoints.h"
-#include "panvk_physical_device.h"
 
-#include "kmod/kbase_kmod.h"
-
-#include <errno.h>
-#include <poll.h>
-#include <unistd.h>
-
-#include "util/log.h"
 #include "vndk/hardware_buffer.h"
 #include "vulkan/vk_android_native_buffer.h"
 
 #include "vk_alloc.h"
 #include "vk_android.h"
-#include "vk_common_entrypoints.h"
 #include "vk_device_memory.h"
 #include "vk_util.h"
-
-static bool panvk_android_is_kbase(VkDevice device);
 
 bool
 panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)
@@ -260,6 +251,44 @@ panvk_android_ahb_image_init(struct AHardwareBuffer *ahb,
    return VK_SUCCESS;
 }
 
+int
+panvk_android_find_dma_buf_fd(VkDevice device,
+                              const native_handle_t *handle,
+                              uint64_t *size_out)
+{
+   if (!handle || handle->numFds <= 0)
+      return -1;
+
+   VK_FROM_HANDLE(vk_device, dev, device);
+
+   for (int i = 0; i < handle->numFds; i++) {
+      int fd = handle->data[i];
+      if (fd < 0)
+         continue;
+
+      struct stat st;
+      if (fstat(fd, &st) < 0)
+         continue;
+
+      off_t size = lseek(fd, 0, SEEK_END);
+      if (size <= 0)
+         continue;
+
+      VkMemoryFdPropertiesKHR fd_props = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+      };
+      if (dev->dispatch_table.GetMemoryFdPropertiesKHR(
+             device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd,
+             &fd_props) == VK_SUCCESS) {
+         if (size_out)
+            *size_out = (uint64_t)size;
+         return fd;
+      }
+   }
+
+   return -1;
+}
+
 static VkResult
 panvk_android_import_ahb_memory(VkDevice device,
                                 const VkMemoryAllocateInfo *pAllocateInfo,
@@ -268,7 +297,12 @@ panvk_android_import_ahb_memory(VkDevice device,
                                 VkDeviceMemory *pMemory)
 {
    VK_FROM_HANDLE(vk_device, dev, device);
-   int dma_buf_fd = vk_android_ahb_dma_buf_fd(ahb);
+   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(ahb);
+   assert(handle && handle->numFds > 0);
+   uint64_t dma_buf_size = 0;
+   int dma_buf_fd = panvk_android_find_dma_buf_fd(device, handle, &dma_buf_size);
+   if (dma_buf_fd < 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
    VkResult result;
 
    VkImage img_handle = VK_NULL_HANDLE;
@@ -336,17 +370,9 @@ panvk_android_import_ahb_memory(VkDevice device,
       .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
       .fd = dup_fd,
    };
-   const VkMemoryAllocateFlagsInfo *flags_info = vk_find_struct_const(
-      pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
-   const VkMemoryAllocateFlagsInfo local_flags_info = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-      .pNext = &fd_info,
-      .flags = flags_info ? flags_info->flags : 0,
-      .deviceMask = flags_info ? flags_info->deviceMask : 0,
-   };
    const VkMemoryAllocateInfo alloc_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = flags_info ? (const void *)&local_flags_info : &fd_info,
+      .pNext = &fd_info,
       .allocationSize = mem_reqs.size,
       .memoryTypeIndex = mem_type_index,
    };
@@ -359,57 +385,15 @@ panvk_android_import_ahb_memory(VkDevice device,
 }
 
 bool
-panvk_android_needs_ahb_memory(VkDevice device,
-                               const VkMemoryAllocateInfo *pAllocateInfo)
+panvk_android_is_ahb_memory(const VkMemoryAllocateInfo *pAllocateInfo)
 {
-   const VkImportMemoryFdInfoKHR *fd_info =
-      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
-   const VkMemoryAllocateFlagsInfo *flags_info = vk_find_struct_const(
-      pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
-   const VkMemoryDedicatedAllocateInfo *dedicated_info =
-      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
-   const bool imports_fd = fd_info && fd_info->handleType;
-
-   /* Use an fd-backed BO for guest-style BDA memory so kbase can remap it at a
-    * caller-selected address through the dma-buf rather than its native mmap. */
-   if (!imports_fd && panvk_android_is_kbase(device) &&
-       flags_info &&
-       (flags_info->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) &&
-       (!dedicated_info || dedicated_info->image == VK_NULL_HANDLE) &&
-       !vk_find_struct_const(pAllocateInfo->pNext,
-                             MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO) &&
-       pAllocateInfo->allocationSize <= UINT32_MAX) {
-      VK_FROM_HANDLE(panvk_device, panvk_dev, device);
-      const struct panvk_physical_device *pdev =
-         to_panvk_physical_device(panvk_dev->vk.physical);
-      const VkMemoryType *type =
-         &pdev->memory.types[pAllocateInfo->memoryTypeIndex];
-
-      if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
-         return true;
-   }
-
    vk_foreach_struct_const(sType, ext, pAllocateInfo->pNext) {
       switch (sType) {
       case VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID:
          return true;
-      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: {
-         const VkExportMemoryAllocateInfo *export_info = ext;
-         if (export_info->handleTypes ==
-             VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)
-            return true;
-
-         const VkExternalMemoryHandleTypeFlags fd_handle_types =
-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
-         /* kbase BOs have no export ioctl; use AHardwareBuffer's dma-buf for aliases. */
-         if (!imports_fd && panvk_android_is_kbase(device) &&
-             (!dedicated_info || dedicated_info->image == VK_NULL_HANDLE) &&
-             export_info->handleTypes != 0 &&
-             !(export_info->handleTypes & ~fd_handle_types))
-            return true;
-         break;
-      }
+      case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO:
+         return ((const VkExportMemoryAllocateInfo *)ext)->handleTypes ==
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
       default:
          break;
       }
@@ -433,13 +417,6 @@ panvk_android_allocate_ahb_memory(VkDevice device,
       ahb = ahb_info->buffer;
       AHardwareBuffer_acquire(ahb);
    } else {
-      const VkMemoryDedicatedAllocateInfo *dedicated_info =
-         vk_find_struct_const(pAllocateInfo->pNext,
-                              MEMORY_DEDICATED_ALLOCATE_INFO);
-      if ((!dedicated_info || dedicated_info->image == VK_NULL_HANDLE) &&
-          pAllocateInfo->allocationSize > UINT32_MAX)
-         return panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-
       ahb = vk_alloc_ahardware_buffer(pAllocateInfo);
       if (!ahb)
          return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -455,115 +432,26 @@ panvk_android_allocate_ahb_memory(VkDevice device,
    VK_FROM_HANDLE(vk_device_memory, mem, *pMemory);
    assert(!mem->ahardware_buffer);
    mem->ahardware_buffer = ahb;
-   const VkExportMemoryAllocateInfo *export_info =
-      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
-   if (export_info)
-      mem->export_handle_types = export_info->handleTypes;
 
    return VK_SUCCESS;
 }
 
 VkResult
-panvk_android_get_ahb_memory_fd(VkDevice device, struct AHardwareBuffer *ahb,
-                                int *fd)
-{
-#if ANDROID_API_LEVEL >= 26
-   int ahb_fd = vk_android_ahb_dma_buf_fd(ahb);
-   if (ahb_fd < 0)
-      return panvk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                          "AHardwareBuffer has no dma-buf fd");
-
-   int dup_fd = os_dupfd_cloexec(ahb_fd);
-   if (dup_fd < 0) {
-      VkResult error = errno == EMFILE || errno == ENFILE
-                          ? VK_ERROR_TOO_MANY_OBJECTS
-                          : VK_ERROR_OUT_OF_HOST_MEMORY;
-      return panvk_errorf(device, error,
-                          "failed to duplicate AHardwareBuffer dma-buf fd "
-                          "(errno %d)",
-                          errno);
-   }
-
-   *fd = dup_fd;
-   return VK_SUCCESS;
-#else
-   return panvk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
-#endif
-}
-
-/*
- * On ARM's own gralloc (the kbase stack: Exynos Mali phones), a GPU render + composer buffer
- * of screen size comes back AFBC-compressed, in a layout the allocator does not describe
- * anywhere a driver can read it. MALI_GRALLOC_USAGE_NO_AFBC, gralloc's first private usage bit,
- * makes it linear instead -- measured, as is CPU read usage, which
- * would cost more. A DRM-backed device has a different allocator and gets the common usage.
- *
- * MediaTek's allocator (Galaxy A31) ignores NO_AFBC: a render + texture buffer, which is what a
- * TextureView consumer asks for, still comes back AFBC. Asking for composer usage as well makes
- * it linear there, and Exynos stays linear with it. The same holds for the AHardwareBuffers we
- * allocate for image memory (android_ahb_image_usage): a GPU-only one comes back AFBC on
- * MediaTek, and importing it again, as Winlator-style wrappers do for swapchain images, failed.
- */
-static bool
-panvk_android_is_kbase(VkDevice device)
-{
-   VK_FROM_HANDLE(panvk_device, dev, device);
-   struct panvk_physical_device *phys_dev = to_panvk_physical_device(dev->vk.physical);
-   return pan_kmod_dev_is_kbase(phys_dev->kmod.dev);
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
-                                      VkImageUsageFlags imageUsage, int *grallocUsage)
+panvk_GetAndroidHardwareBufferPropertiesANDROID(
+   VkDevice device_h, const struct AHardwareBuffer *buffer,
+   VkAndroidHardwareBufferPropertiesANDROID *pProperties)
 {
    VkResult result =
-      vk_common_GetSwapchainGrallocUsageANDROID(device, format, imageUsage, grallocUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device))
-      *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER;
-   return result;
-}
+      vk_common_GetAndroidHardwareBufferPropertiesANDROID(device_h, buffer, pProperties);
+   if (result != VK_SUCCESS)
+      return result;
 
-#if ANDROID_API_LEVEL >= 26
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_GetSwapchainGrallocUsage2ANDROID(VkDevice device, VkFormat format,
-                                       VkImageUsageFlags imageUsage,
-                                       VkSwapchainImageUsageFlagsANDROID swapchainImageUsage,
-                                       uint64_t *grallocConsumerUsage,
-                                       uint64_t *grallocProducerUsage)
-{
-   VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
-      device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
-      grallocProducerUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
-      *grallocProducerUsage |= MALI_GRALLOC_USAGE_NO_AFBC;
-      *grallocConsumerUsage |= GRALLOC_USAGE_HW_COMPOSER;
-   }
-   return result;
-}
-#endif
+   const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
+   uint64_t real_size = 0;
+   int fd = panvk_android_find_dma_buf_fd(device_h, handle, &real_size);
+   if (fd < 0 || real_size == 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-/*
- * The compositor hands the buffer over with a sync fd that signals once the display is done
- * reading it. vk_common imports it into the semaphore as a DRM syncobj, and kbase answers the
- * syncobj ioctls with success without doing anything, so the wait would be dropped and the GPU
- * could draw into a buffer still on screen. Every kbase submission already blocks until the GPU
- * is done, so waiting for the fd here, on the CPU, is the whole of the ordering.
- */
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_AcquireImageANDROID(VkDevice device, VkImage image, int nativeFenceFd,
-                          VkSemaphore semaphore, VkFence fence)
-{
-   if (nativeFenceFd >= 0 && panvk_android_is_kbase(device)) {
-      struct pollfd pfd = {.fd = nativeFenceFd, .events = POLLIN};
-      int ret;
-      do {
-         ret = poll(&pfd, 1, 5000);
-      } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
-      if (ret <= 0)
-         mesa_logw("panvk: the acquire fence did not signal (poll %d), drawing anyway", ret);
-      close(nativeFenceFd);
-      nativeFenceFd = -1;
-   }
-
-   return vk_common_AcquireImageANDROID(device, image, nativeFenceFd, semaphore, fence);
+   pProperties->allocationSize = real_size;
+   return VK_SUCCESS;
 }

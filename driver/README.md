@@ -1,8 +1,13 @@
 # PanVK for Mali on kbase
 
 A port of Mesa's PanVK Vulkan driver to Arm Mali GPUs on stock Android, based on Mesa
-27.0.0-devel. It runs on the kernel driver the phone already has (Arm's kbase, `/dev/mali0`), so it
+26.3.0-devel with the zenithblue-oss kbase patch series. It runs on the kernel driver the phone
+already has (Arm's kbase, `/dev/mali0`), so it
 needs no root and no custom kernel.
+
+This Ziqu build is experimental and has not been tested on a physical device. In particular,
+Mali-G57 MC2 / Dimensity 6300 compatibility is unverified. The device names and test statuses below
+are reports from the upstream source lineage, not validation of this build.
 
 ## Supported GPUs
 
@@ -37,7 +42,8 @@ MediaTek), and a tester's G615 phone.
 - A disk shader cache, kept next to the driver (or in `$TMPDIR`), so pipelines are compiled once.
 - Presentation through Android's gralloc and hardware buffers shared with other apps, including
   MediaTek's AFBC-compressed ones (see [Gralloc](#gralloc)).
-- `VK_EXT_map_memory_placed`, including placed subranges on kbase and range-capable DRM backends.
+- `VK_EXT_map_memory_placed` for whole allocations on kbase. Placed subranges are not enabled
+  (`memoryMapRangePlaced=false`).
 
 Not done yet: sparse resources (kbase cannot remap GPU pages, so Direct3D 12 stops at feature level
 11_1), and mesh shaders (no Bifrost or Valhall GPU has them in hardware).
@@ -51,21 +57,11 @@ To present, and to import buffers from other apps, the driver has to know how ea
 out. It asks the device's gralloc HAL through libui's `GraphicBufferMapper` (any mapper from
 IMapper 2.0 to IMapper 5), and otherwise reads Arm's and MediaTek's buffer handles directly.
 
-The gralloc code is Mesa's, but it calls Android platform libraries the NDK does not include. The
-build therefore needs their headers and something to link against:
-
-- The headers are in `android/gralloc/include`: the 66 AOSP headers the build reads, under the
-  Apache License 2.0 (one of them cut down; `android/gralloc/NOTICE.md` lists where each comes
-  from).
-- Nothing from a device is needed. `build.sh` generates empty stand-in libraries with the same
-  names and symbols (`android/gralloc/stubs.txt`, `mkstubs.py`), and the driver links against
-  those. On the phone, Android loads its own libraries.
-
-The driver links against `liblog.so`, `libnativewindow.so` and the platform `libc++.so`, which
-every Android 10+ phone has. `libui.so` is not linked: the driver opens it at run time, so it
-still loads in launchers that keep it in the vendor driver's linker namespace (AdrenoTools,
-Bannerlator, Winlator), where libui is not visible. There it uses the handle readers.
-`GRALLOC=0 ./build.sh` builds without the gralloc backend at all.
+The Android build uses Mesa's `android-stub` headers and API 29 NDK toolchain. On kbase, ordinary
+allocations use kbase memory; host-visible allocations use dma-heap/ION dma-bufs when available,
+with an Android HardwareBuffer/gralloc dma-buf fallback. Placed maps alias those dma-buf pages at
+the requested address. This fallback and the device's gralloc behavior still require target-device
+validation.
 
 ## Requirements
 
@@ -103,11 +99,10 @@ Dependencies are fetched by Meson on the first configure, so that step needs net
 ```
 
 The NDK path can also come from `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`. The script first builds
-three host tools into `build-host/` (`mesa_clc`, `vtn_bindgen2`, `panfrost_compile`: the driver's
-OpenCL helper kernels are compiled with them, so they come from this tree). It then generates the
-gralloc link stubs, builds the driver into `build-android/` (set `BUILD_DIR` to change it), strips
-it, and writes a package to `dist/`: a zip with `meta.json`, `libvulkan_panfrost.so` and
-`NOTICE.txt`, for emulators and launchers that load custom Vulkan drivers from a zip.
+three host tools into `build-host/` (`mesa_clc`, `vtn_bindgen2`, `panfrost_compile`) from this tree,
+then builds the Android kbase driver into `build-android/` (set `BUILD_DIR` to change it), strips
+it, and writes a package to `dist/`. The package contains `meta.json`, `libvulkan_panfrost.so`,
+notices and license texts.
 
 ## Runtime switches
 
@@ -121,15 +116,16 @@ it, and writes a package to `dist/`: a zip with `meta.json`, `libvulkan_panfrost
 
 ## Disclaimer
 
-This project was developed with heavy use of AI tools. Every change is built and tested on the
-devices above before it is published.
+This project was developed with heavy use of AI tools. This Ziqu build has not been tested on a
+physical device; upstream test reports do not establish compatibility with this build or the
+Dimensity 6300.
 
 ## License
 
-The changes are MIT licensed (`LICENSE`). Files from Mesa keep the license in their headers,
-mostly MIT; `THIRD_PARTY_NOTICES.md` lists the files under other licenses and `LICENSES/` has the
-full texts. `android/gralloc/include` is Apache-2.0 (The Android Open Source Project). The notices
-for everything compiled into the driver ship in the package as `NOTICE.txt`.
+Project-specific changes are MIT licensed (`LICENSE`). Mesa files and the applied patch-stack
+changes retain their per-file licenses. `THIRD_PARTY_NOTICES.md`, Mesa's `licenses/`, and
+`LICENSES/` document the attributions and license texts. Android stub headers are Apache-2.0
+(The Android Open Source Project). The package includes notices and license texts.
 
 This project is not affiliated with or endorsed by Arm, Samsung, MediaTek, Google or the Mesa
 project. Arm, Mali and Immortalis are trademarks of Arm Limited. Samsung, Galaxy and Exynos are

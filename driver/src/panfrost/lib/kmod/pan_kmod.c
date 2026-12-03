@@ -3,9 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <stdio.h>
+#include <errno.h>
 #include <string.h>
-#include <unistd.h>
 #include <xf86drm.h>
 
 #include "util/cache_ops.h"
@@ -14,46 +13,39 @@
 #include "pan_kmod.h"
 #include "pan_kmod_backend.h"
 
+#if defined(HAVE_PAN_KMOD_PANFROST)
 extern const struct pan_kmod_ops panfrost_kmod_ops;
+#endif
+#if defined(HAVE_PAN_KMOD_PANTHOR)
 extern const struct pan_kmod_ops panthor_kmod_ops;
-#ifdef HAVE_PANFROST_VDRM
-extern const struct pan_kmod_ops panfrost_virtio_gpu_ops;
-extern const struct pan_kmod_ops panfrost_vpipe_ops;
-#endif /* HAVE_PANFROST_VDRM */
+#endif
+#if defined(HAVE_PAN_KMOD_KBASE)
 extern const struct pan_kmod_ops kbase_kmod_ops;
+#endif
 
-static const struct backend {
+static const struct {
    const char *name;
    const struct pan_kmod_ops *ops;
-} backends[] = {
+} drivers[] = {
+#if defined(HAVE_PAN_KMOD_PANFROST)
    {
       "panfrost",
       &panfrost_kmod_ops,
    },
+#endif
+#if defined(HAVE_PAN_KMOD_PANTHOR)
    {
       "panthor",
       &panthor_kmod_ops,
    },
-#ifdef HAVE_PANFROST_VDRM
+#endif
+#if defined(HAVE_PAN_KMOD_KBASE)
    {
-      "panfrost_virtio_gpu",
-      &panfrost_virtio_gpu_ops,
+      "kbase",
+      &kbase_kmod_ops,
    },
-   {
-      "panfrost_vpipe",
-      &panfrost_vpipe_ops,
-   },
-#endif /* HAVE_PANFROST_VDRM */
+#endif
 };
-
-DEBUG_GET_ONCE_OPTION(enabled_backends, "PAN_KMOD_RESTRICT_TO_BACKENDS", "all");
-
-static inline bool
-pan_kmod_backend_is_enabled(const char *enabled_backends, const char *backend)
-{
-   return !strcmp(enabled_backends, "all") ||
-          comma_separated_list_contains(enabled_backends, backend);
-}
 
 static void *
 default_zalloc(const struct pan_kmod_allocator *allocator, size_t size,
@@ -73,49 +65,62 @@ static const struct pan_kmod_allocator default_allocator = {
    .free = default_free,
 };
 
-/* Whether fd is a kbase node: what /proc/self/fd says it is, /dev/mali0 on every Arm Android
- * device seen so far. */
-static bool
-pan_kmod_fd_is_kbase(int fd)
+struct pan_kmod_dev *
+pan_kmod_dev_create_with_driver(int fd, uint32_t flags,
+                                const char *driver_name,
+                                const struct pan_kmod_driver *driver,
+                                const struct pan_kmod_allocator *allocator)
 {
-   char link[64], target[64];
-   snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-   const ssize_t n = readlink(link, target, sizeof(target) - 1);
-   if (n <= 0)
-      return false;
-   target[n] = 0;
-   return !strncmp(target, "/dev/mali", 9);
+   if (!allocator)
+      allocator = &default_allocator;
+
+   if (!driver_name || !driver_name[0]) {
+      mesa_loge("invalid kernel driver name");
+      errno = EINVAL;
+      return NULL;
+   }
+
+   const struct pan_kmod_driver fallback_driver = {
+      .version = {
+         .major = 0,
+         .minor = 0,
+      },
+   };
+
+   if (!driver)
+      driver = &fallback_driver;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(drivers); i++) {
+      if (!strcmp(drivers[i].name, driver_name))
+         return drivers[i].ops->dev_create(fd, flags, driver, allocator);
+   }
+
+   mesa_loge("kernel driver '%s' is not supported by this build", driver_name);
+   errno = ENODEV;
+   return NULL;
 }
 
 struct pan_kmod_dev *
 pan_kmod_dev_create(int fd, uint32_t flags,
                     const struct pan_kmod_allocator *allocator)
 {
-   const char *selected_backends = debug_get_option_enabled_backends();
-   struct pan_kmod_dev *dev = NULL;
+   drmVersionPtr version = drmGetVersion(fd);
 
-   if (!allocator)
-      allocator = &default_allocator;
+   if (!version)
+      return NULL;
 
-   /* kbase (ARM's own kernel driver, /dev/mali*) is not DRM. It is recognised by its node and
-    * never handed to the DRM backends: drmGetVersion() on a kbase fd that already carries a
-    * context returns a name that is not a string, and the DRM backends strcmp() it. */
-   if (pan_kmod_fd_is_kbase(fd)) {
-      if (pan_kmod_backend_is_enabled(selected_backends, "kbase"))
-         dev = kbase_kmod_ops.dev_create(fd, flags, allocator);
-      return dev;
-   }
+   const char *drv_name = version->name;
+   const struct pan_kmod_driver drv_info = {
+      .version = {
+         .major = version->version_major,
+         .minor = version->version_minor,
+      },
+   };
 
-   for (int i = 0; i < ARRAY_SIZE(backends); i++) {
-      if (pan_kmod_backend_is_enabled(selected_backends, backends[i].name))
-         dev = backends[i].ops->dev_create(fd, flags, allocator);
-      else
-         mesa_logi("skipping '%s'", backends[i].name);
+   struct pan_kmod_dev *dev =
+      pan_kmod_dev_create_with_driver(fd, flags, drv_name, &drv_info, allocator);
 
-      if (dev)
-         break;
-   }
-
+   drmFreeVersion(version);
    return dev;
 }
 
@@ -188,16 +193,75 @@ pan_kmod_bo_put(struct pan_kmod_bo *bo)
 struct pan_kmod_bo *
 pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
 {
-   struct pan_kmod_bo *bo;
+   struct pan_kmod_bo *bo = NULL;
+   struct pan_kmod_bo **slot;
 
    simple_mtx_lock(&dev->handle_to_bo.lock);
-   bo = dev->ops->bo_import(dev, fd);
-   if (bo)
-      assert(p_atomic_read(&bo->refcnt) > 0);
+
+   if (dev->ops->bo_import_fd) {
+      size_t size = lseek(fd, 0, SEEK_END);
+      if (size == 0 || size == (size_t)-1) {
+         mesa_loge("invalid dmabuf size");
+         goto err_unlock;
+      }
+
+      bo = dev->ops->bo_import_fd(dev, fd, size);
+      if (!bo)
+         goto err_unlock;
+
+      slot = util_sparse_array_get(&dev->handle_to_bo.array, bo->handle);
+      if (!slot) {
+         bo->dev->ops->bo_free(bo);
+         bo = NULL;
+         goto err_unlock;
+      }
+
+      assert(*slot == NULL);
+      *slot = bo;
+      goto out_unlock;
+   }
+
+   uint32_t handle;
+   int ret = drmPrimeFDToHandle(dev->fd, fd, &handle);
+   if (ret)
+      goto err_unlock;
+
+   slot = util_sparse_array_get(&dev->handle_to_bo.array, handle);
+   if (!slot)
+      goto err_close_handle;
+
+   if (*slot) {
+      bo = *slot;
+
+      p_atomic_inc(&bo->refcnt);
+   } else {
+      size_t size = lseek(fd, 0, SEEK_END);
+      if (size == 0 || size == (size_t)-1) {
+         mesa_loge("invalid dmabuf size");
+         goto err_close_handle;
+      }
+
+      bo = dev->ops->bo_import(dev, handle, size);
+      if (!bo)
+         goto err_close_handle;
+
+      *slot = bo;
+   }
+
+   assert(p_atomic_read(&bo->refcnt) > 0);
+
+out_unlock:
    simple_mtx_unlock(&dev->handle_to_bo.lock);
 
-
    return bo;
+
+err_close_handle:
+   drmCloseBufferHandle(dev->fd, handle);
+
+err_unlock:
+   simple_mtx_unlock(&dev->handle_to_bo.lock);
+
+   return NULL;
 }
 
 void
@@ -211,6 +275,15 @@ pan_kmod_flush_bo_map_syncs_locked(struct pan_kmod_dev *dev)
       sync->bo->has_pending_deferred_syncs = false;
 
    util_dynarray_clear(&dev->pending_bo_syncs.array);
+}
+
+int
+pan_kmod_cs_event_signal(struct pan_kmod_dev *dev)
+{
+   if (!dev->ops->cs_event_signal)
+      return 0;
+
+   return dev->ops->cs_event_signal(dev);
 }
 
 void
@@ -287,13 +360,28 @@ pan_kmod_queue_bo_map_sync(struct pan_kmod_bo *bo, uint64_t bo_offset,
        MAX_PENDING_SYNC_OPS)
       pan_kmod_flush_bo_map_syncs_locked(dev);
 
-   /* Architectures that use cache_ops_null.c will always return 0 for
-    * util_cache_granularity(). But using that result would make
-    * pan_kmod_deferred_bo_sync be initialized with size = 0.
-    */
-   uint64_t granularity = util_has_cache_ops() ? util_cache_granularity() : 64;
-   uint64_t start = bo_offset & ~(granularity - 1);
-   uint64_t end = ALIGN_POT(bo_offset + range, granularity);
+   uint64_t start = bo_offset & ~((uint64_t)util_cache_granularity() - 1);
+   uint64_t end = ALIGN_POT(bo_offset + range, util_cache_granularity());
+
+   /* A command buffer often dirties several neighboring slices of the same
+    * mapped BO before the next submit.  Coalesce those slices here so a
+    * kernel-backed cache-sync implementation (notably kbase MEM_SYNC) does
+    * not issue one ioctl per descriptor or upload. */
+   util_dynarray_foreach(&dev->pending_bo_syncs.array,
+                         struct pan_kmod_deferred_bo_sync, sync) {
+      uint64_t sync_end = sync->start + sync->size;
+
+      if (sync->bo == bo && sync->type == type &&
+          start <= sync_end && sync->start <= end) {
+         uint64_t merged_start = MIN2(start, sync->start);
+         uint64_t merged_end = MAX2(end, sync_end);
+
+         sync->start = merged_start;
+         sync->size = merged_end - merged_start;
+         simple_mtx_unlock(&dev->pending_bo_syncs.lock);
+         return;
+      }
+   }
 
    struct pan_kmod_deferred_bo_sync new_sync = {
       .bo = bo,

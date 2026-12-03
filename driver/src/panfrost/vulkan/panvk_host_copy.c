@@ -230,9 +230,7 @@ mmap_plane(struct panvk_image *img, uint8_t p, int prot,
       return VK_SUCCESS;
 
    plane_ptrs[p] =
-      pan_kmod_bo_mmap(img->planes[p].mem->bo, 0,
-                       pan_kmod_bo_size(img->planes[p].mem->bo), prot,
-                       MAP_SHARED, NULL);
+      pan_kmod_bo_mmap(img->planes[p].mem->bo, prot, MAP_SHARED, NULL);
 
    if (plane_ptrs[p] == MAP_FAILED) {
       plane_ptrs[p] = NULL;
@@ -263,7 +261,8 @@ munmap_planes(struct panvk_image *img,
       /* No need to call pan_kmod_flush_bo_map_syncs() even if we've written to
        * the image. This will be done just before the next submit. */
       ASSERTED int ret =
-         os_munmap(plane_ptrs[i], pan_kmod_bo_size(img->planes[i].mem->bo));
+         pan_kmod_bo_munmap(img->planes[i].mem->bo, plane_ptrs[i],
+                            pan_kmod_bo_size(img->planes[i].mem->bo));
       assert(!ret);
 
       /* Make sure we reset all mapping entries pointing to the same virtual
