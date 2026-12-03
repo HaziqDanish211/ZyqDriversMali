@@ -124,7 +124,7 @@ package for Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
 - [PanVK alpha9 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha9)
 - Asset: [mali-panvk-26.3.0-devel.adpkg.zip](https://github.com/HaziqDanish211/ZyqDriversMali/releases/download/v0.1.0-alpha9/mali-panvk-26.3.0-devel.adpkg.zip)
-- SHA-256: `a5f738d8ca62a092a607633b010da0d7c9552d69dc53a8ce96ebadd9f92213b2`
+- SHA-256: `1aa2546a9d628c839b9e89ace4e1638ba65e6dd230ba9dc0c1d062780468c473`
 
 This package is built from Mesa 26.3.0-devel with the pinned zenithblue kbase
 rc4 patch series and the `g615-v11-csf` profile. The 49 additional downstream
