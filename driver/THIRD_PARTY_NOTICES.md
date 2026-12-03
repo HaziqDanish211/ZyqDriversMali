@@ -26,9 +26,11 @@ The following non-MIT licenses are relevant to the Android build:
 - libdrm and Expat: MIT. zlib: Zlib license. These are fetched by Meson at
   configure time; the build links libdrm and zlib into the driver.
 
-The `.adpkg.zip` contains only `meta.json` and `libvulkan_panfrost.so`; the
-metadata embeds the applicable notice and license texts. This repository also
-retains Mesa's `licenses/` texts, the project's `LICENSES/` texts, and this
-notice. The root README lists other community repositories reviewed as
-research references; their source and binaries are not included unless
-explicitly identified above or in the relevant source-file notices.
+The `.adpkg.zip` contains `meta.json`, `libvulkan_panfrost.so`, and
+`LICENSES.txt`; the archive keeps applicable notice and license texts outside
+the metadata so driver importers with metadata-size limits can read the
+package. This repository also retains Mesa's `licenses/` texts, the project's
+`LICENSES/` texts, and this notice. The root README lists other community
+repositories reviewed as research references; their source and binaries are
+not included unless explicitly identified above or in the relevant
+source-file notices.

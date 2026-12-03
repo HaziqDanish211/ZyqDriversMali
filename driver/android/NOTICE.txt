@@ -15,7 +15,8 @@ notices and license texts are included in THIRD_PARTY_NOTICES.md, licenses/,
 and LICENSES/.
 
 Project packaging and modifications are maintained by HaziqDanish211 (Ziquや).
-The .adpkg.zip contains only meta.json and libvulkan_panfrost.so; the
-meta.json includes the license and third-party notice texts.
+The .adpkg.zip contains meta.json, libvulkan_panfrost.so, and LICENSES.txt.
+The license and third-party notice texts are kept outside meta.json so
+driver importers with metadata-size limits can read the package.
 This package is not affiliated with or endorsed by Arm, MediaTek, Google,
 Samsung, or the Mesa project. No physical-device compatibility is implied.

@@ -112,26 +112,29 @@ cd driver
 ./build.sh "$ANDROID_NDK_HOME"
 ```
 
-The Android `.adpkg.zip` is written to `driver/dist/` and contains only
-`libvulkan_panfrost.so` and `meta.json` (with license texts in metadata). The build requires Android NDK r27d
-(27.3.13750724) and the host dependencies listed in [`driver/README.md`](driver/README.md).
+The Android `.adpkg.zip` is written to `driver/dist/` and contains
+`libvulkan_panfrost.so`, `meta.json`, and `LICENSES.txt`. The build requires
+Android NDK r27d (27.3.13750724) and the host dependencies listed in
+[`driver/README.md`](driver/README.md).
 
 ## Current build
 
-The latest build is `v0.1.0-alpha8`, an experimental 64-bit ARM Android
+The latest build is `v0.1.0-alpha9`, an experimental 64-bit ARM Android
 package for Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
-- [PanVK alpha8 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha8)
-- Asset: [mali-panvk-26.3.0-devel.adpkg.zip](https://github.com/HaziqDanish211/ZyqDriversMali/releases/download/v0.1.0-alpha8/mali-panvk-26.3.0-devel.adpkg.zip)
-- SHA-256: `cb670b328139da43e9ea291a2119066a078747bb7a2dba3178b482167f37a077`
+- [PanVK alpha9 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha9)
+- Asset: [mali-panvk-26.3.0-devel.adpkg.zip](https://github.com/HaziqDanish211/ZyqDriversMali/releases/download/v0.1.0-alpha9/mali-panvk-26.3.0-devel.adpkg.zip)
+- SHA-256: `a5f738d8ca62a092a607633b010da0d7c9552d69dc53a8ce96ebadd9f92213b2`
 
 This package is built from Mesa 26.3.0-devel with the pinned zenithblue kbase
 rc4 patch series and the `g615-v11-csf` profile. The 49 additional downstream
 patches mentioned for this build were not supplied and are not included.
+Alpha9 keeps the embedded `meta.json` below Peanuts Native's 64 KiB import
+limit; license texts are in the separate `LICENSES.txt` archive entry.
 
 ## Runtime diagnostics
 
-The alpha8 Android package writes Mesa diagnostic messages by default to
+The alpha9 Android package writes Mesa diagnostic messages by default to
 `Download/logdriverszyq/mesa_log_<app>_<time>.txt` while keeping them available
 in Android logcat. If Android denies access to `Download`, logging falls back
 to logcat. `MESA_LOG_FILE`, `MESA_LOG_FILE_AUTO`, or `MESA_LOG` can override

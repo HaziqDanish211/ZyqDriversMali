@@ -11,6 +11,7 @@ import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAX_META_BYTES = 60 * 1024
 
 
 def git(*args):
@@ -73,6 +74,19 @@ def license_documents():
     return documents
 
 
+def license_bundle(documents):
+    sections = []
+    for document in documents:
+        sections.extend((
+            '=' * 78,
+            document['path'],
+            '=' * 78,
+            document['text'].rstrip(),
+            '',
+        ))
+    return '\n'.join(sections)
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
@@ -106,6 +120,7 @@ def main():
     count = git('rev-list', '--count', 'HEAD') or '1'
     suffix = '-' + commit if commit else ''
 
+    documents = license_documents()
     meta = {
         'schemaVersion': 1,
         # Launchers (Winlator, Bannerlator) install a driver into a directory named after this:
@@ -129,14 +144,17 @@ def main():
         'abi': 'android-aarch64-bionic',
         'androidNdk': ndk_revision,
         'androidApi': int(api_level),
-        'licenseNotices': license_documents(),
     }
+    meta_json = json.dumps(meta, indent=2) + '\n'
+    if len(meta_json.encode('utf-8')) > MAX_META_BYTES:
+        sys.exit('error: meta.json exceeds the 60 KiB Android driver package limit')
 
     os.makedirs(out_dir, exist_ok=True)
     zip_path = os.path.join(out_dir, 'mali-panvk-%s%s.adpkg.zip' % (mesa_version, suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
+        z.writestr('meta.json', meta_json)
         z.write(lib, 'libvulkan_panfrost.so')
+        z.writestr('LICENSES.txt', license_bundle(documents))
     print('packaged %s (%s, %.1f MB)' % (zip_path, vulkan, os.path.getsize(zip_path) / 1e6))
 
 

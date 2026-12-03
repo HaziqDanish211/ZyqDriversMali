@@ -108,9 +108,10 @@ cross-builds for aarch64 Android API 29 with Meson. That profile includes the v9
 the CSF and Bifrost paths. The working sources and build files are cached under `build-rc4/` (set
 `BUILD_DIR` to change it); `UPSTREAM_DIR` and `MESA_DIR` can point at existing checkouts.
 
-The resulting `.adpkg.zip` contains exactly `meta.json` and `libvulkan_panfrost.so`; `meta.json`
-also carries the applicable license and third-party notice texts. The 49 additional downstream
-patches described for this build were not supplied as patch files and are not applied.
+The resulting `.adpkg.zip` contains `meta.json`, `libvulkan_panfrost.so`, and `LICENSES.txt`.
+License and third-party notice texts are kept outside the metadata so driver importers with
+metadata-size limits can read `meta.json`. The 49 additional downstream patches described for
+this build were not supplied as patch files and are not applied.
 
 ## Runtime switches
 
