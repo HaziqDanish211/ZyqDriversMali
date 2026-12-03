@@ -1,13 +1,11 @@
 Ziqu PanVK for Mali on kbase
 
-This package contains Mesa PanVK based on Mesa commit
-5a07217f034b3e50d8c7c7794f97a2df1742613b (26.3.0-devel), prepared with the
-universal kbase patch series from zenithblue-oss/panvk-kbase-android tag
-panvk-kbase-v26.3.1 (commit 3c82008657f3edd44cc5fbed4c2f80f8a29c90fc).
-The strictly prepared universal source base is commit
-0c5a31c445f11edeb909ff4e617da96ec66a096a (patch level p0175).
+The build uses Mesa commit 5a07217f034b3e50d8c7c7794f97a2df1742613b
+(26.3.0-devel) and the universal kbase patch profile from
+zenithblue-oss/panvk-kbase-android tag panvk-kbase-v0.1.0-rc4
+(commit 5b87b74d3e2580d5816e7f2c629f6f016a462f28).
 The original source lineage includes JimVulkan/mali-panvk. Upstream source
-copyright notices and per-file licenses are retained.
+copyright notices and per-file licenses are retained in the source checkout.
 
 The kbase patch series and project-specific build/package changes do not
 relicense Mesa or third-party code. Android platform stub headers are from
@@ -17,5 +15,7 @@ notices and license texts are included in THIRD_PARTY_NOTICES.md, licenses/,
 and LICENSES/.
 
 Project packaging and modifications are maintained by HaziqDanish211 (Ziquや).
+The .adpkg.zip contains only meta.json and libvulkan_panfrost.so; the
+meta.json includes the license and third-party notice texts.
 This package is not affiliated with or endorsed by Arm, MediaTek, Google,
 Samsung, or the Mesa project. No physical-device compatibility is implied.

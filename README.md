@@ -7,17 +7,24 @@ driver or make the driver available to every app.
 
 ## Source
 
-The current `driver/` source is pinned to Mesa commit
+`driver/build.sh` fetches Mesa commit
 [`5a07217f034b3e50d8c7c7794f97a2df1742613b`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a07217f034b3e50d8c7c7794f97a2df1742613b)
-(`26.3.0-devel`). It was prepared from
-[zenithblue-oss/panvk-kbase-android v26.3.1](https://github.com/zenithblue-oss/panvk-kbase-android/tree/panvk-kbase-v26.3.1),
-commit `3c82008657f3edd44cc5fbed4c2f80f8a29c90fc`, using that release's strict
-universal-tree preparation script (CSF v11 through patch 233 and JM work-in-progress
-through patch 0175). The prepared upstream source base is commit
-`0c5a31c445f11edeb909ff4e617da96ec66a096a` and reports patch level `p0175`;
-Ziqu build and packaging changes are applied on top.
-The upstream lock's patch-series hash was not relied on; this branch records the
-exact prepared source commit instead.
+(`26.3.0-devel`) and applies the universal kbase patch profile from
+[zenithblue-oss/panvk-kbase-android `panvk-kbase-v0.1.0-rc4`](https://github.com/zenithblue-oss/panvk-kbase-android/tree/panvk-kbase-v0.1.0-rc4),
+commit `5b87b74d3e2580d5816e7f2c629f6f016a462f28`. The profile combines the
+v9 job-manager backend with the supported CSF and Bifrost paths.
+
+This is a deliberate major-version downgrade from Mesa 27.0.0-devel to
+26.3.0-devel: Mesa 27 is still experimental and was considered too unstable as
+the base for this build. Mesa 26.3 is also a development version, so this
+change is a more conservative source choice, not a claim that the resulting
+driver is stable.
+
+The checked-in `driver/src/` remains the previous prepared source snapshot;
+`build.sh` rebuilds from the pinned upstream sources under `build-rc4/`.
+The additional 49 downstream patches described in the request were not
+provided as source files, so they are not represented as applied code or
+included in this build.
 
 The original source lineage includes
 [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), imported at
@@ -32,20 +39,12 @@ are maintained by HaziqDanish211 (Ziquや).
 ## Related projects
 
 - [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)
-  supplies the Mesa 26.3/kbase source and patch series now used by this branch. Its
-  `sources.lock` pins Mesa commit
-  [`5a07217f034b`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a07217f034b),
-  and its release README reports a Mali-G57 MC2 (Lenovo TB336FU) result of
-  PanProbe 41/41. Its `g57-v9-jm` profile metadata separately describes an
-  earlier standalone probe and says that profile was not part of the universal
-  ICD. Treat the 41/41 report as evidence for that repository's reported
-  release, not as validation of this project or the Dimensity 6300. Its
-  kbase allocator uses dma-buf-backed host-visible memory for placed maps,
-  with an Android HardwareBuffer/gralloc fallback when dma-heap is unavailable.
-  This branch supports whole-allocation placed maps; `memoryMapRangePlaced` is
-  not enabled, so placed subranges are not claimed.
-  The BC emulation path decodes images when they leave the zero-initialized
-  layout, included in the applied patch series:
+  supplies the pinned Mesa 26.3/kbase patch series. Its RC3 release reports
+  PanProbe 38/38 on a Mali-G57 MC2 (Lenovo TB336FU); that is evidence for its
+  release only, not validation of this project or the Dimensity 6300. The rc4
+  patch profile enables whole-allocation placed maps; placed subranges are not
+  claimed. The BC emulation path decodes images when they leave the
+  zero-initialized layout, included in the applied patch series:
   [jm-v9/031](https://github.com/zenithblue-oss/panvk-kbase-android/blob/cf70e02b918e1864cbcd746a7fefa57b96c673ce/patches/jm-v9/031-v9-jm-bc-emulation-decode-zero-initialized-images.patch)
   and
   [csf-v11/040](https://github.com/zenithblue-oss/panvk-kbase-android/blob/cf70e02b918e1864cbcd746a7fefa57b96c673ce/patches/csf-v11/040-bc-zero-initialized-decode.patch).
@@ -91,18 +90,17 @@ notices identify additional upstream code provenance.
   Peanuts Native on the Dimensity 6300.
 - The previous JimVulkan-based source was Mesa 27.0.0-devel. The latest
   published alpha5 package still uses that source; the current Mesa 26.3.0-devel
-  working tree has not been released. The version number alone does not
-  establish that Mesa 27 caused the Peanuts Native failure.
+  build is a major-version downgrade, chosen because Mesa 27 remains
+  experimental and was considered too unstable as the base for this build.
+  This choice does not establish that Mesa 27 caused the Peanuts Native failure.
 - Peanuts Native's probe exercises a normal device-address buffer, then checks
   placed remapping and preservation of its contents. The Mali fork adds
   staging/shadow-buffer compatibility work, but that is a runtime workaround,
   not evidence that PanVK's placed map works.
 
-The new kbase path maps a host-visible dma-buf a second time at the placed
-address, aliasing the same backing pages; ordinary kbase allocations cannot be
-remapped this way. This matches the whole-allocation remap exercised by the
-supplied Peanuts Native probe. The code path is now present in the pinned
-source, but its result on the target phone remains unknown until tested there.
+The rc4 build uses the upstream kbase profile and does not include the
+unavailable downstream patch bundle. Its device behavior remains unknown until
+the resulting package is tested on the target phone.
 
 ## Build
 
@@ -114,21 +112,22 @@ cd driver
 ./build.sh "$ANDROID_NDK_HOME"
 ```
 
-The Android package is written to `driver/dist/`. The build requires the Android
-NDK and the host LLVM/Mesa tools listed upstream.
+The Android `.adpkg.zip` is written to `driver/dist/` and contains only
+`libvulkan_panfrost.so` and `meta.json` (with license texts in metadata). The build requires Android NDK r27d
+(27.3.13750724) and the host dependencies listed in [`driver/README.md`](driver/README.md).
 
 ## Current build
 
-The latest published build is `v0.1.0-alpha5`, an experimental 64-bit ARM
+The previously published build is `v0.1.0-alpha5`, an experimental 64-bit ARM
 Android package for Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
 - [PanVK alpha5 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha5)
 - Asset: `mali-panvk-27.0.0-devel-v0.1.0-alpha5.zip`
 - SHA-256: `e1402df9473cf0fa723afdf5152df93d48b8f8c0df3113e29fefc58763e34f3e`
 
-That published alpha5 package uses Ziquや metadata and the previous Mesa 27
-source. It is a generic PanVK/kbase build, not a device-tuned build. The current
-Mesa 26.3.0-devel source is not yet included in a release.
+That alpha5 package uses the previous Mesa 27 source and is not the output of
+the rc4 build pipeline above. The new rc4 package remains experimental and has
+not been released.
 
 ## Testing status
 

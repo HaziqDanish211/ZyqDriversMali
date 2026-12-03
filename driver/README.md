@@ -70,7 +70,7 @@ Tools:
 | Tool | Version | Notes |
 |---|---|---|
 | Linux or WSL | | the host tools need LLVM |
-| Android NDK | r29 tested | the API 29 aarch64 compiler and `llvm-strip` |
+| Android NDK | r27d (`27.3.13750724`) | pinned; API 29 aarch64 compiler and `llvm-strip` |
 | Meson | 1.4.0 or newer | |
 | Ninja | any recent | |
 | Python | 3.10 or newer | with `mako`, `packaging` and `pyyaml` |
@@ -81,10 +81,14 @@ On Ubuntu:
 
 ```sh
 sudo apt install meson ninja-build glslang-tools pkg-config python3-mako python3-packaging \
-    python3-yaml llvm-21-dev libclang-21-dev clang-21 libclc-21-dev libllvmspirvlib-21-dev
+    python3-yaml llvm-21-dev libclang-21-dev clang-21 libclc-21-dev libllvmspirvlib-21-dev \
+    libxcb1-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev \
+    libxcb-sync-dev libxcb-xfixes0-dev libx11-dev libx11-xcb-dev libxshmfence-dev
 ```
 
 Dependencies are fetched by Meson on the first configure, so that step needs network access:
+The X11/XCB development packages supply headers and pkg-config metadata only; the Android driver
+loads those libraries dynamically at runtime for its optional X11 WSI.
 
 | Library | Version | Use |
 |---|---|---|
@@ -95,14 +99,18 @@ Dependencies are fetched by Meson on the first configure, so that step needs net
 ## Building
 
 ```sh
-./build.sh /path/to/android-ndk
+./build.sh /path/to/android-ndk-r27d
 ```
 
-The NDK path can also come from `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`. The script first builds
-three host tools into `build-host/` (`mesa_clc`, `vtn_bindgen2`, `panfrost_compile`) from this tree,
-then builds the Android kbase driver into `build-android/` (set `BUILD_DIR` to change it), strips
-it, and writes a package to `dist/`. The package contains `meta.json`, `libvulkan_panfrost.so`,
-notices and license texts.
+The NDK path can also come from `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`. The script fetches the
+pinned Mesa commit and zenithblue rc4 sources, applies the `g615-v11-csf` universal profile, then
+cross-builds for aarch64 Android API 29 with Meson. That profile includes the v9 JM backend alongside
+the CSF and Bifrost paths. The working sources and build files are cached under `build-rc4/` (set
+`BUILD_DIR` to change it); `UPSTREAM_DIR` and `MESA_DIR` can point at existing checkouts.
+
+The resulting `.adpkg.zip` contains exactly `meta.json` and `libvulkan_panfrost.so`; `meta.json`
+also carries the applicable license and third-party notice texts. The 49 additional downstream
+patches described for this build were not supplied as patch files and are not applied.
 
 ## Runtime switches
 

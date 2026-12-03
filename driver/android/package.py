@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Package a stripped driver as an adrenotools-style zip: meta.json, libvulkan_panfrost.so and
-the third-party notices (NOTICE.txt).
+"""Package a stripped driver as an .adpkg.zip containing meta.json and libvulkan_panfrost.so.
 
 usage: package.py <stripped libvulkan_panfrost.so> <output dir>
 """
@@ -44,6 +43,35 @@ def unstripped_sections(path):
         names.append(data[name_off:data.index(b'\0', name_off)].decode('ascii', 'replace'))
     return [n for n in names if n == '.symtab' or n.startswith('.debug')]
 
+def license_documents():
+    paths = [
+        os.path.join(ROOT, 'LICENSE'),
+        os.path.join(ROOT, 'android', 'NOTICE.txt'),
+        os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
+        os.path.join(ROOT, '..', 'LICENSE'),
+    ]
+    for dirname in ('LICENSES', 'licenses'):
+        license_root = os.path.join(ROOT, dirname)
+        if os.path.isdir(license_root):
+            for current, dirs, files in os.walk(license_root):
+                dirs.sort()
+                paths.extend(os.path.join(current, name) for name in sorted(files))
+
+    documents = []
+    seen = set()
+    for path in paths:
+        path = os.path.abspath(path)
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        with open(path, encoding='utf-8') as license_file:
+            text = license_file.read()
+        documents.append({
+            'path': os.path.relpath(path, ROOT),
+            'text': text,
+        })
+    return documents
+
 
 def main():
     if len(sys.argv) != 3:
@@ -53,6 +81,17 @@ def main():
     leftovers = unstripped_sections(lib)
     if leftovers:
         sys.exit('error: %s is not stripped (%s); run llvm-strip first' % (lib, ', '.join(leftovers[:4])))
+
+    source_commit = os.environ.get('MESA_SOURCE_COMMIT')
+    support_tag = os.environ.get('KBASE_PATCH_TAG')
+    support_commit = os.environ.get('KBASE_PATCH_COMMIT')
+    patch_series_id = os.environ.get('PATCH_SERIES_ID')
+    profile = os.environ.get('KBASE_PROFILE')
+    ndk_revision = os.environ.get('ANDROID_NDK_REVISION')
+    api_level = os.environ.get('ANDROID_API_LEVEL')
+    if not all((source_commit, support_tag, support_commit, patch_series_id,
+                profile, ndk_revision, api_level)):
+        sys.exit('error: missing pinned source/toolchain metadata in environment')
 
     mesa_version = open(os.path.join(ROOT, 'VERSION')).read().strip()
     header = open(os.path.join(ROOT, 'include', 'vulkan', 'vulkan_core.h')).read()
@@ -74,31 +113,30 @@ def main():
         'name': 'Ziquや PanVK Mali Bifrost and Valhall (kbase) (Mesa %s%s)' %
                 (mesa_version, suffix),
         'description': 'Ziquや community build of PanVK for Mali Bifrost and Valhall GPUs on '
-                       'the stock Arm kbase kernel driver, based on Mesa %s.' % mesa_version,
+                       'the stock Arm kbase kernel driver, based on Mesa %s and '
+                       'panvk-kbase-v0.1.0-rc4.' % mesa_version,
         'author': 'Ziquや',
         'packageVersion': count,
         'vendor': 'Mesa',
         'driverVersion': vulkan,
         'minApi': 29,
         'libraryName': 'libvulkan_panfrost.so',
+        'sourceCommit': source_commit,
+        'kbasePatchTag': support_tag,
+        'kbasePatchCommit': support_commit,
+        'patchSeriesId': patch_series_id,
+        'profile': profile,
+        'abi': 'android-aarch64-bionic',
+        'androidNdk': ndk_revision,
+        'androidApi': int(api_level),
+        'licenseNotices': license_documents(),
     }
 
     os.makedirs(out_dir, exist_ok=True)
-    zip_path = os.path.join(out_dir, 'mali-panvk-%s%s.zip' % (mesa_version, suffix))
+    zip_path = os.path.join(out_dir, 'mali-panvk-%s%s.adpkg.zip' % (mesa_version, suffix))
     with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('meta.json', json.dumps(meta, indent=2) + '\n')
         z.write(lib, 'libvulkan_panfrost.so')
-        z.write(os.path.join(ROOT, 'android', 'NOTICE.txt'), 'NOTICE.txt')
-        z.write(os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'), 'THIRD_PARTY_NOTICES.md')
-        for license_dir in ('LICENSES', 'licenses'):
-            license_root = os.path.join(ROOT, license_dir)
-            if not os.path.isdir(license_root):
-                continue
-            for current, dirs, files in os.walk(license_root):
-                dirs.sort()
-                for filename in sorted(files):
-                    path = os.path.join(current, filename)
-                    z.write(path, os.path.relpath(path, ROOT))
     print('packaged %s (%s, %.1f MB)' % (zip_path, vulkan, os.path.getsize(zip_path) / 1e6))
 
 

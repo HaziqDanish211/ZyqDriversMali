@@ -1,13 +1,15 @@
 # Third-party notices
 
-The current driver source is Mesa 26.3.0-devel at commit
+The build source is Mesa 26.3.0-devel at commit
 [`5a07217f034b3e50d8c7c7794f97a2df1742613b`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/5a07217f034b3e50d8c7c7794f97a2df1742613b).
-It was prepared with the universal patch series from
-[zenithblue-oss/panvk-kbase-android v26.3.1](https://github.com/zenithblue-oss/panvk-kbase-android/tree/panvk-kbase-v26.3.1),
-commit `3c82008657f3edd44cc5fbed4c2f80f8a29c90fc`. The original source lineage
-includes [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk).
-The strictly prepared universal source base is commit
-`0c5a31c445f11edeb909ff4e617da96ec66a096a` (patch level `p0175`).
+The universal kbase patch profile is from
+[zenithblue-oss/panvk-kbase-android `panvk-kbase-v0.1.0-rc4`](https://github.com/zenithblue-oss/panvk-kbase-android/tree/panvk-kbase-v0.1.0-rc4),
+commit `5b87b74d3e2580d5816e7f2c629f6f016a462f28`. The original source
+lineage includes [JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk).
+
+The release build applies the upstream `g615-v11-csf` universal profile. The
+additional 49 downstream patches described for this project were not supplied
+as source patches and are not included.
 
 Mesa files and Mesa-derived patches retain their per-file license and copyright
 notices; this project does not relicense upstream code. Consult `docs/license.rst`,
@@ -24,7 +26,9 @@ The following non-MIT licenses are relevant to the Android build:
 - libdrm and Expat: MIT. zlib: Zlib license. These are fetched by Meson at
   configure time; the build links libdrm and zlib into the driver.
 
-The package includes this notice, Mesa's `licenses/` texts, and the project's
-`LICENSES/` texts. The root README lists other community repositories reviewed
-as research references; their source and binaries are not included unless
+The `.adpkg.zip` contains only `meta.json` and `libvulkan_panfrost.so`; the
+metadata embeds the applicable notice and license texts. This repository also
+retains Mesa's `licenses/` texts, the project's `LICENSES/` texts, and this
+notice. The root README lists other community repositories reviewed as
+research references; their source and binaries are not included unless
 explicitly identified above or in the relevant source-file notices.

@@ -1,0 +1,10 @@
+diff --git a/scripts/build-android.sh b/scripts/build-android.sh
+--- a/scripts/build-android.sh
++++ b/scripts/build-android.sh
+@@ -54,4 +54,6 @@
+   -Degl=disabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false \
+   -Dglx=disabled -Dgbm=disabled -Dlibunwind=disabled -Dzstd=disabled \
++  -Dforce_fallback_for=libdrm \
++  -Dallow-fallback-for=libdrm \
+   -Dcpp_link_args=-static-libstdc++ >"$LOG" 2>&1 || { tail -n 20 "$LOG"; echo "BUILD-FAIL: meson setup (log $LOG)" >&2; exit 1; }
+ ninja -j"$(nproc)" -C "$BDIR" >>"$LOG" 2>&1 || { tail -n 20 "$LOG"; echo "BUILD-FAIL: ninja (log $LOG)" >&2; exit 1; }

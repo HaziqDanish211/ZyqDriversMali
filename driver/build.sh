@@ -1,118 +1,134 @@
 #!/bin/sh
-# Build the driver for Android (arm64, API 29) and package it into dist/.
+# Build the universal Android PanVK driver from the pinned Mesa and kbase sources.
 #
-# usage: ./build.sh [path-to-android-ndk]
-#   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT. Linux only (WSL works): the
-#   first stage builds host tools that need LLVM.
-#   BUILD_DIR overrides the Android build directory (default: build-android).
-#
-# Two stages:
-#   1. build-host: mesa_clc, vtn_bindgen2 and panfrost_compile, native, from this tree. They
-#      compile the driver's OpenCL helper kernels (libpan, poly) at build time, so they have to be
-#      built from the same compiler sources as the driver.
-#   2. build-android: libvulkan_panfrost.so, cross-compiled with the NDK, using those tools,
-#      using Mesa's Android stub headers and the kbase backend.
-#
-# Requires: meson, ninja, python3 (mako, packaging, pyyaml), pkg-config, glslangValidator, and for
-# stage 1 LLVM with clang, libclc and the SPIR-V LLVM translator of one major version (Ubuntu:
-# llvm-dev libclang-dev libclc-XX-dev libllvmspirvlib-XX-dev clang).
+# usage: ./build.sh [path-to-android-ndk-r27d]
+#   The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT.
+#   BUILD_DIR overrides the local build directory (default: build-rc4).
+#   UPSTREAM_DIR overrides the cached zenithblue source checkout.
 set -eu
 
 cd "$(dirname "$0")"
+ROOT=$(pwd)
 
+MESA_COMMIT=5a07217f034b3e50d8c7c7794f97a2df1742613b
+MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
+KBASE_REPO=https://github.com/zenithblue-oss/panvk-kbase-android.git
+KBASE_TAG=panvk-kbase-v0.1.0-rc4
+KBASE_COMMIT=5b87b74d3e2580d5816e7f2c629f6f016a462f28
+PROFILE=g615-v11-csf
 ANDROID_API_LEVEL=29
-# The checked-in tree omits the upstream .git history.
-MESA_GIT_SHA1_OVERRIDE="${MESA_GIT_SHA1_OVERRIDE:-0c5a31c445f11edeb909ff4e617da96ec66a096a}"
-export MESA_GIT_SHA1_OVERRIDE
+NDK_REVISION=27.3.13750724
 
 NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
-if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-   echo "error: pass the Android NDK path or set ANDROID_NDK_HOME" >&2
+if [ -z "$NDK" ] || [ ! -f "$NDK/source.properties" ]; then
+   echo "error: pass the Android NDK r27d path or set ANDROID_NDK_HOME" >&2
+   exit 1
+fi
+
+ACTUAL_NDK_REVISION=$(sed -n 's/^Pkg.Revision = //p' "$NDK/source.properties")
+if [ "$ACTUAL_NDK_REVISION" != "$NDK_REVISION" ]; then
+   echo "error: expected Android NDK $NDK_REVISION, found $ACTUAL_NDK_REVISION" >&2
    exit 1
 fi
 
 case "$(uname -s)" in
    Linux*) HOST=linux-x86_64 ;;
-   *) echo "error: build on Linux (or WSL); stage 1 needs LLVM" >&2; exit 1 ;;
+   *) echo "error: build on Linux (or WSL)" >&2; exit 1 ;;
 esac
 
-BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
-if [ ! -x "$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang" ]; then
-   echo "error: no API $ANDROID_API_LEVEL arm64 compiler in $BIN" >&2
-   exit 1
-fi
-
-for tool in meson ninja python3 pkg-config glslangValidator; do
+for tool in git meson ninja python3 pkg-config glslangValidator; do
    if ! command -v "$tool" >/dev/null 2>&1; then
       echo "error: $tool not found in PATH" >&2
       exit 1
    fi
 done
 
-# --- stage 1: host tools ----------------------------------------------------------------------
-HOSTB=build-host
-if [ ! -f "$HOSTB/build.ninja" ]; then
-   meson setup "$HOSTB" \
-      -Dbuildtype=debugoptimized \
-      -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
-      -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dplatforms= -Dllvm=enabled \
-      -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled -Dgbm=disabled \
-      -Dtools= -Dvideo-codecs= \
-      -Dallow-fallback-for=libdrm --force-fallback-for=libdrm,expat,zlib \
-      -Dlibdrm:default_library=static
+BUILD="${BUILD_DIR:-build-rc4}"
+UPSTREAM="${UPSTREAM_DIR:-$BUILD/upstream}"
+NDK_BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
+if [ ! -x "$NDK_BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang" ]; then
+   echo "error: no API $ANDROID_API_LEVEL arm64 compiler in $NDK_BIN" >&2
+   exit 1
 fi
-ninja -C "$HOSTB" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
-   src/panfrost/clc/panfrost_compile
-mkdir -p "$HOSTB/bin"
-cp -p "$HOSTB/src/compiler/clc/mesa_clc" "$HOSTB/src/compiler/spirv/vtn_bindgen2" \
-   "$HOSTB/src/panfrost/clc/panfrost_compile" "$HOSTB/bin/"
-PATH="$PWD/$HOSTB/bin:$PATH"
+
+mkdir -p "$BUILD"
+if [ ! -d "$UPSTREAM/.git" ]; then
+   if [ -e "$UPSTREAM" ]; then
+      echo "error: $UPSTREAM exists but is not the pinned upstream checkout" >&2
+      exit 1
+   fi
+   git clone --filter=blob:none --no-checkout "$KBASE_REPO" "$UPSTREAM"
+fi
+
+ORIGIN=$(git -C "$UPSTREAM" remote get-url origin)
+case "$ORIGIN" in
+   "$KBASE_REPO"|"${KBASE_REPO%.git}") ;;
+   *) echo "error: unexpected upstream origin: $ORIGIN" >&2; exit 1 ;;
+esac
+
+git -C "$UPSTREAM" sparse-checkout set scripts patches profiles meson
+git -C "$UPSTREAM" fetch --depth 1 origin "$KBASE_COMMIT"
+git -C "$UPSTREAM" checkout --detach "$KBASE_COMMIT"
+if [ "$(git -C "$UPSTREAM" rev-parse HEAD)" != "$KBASE_COMMIT" ]; then
+   echo "error: upstream checkout does not match $KBASE_TAG" >&2
+   exit 1
+fi
+if ! grep -Fq "\"mesaCommit\": \"$MESA_COMMIT\"" "$UPSTREAM/sources.lock"; then
+   echo "error: upstream sources.lock does not pin the requested Mesa commit" >&2
+   exit 1
+fi
+ANDROID_BUILD_PATCH="$ROOT/android/build-android-cross-deps.patch"
+if ! git -C "$UPSTREAM" apply --reverse --check "$ANDROID_BUILD_PATCH" >/dev/null 2>&1; then
+   git -C "$UPSTREAM" apply --check "$ANDROID_BUILD_PATCH"
+   git -C "$UPSTREAM" apply "$ANDROID_BUILD_PATCH"
+fi
+mkdir -p "$UPSTREAM/work/android-deps/lib/pkgconfig"
+
+MESA="${MESA_DIR:-$BUILD/mesa}"
+PATH="$NDK_BIN:$PATH"
 export PATH
+export MESA_GIT_SHA1_OVERRIDE="$MESA_COMMIT"
 
-# --- stage 2: the driver ----------------------------------------------------------------------
-BUILD="${BUILD_DIR:-build-android}"
-mkdir -p "$BUILD" "$BUILD/pkgconfig-empty"
-
-cat > "$BUILD/cross.ini" <<EOF
-[binaries]
-c = '$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang'
-cpp = '$BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang++'
-ar = '$BIN/llvm-ar'
-strip = '$BIN/llvm-strip'
-pkg-config = 'pkg-config'
-
-[properties]
-# Keep the host's .pc files out of the cross build.
-pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
-cpp_link_args = ['-static-libstdc++']
-
-[host_machine]
-system = 'android'
-cpu_family = 'aarch64'
-cpu = 'aarch64'
-endian = 'little'
-EOF
-
-if [ ! -f "$BUILD/build.ninja" ]; then
-   meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
-      -Dbuildtype=debugoptimized -Db_ndebug=true \
-      -Dplatforms=android -Dplatform-sdk-version=$ANDROID_API_LEVEL -Dandroid-stub=true -Dandroid-strict=false \
-      -Dandroid-libbacktrace=disabled \
-      -Dvulkan-drivers=panfrost -Dpanfrost-kmds=kbase \
-      -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
-      -Dmesa-clc=system -Dprecomp-compiler=system \
-      -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
-      -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
-      -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib \
-      -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static
-else
-   meson configure "$BUILD" \
-      -Dplatform-sdk-version="$ANDROID_API_LEVEL" \
-      -Dpanfrost-kmds=kbase
+if [ ! -d "$MESA/.git" ]; then
+   if [ -e "$MESA" ]; then
+      echo "error: $MESA exists but is not a Mesa checkout" >&2
+      exit 1
+   fi
+   git clone --filter=blob:none --no-checkout --depth 1 "$MESA_REPO" "$MESA"
 fi
 
-ninja -C "$BUILD" src/panfrost/vulkan/libvulkan_panfrost.so
+ORIGIN=$(git -C "$MESA" remote get-url origin)
+case "$ORIGIN" in
+   "$MESA_REPO"|"${MESA_REPO%.git}") ;;
+   *) echo "error: unexpected Mesa origin: $ORIGIN" >&2; exit 1 ;;
+esac
+git -C "$MESA" sparse-checkout set src include subprojects meson bin android
+git -C "$MESA" fetch --depth 1 origin "$MESA_COMMIT"
+git -C "$MESA" checkout --detach "$MESA_COMMIT"
+git -C "$MESA" reset --hard "$MESA_COMMIT"
+git -C "$MESA" clean -fdq -- src include subprojects meson bin android
+"$UPSTREAM/scripts/apply-patches.sh" --profile "$PROFILE" --mesa "$MESA"
+if [ "$(git -C "$MESA" rev-parse HEAD)" != "$MESA_COMMIT" ]; then
+   echo "error: fetched Mesa source does not match the requested commit" >&2
+   exit 1
+fi
+MESA="$MESA" "$UPSTREAM/scripts/build-android.sh" \
+   --profile "$PROFILE" --api "$ANDROID_API_LEVEL" --ndk "$NDK"
 
-mkdir -p dist
-"$BIN/llvm-strip" -o "$BUILD/libvulkan_panfrost.so" "$BUILD/src/panfrost/vulkan/libvulkan_panfrost.so"
-python3 android/package.py "$BUILD/libvulkan_panfrost.so" dist
+SOURCE_SO="$UPSTREAM/dist/android-$PROFILE/libvulkan_panfrost.so"
+STRIPPED_SO="$BUILD/libvulkan_panfrost.so"
+if [ ! -f "$SOURCE_SO" ]; then
+   echo "error: Android build did not produce $SOURCE_SO" >&2
+   exit 1
+fi
+"$NDK_BIN/llvm-strip" -o "$STRIPPED_SO" "$SOURCE_SO"
+
+PATCH_SERIES_ID=$(python3 "$UPSTREAM/scripts/compute-patch-series-id.py" --profile "$PROFILE")
+MESA_SOURCE_COMMIT="$MESA_COMMIT" \
+KBASE_PATCH_TAG="$KBASE_TAG" \
+KBASE_PATCH_COMMIT="$KBASE_COMMIT" \
+PATCH_SERIES_ID="$PATCH_SERIES_ID" \
+KBASE_PROFILE="$PROFILE" \
+ANDROID_NDK_REVISION="$NDK_REVISION" \
+ANDROID_API_LEVEL="$ANDROID_API_LEVEL" \
+python3 android/package.py "$STRIPPED_SO" dist
