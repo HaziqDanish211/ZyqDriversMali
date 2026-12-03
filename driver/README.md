@@ -120,7 +120,13 @@ patches described for this build were not supplied as patch files and are not ap
 | `PANVK_FORCE_IDVS=1` | turns index-driven vertex shading back on (off by default on Bifrost) |
 | `PANVK_NO_MEDIUMP=1` | compiles `mediump` shader code at 32 bits |
 | `MESA_SHADER_CACHE_DISABLE=true` | turns the disk shader cache off |
-| `MESA_LOG=file` | writes the driver's log, including the details of a GPU fault, to a file |
+| `MESA_LOG_FILE=/path` | writes Mesa diagnostics to the specified file |
+| `MESA_LOG_FILE_AUTO=1` | writes Mesa diagnostics to a generated temporary file |
+
+On Android, the rc4 build also writes Mesa diagnostics by default to
+`Download/logdriverszyq/mesa_log_<app>_<time>.txt` and Android logcat. If
+`Download` is not writable, logcat remains available. The periodic GPU memory
+reporter in the checked-in source snapshot is not yet included in the rc4 build.
 
 ## Disclaimer
 

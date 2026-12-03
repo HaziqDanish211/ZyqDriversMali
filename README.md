@@ -118,29 +118,25 @@ The Android `.adpkg.zip` is written to `driver/dist/` and contains only
 
 ## Current build
 
-The previously published build is `v0.1.0-alpha5`, an experimental 64-bit ARM
-Android package for Vulkan 1.3.363 (minimum Android API 29 / Android 10):
+The latest build is `v0.1.0-alpha8`, an experimental 64-bit ARM Android
+package for Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
-- [PanVK alpha5 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha5)
-- Asset: `mali-panvk-27.0.0-devel-v0.1.0-alpha5.zip`
-- SHA-256: `e1402df9473cf0fa723afdf5152df93d48b8f8c0df3113e29fefc58763e34f3e`
+- [PanVK alpha8 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha8)
+- Asset: `mali-panvk-26.3.0-devel.adpkg.zip`
+- SHA-256: `cb670b328139da43e9ea291a2119066a078747bb7a2dba3178b482167f37a077`
 
-That alpha5 package uses the previous Mesa 27 source and is not the output of
-the rc4 build pipeline above. The new rc4 package remains experimental and has
-not been released.
+This package is built from Mesa 26.3.0-devel with the pinned zenithblue kbase
+rc4 patch series and the `g615-v11-csf` profile. The 49 additional downstream
+patches mentioned for this build were not supplied and are not included.
 
 ## Runtime diagnostics
 
-On Android, PanVK writes a GPU memory summary every 30 seconds to
-`Download/logdriverszyq/panvk_memtrack_<app>_<time>.txt`. Android scoped-storage
-permissions may prevent direct access to `Download`; in that case, the report
-falls back to Mesa logging. Mesa diagnostic messages are also written by
-default to `Download/logdriverszyq/mesa_log_<app>_<time>.txt` while remaining
-available in Android logcat. If storage access is denied, Mesa logging falls
-back to logcat. Set `PANVK_MEM_LOG` to override the memory-report path;
-`MESA_LOG_FILE`, `MESA_LOG_FILE_AUTO`, or `MESA_LOG` can override the default
-diagnostic-file behavior. Reports are emitted while queue submissions are
-active, with a final memory summary when the queue is destroyed.
+The alpha8 Android package writes Mesa diagnostic messages by default to
+`Download/logdriverszyq/mesa_log_<app>_<time>.txt` while keeping them available
+in Android logcat. If Android denies access to `Download`, logging falls back
+to logcat. `MESA_LOG_FILE`, `MESA_LOG_FILE_AUTO`, or `MESA_LOG` can override
+this default. The periodic `panvk_memtrack_<app>_<time>.txt` reporter remains
+in the checked-in source snapshot but is not yet part of the rc4 release build.
 
 ## Testing status
 

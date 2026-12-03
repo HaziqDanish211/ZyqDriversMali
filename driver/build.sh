@@ -112,6 +112,7 @@ if [ "$(git -C "$MESA" rev-parse HEAD)" != "$MESA_COMMIT" ]; then
    echo "error: fetched Mesa source does not match the requested commit" >&2
    exit 1
 fi
+python3 "$ROOT/android/apply-android-logging.py" "$MESA"
 MESA="$MESA" "$UPSTREAM/scripts/build-android.sh" \
    --profile "$PROFILE" --api "$ANDROID_API_LEVEL" --ndk "$NDK"
 
