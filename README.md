@@ -122,7 +122,7 @@ The latest build is `v0.1.0-alpha8`, an experimental 64-bit ARM Android
 package for Vulkan 1.3.363 (minimum Android API 29 / Android 10):
 
 - [PanVK alpha8 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha8)
-- Asset: `mali-panvk-26.3.0-devel.adpkg.zip`
+- Asset: [mali-panvk-26.3.0-devel.adpkg.zip](https://github.com/HaziqDanish211/ZyqDriversMali/releases/download/v0.1.0-alpha8/mali-panvk-26.3.0-devel.adpkg.zip)
 - SHA-256: `cb670b328139da43e9ea291a2119066a078747bb7a2dba3178b482167f37a077`
 
 This package is built from Mesa 26.3.0-devel with the pinned zenithblue kbase
