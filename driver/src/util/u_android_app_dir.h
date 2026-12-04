@@ -224,36 +224,42 @@ u_android_ensure_dir(const char *path)
    return true;
 }
 
-/* Create a named ZyqDiagnostics category under Download. */
 static inline bool
-u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
+u_android_ensure_dir_tree(const char *path)
 {
-   if (strcmp(category, "crash") && strcmp(category, "reports") &&
-       strcmp(category, "memory") && strcmp(category, "system")) {
-      errno = EINVAL;
+   char copy[1536];
+   size_t len = strlen(path);
+   if (!len || len >= sizeof(copy)) {
+      errno = len ? ENAMETOOLONG : EINVAL;
       return false;
    }
 
-   const char *external_storage = getenv("EXTERNAL_STORAGE");
-   if (!external_storage || !external_storage[0])
-      external_storage = "/sdcard";
+   memcpy(copy, path, len + 1);
+   for (char *p = copy + 1; *p; p++) {
+      if (*p != '/')
+         continue;
 
-   char download_dir[1024], root[1100];
-   int n = snprintf(download_dir, sizeof(download_dir), "%s/Download",
-                    external_storage);
-   if (n < 0 || (size_t)n >= sizeof(download_dir)) {
-      errno = ENAMETOOLONG;
-      return false;
+      *p = '\0';
+      bool ok = u_android_ensure_dir(copy);
+      *p = '/';
+      if (!ok)
+         return false;
    }
-   if (!u_android_ensure_dir(download_dir))
-      return false;
 
-   n = snprintf(root, sizeof(root), "%s/ZyqDriversLog", download_dir);
+   return u_android_ensure_dir(copy);
+}
+
+static inline bool
+u_android_app_diagnostics_dir_at(const char *base, const char *category,
+                                 char *buf, size_t size)
+{
+   char root[1536];
+   int n = snprintf(root, sizeof(root), "%s/ZyqDriversLog", base);
    if (n < 0 || (size_t)n >= sizeof(root)) {
       errno = ENAMETOOLONG;
       return false;
    }
-   if (!u_android_ensure_dir(root))
+   if (!u_android_ensure_dir_tree(root))
       return false;
 
    n = snprintf(buf, size, "%s/%s", root, category);
@@ -262,7 +268,61 @@ u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
       return false;
    }
 
-   return u_android_ensure_dir(buf);
+   return u_android_ensure_dir_tree(buf);
+}
+
+/* Create a named ZyqDiagnostics category under Download. */
+static inline bool
+u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
+{
+   if (!category || !buf || !size ||
+       (strcmp(category, "crash") && strcmp(category, "reports") &&
+        strcmp(category, "memory") && strcmp(category, "system"))) {
+      errno = EINVAL;
+      return false;
+   }
+
+   const char *external_storage = getenv("EXTERNAL_STORAGE");
+   if (!external_storage || !external_storage[0])
+      external_storage = "/sdcard";
+
+   char download_dir[1024];
+   int n = snprintf(download_dir, sizeof(download_dir), "%s/Download",
+                    external_storage);
+   if (n < 0 || (size_t)n >= sizeof(download_dir)) {
+      errno = ENAMETOOLONG;
+      return false;
+   }
+   int download_errno = 0;
+   if (u_android_app_diagnostics_dir_at(download_dir, category, buf, size))
+      return true;
+   download_errno = errno;
+
+   char app[256], app_files[1200];
+   int fallback_errno = 0;
+   if (u_android_app_package_name(app, sizeof(app))) {
+      n = snprintf(app_files, sizeof(app_files), "%s/Android/data/%s/files",
+                   external_storage, app);
+      if (n < 0 || (size_t)n >= sizeof(app_files)) {
+         fallback_errno = ENAMETOOLONG;
+      } else if (u_android_app_diagnostics_dir_at(app_files, category, buf,
+                                                  size)) {
+         return true;
+      } else {
+         fallback_errno = errno;
+      }
+   }
+
+   char cache_dir[512];
+   const char *cache = u_android_app_cache_dir(cache_dir, sizeof(cache_dir));
+   if (cache) {
+      if (u_android_app_diagnostics_dir_at(cache, category, buf, size))
+         return true;
+      fallback_errno = errno;
+   }
+
+   errno = fallback_errno ? fallback_errno : download_errno;
+   return false;
 }
 
 /* Mesa's general Android log belongs in the system diagnostics category. */

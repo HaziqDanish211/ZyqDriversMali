@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -65,6 +66,8 @@ panvk_mem_prof_open_android_file(const char *app)
    if (!out)
       mesa_logw("PanVK memory tracker cannot open %s: %s", path,
                 strerror(errno));
+   else
+      mesa_logi("ZyqDiagnostics memory report: %s", path);
    return out;
 }
 #endif
@@ -74,6 +77,11 @@ panvk_mem_prof_init(struct panvk_device *dev)
 {
    struct panvk_mem_prof *p = &dev->mem_prof;
    const char *v = pan_env_flag("PANVK_MEM_PROF");
+
+#if DETECT_OS_ANDROID
+   if (!getenv("PANVK_MEM_PROF"))
+      v = "1";
+#endif
 
    memset(p, 0, sizeof(*p));
    if (!v)
@@ -94,6 +102,7 @@ panvk_mem_prof_init(struct panvk_device *dev)
       FILE *out = fopen(v, "a");
       if (out) {
          p->out = out;
+         mesa_logi("ZyqDiagnostics memory report: %s", v);
       } else {
          mesa_logw("PanVK memory tracker cannot open %s: %s", v,
                    strerror(errno));
@@ -247,6 +256,21 @@ panvk_mem_prof_tick(struct panvk_device *dev)
               last_failed_bytes, last_alloc_errno);
    else
       fprintf(p->out, "Last Allocation Failure: N/A\n");
+#if DETECT_OS_ANDROID
+   mesa_logi("ZyqDiagnostics memory: live_gpu_va=%" PRIu64
+             " bytes, known_backing=%" PRIu64
+             " bytes, imported_backing_unknown=%" PRIu64
+             ", alloc_bytes=%" PRIu64 ", freed_bytes=%" PRIu64
+             ", allocs=%" PRIu64 ", frees=%" PRIu64
+             ", failed_allocs=%" PRIu64 ", peak_gpu_va=%" PRIu64
+             " bytes, vk_device_memory=%" PRIu64 " bytes",
+             live_bytes, commit_bytes, unknown_commit_bos,
+             alloc_bytes - p->base_alloc_bytes,
+             freed_bytes - p->base_freed_bytes,
+             allocs - p->base_allocs, frees - p->base_frees,
+             failed_allocs - p->base_failed_allocs, peak_live_bytes,
+             vk_device_memory);
+#endif
 #else
    fprintf(p->out, "GPU memory statistics: N/A (kbase backend unavailable)\n");
 #endif

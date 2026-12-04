@@ -89,10 +89,19 @@ or a package produced here is equivalent.
 
 ## ZyqDiagnostics GPU memory tracker
 
-The PanVK memory tracker is opt-in. Set `PANVK_MEM_PROF=1` in the driver
-process environment to write
+On Android, the PanVK memory tracker starts automatically. Set
+`PANVK_MEM_PROF=0` to disable it; a value containing `/` selects a custom
+output file. On non-Android builds, set `PANVK_MEM_PROF=1` to enable it.
+
+The driver first tries
 `Download/ZyqDriversLog/memory/panvk_memtrack_<package>_<time>_<pid>.txt`.
-A value containing `/` selects a custom output file instead.
+Because Android scoped storage can deny native writes to shared `Download`,
+it then falls back to
+`Android/data/<package>/files/ZyqDriversLog/memory/`, and finally the app's
+private cache directory. Mesa logs the selected report path to Android logcat
+using the `MESA` tag; the system log path is announced there too. If no file
+location is writable, the failure is reported to logcat and the tracker uses
+stderr.
 
 Samples are taken at most once every two seconds while PanVK queue submissions
 are active, plus a final sample on orderly device teardown. The report
@@ -105,12 +114,13 @@ process RAM is not presented as GPU memory.
 This is not a background timer or a crash handler. Idle periods may not be
 sampled, and `SIGKILL`, force-stop, or reboot cannot be relied on to flush a
 report. Ring-buffer history, crash reports, and next-launch session recovery
-are not implemented. Android may also deny direct writes to shared `Download`
-storage; failures are reported through Mesa logging and the tracker falls back
-to stderr.
+are not implemented. Eden and the Driver Manager are not integrated with this
+feature.
 
-Mesa diagnostics are written to
-`Download/ZyqDriversLog/system/mesa_log_<app>_<time>.txt` and Android logcat.
+Mesa diagnostics try
+`Download/ZyqDriversLog/system/mesa_log_<app>_<time>.txt`, with the same
+app-specific external-storage and private-cache fallbacks, and are also sent
+to Android logcat.
 
 ## Licensing
 

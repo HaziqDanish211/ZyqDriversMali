@@ -32,6 +32,16 @@ def main():
     if "static FILE *\nmesa_log_open_default_android_file(void)" in text:
         if '#include "util/u_android_app_dir.h"' not in text:
             raise SystemExit("error: Android logger is only partially applied")
+        if "Mesa driver log file: %s" not in text:
+            text = replace_once(
+                text,
+                "   setvbuf(fp, NULL, _IOLBF, 0);",
+                '   __android_log_print(ANDROID_LOG_INFO, "MESA",\n'
+                '                       "Mesa driver log file: %s", path);\n'
+                "   setvbuf(fp, NULL, _IOLBF, 0);",
+                "Android logger path message",
+            )
+            log_path.write_text(text)
         return
 
     text = replace_once(
@@ -96,6 +106,8 @@ mesa_log_open_default_android_file(void)
       return NULL;
    }
 
+   __android_log_print(ANDROID_LOG_INFO, "MESA",
+                       "Mesa driver log file: %s", path);
    setvbuf(fp, NULL, _IOLBF, 0);
    fprintf(fp, "# Mesa driver log for %s, started %s\\n", app, timestamp);
    return fp;

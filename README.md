@@ -60,7 +60,7 @@ from this source; the older Mesa 27 archive in `driver/dist/` predates the
 migration and is **not** a build of the source described here.
 
 The current package is also available in the
-[v0.1.0 GitHub release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0).
+[v0.1.1 GitHub release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.1).
 
 <a id="zyqdiagnostics"></a>
 
@@ -75,10 +75,18 @@ ZyqDiagnostics organizes driver logs under `Download/ZyqDriversLog/`:
 | `crash/` | Reserved for future crash reports; no crash handler is implemented yet |
 | `reports/` | Reserved for future display or diagnostic reports |
 
-The memory tracker is opt-in. Set `PANVK_MEM_PROF=1` in the driver process
-environment to create
-`memory/panvk_memtrack_<package>_<timestamp>_<pid>.txt` under the central
-folder. It records process-wide kbase allocation/free counts and cumulative
+On Android the memory tracker starts automatically; set `PANVK_MEM_PROF=0`
+to disable it. On non-Android builds, set `PANVK_MEM_PROF=1` to enable it.
+The tracker first tries to create
+`memory/panvk_memtrack_<package>_<timestamp>_<pid>.txt` under `Download/`,
+then falls back to the app-specific
+`Android/data/<package>/files/ZyqDriversLog/` directory, and finally the app's
+private cache. Android's scoped-storage policy can block direct writes to
+shared `Download`, so the report may be in one of these fallback locations.
+The selected memory-report and system-log paths are printed to Android logcat
+with the `MESA` tag.
+
+The tracker records process-wide kbase allocation/free counts and cumulative
 GPU virtual-address byte totals, current GPU virtual-address usage, known
 initial backing, imported dma-buf objects whose backing is not measured,
 failed allocations and the latest failure details, and process-lifetime peak
@@ -89,9 +97,20 @@ Samples are taken during active PanVK queue submissions, at most once every
 two seconds, with a final sample on orderly device teardown. This is not a
 background timer: idle periods may not be sampled. Ring-buffer history,
 crash-triggered log flushing, and recovery of unfinished sessions on next
-launch are not implemented. Android storage permissions may also prevent
-writing to shared `Download`; failures are logged and the tracker falls back
-to stderr. Eden and the Driver Manager are not integrated with this feature.
+launch are not implemented. If Android cannot provide any writable report
+location, the failure is logged and the tracker falls back to stderr. Eden and
+the Driver Manager are not integrated with this feature.
+
+To find the actual path while launching the driver, use:
+
+```sh
+adb logcat -v time -s MESA
+```
+
+Look for `Mesa driver log file:` and `ZyqDiagnostics memory report:`. If the
+path is under `/sdcard/Android/data/<package>/files/`, it can be copied with
+`adb pull` using that exact path. Shared `Download/` is not guaranteed unless
+the host app grants the required storage access.
 
 ## Source credits
 
