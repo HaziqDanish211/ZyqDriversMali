@@ -11,9 +11,11 @@
   <p>
     <a href="#project">Project</a> ·
     <a href="#scope">Scope</a> ·
+    <a href="#baseline-delivered">Baseline status</a> ·
     <a href="#patch-baseline">Patch baseline</a> ·
     <a href="#build">Build</a> ·
     <a href="#validation">Validation</a> ·
+    <a href="#emulator-targets">Emulator targets</a> ·
     <a href="#reference-audit">Reference audit</a> ·
     <a href="#credits">Credits</a>
   </p>
@@ -62,6 +64,29 @@ The project is organized into these layers:
 
 Custom-driver loader compatibility depends on the application/emulator and
 device. This package cannot replace the Android system driver.
+
+## Baseline delivered
+
+The current G57 0.1.0-devel package is a **statically verified experimental
+build**, not a runtime-validated driver:
+
+- Mesa is pinned to `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`; the selected
+  JM patch source and each patch's SHA-256 are recorded in the manifest.
+- Eight provisional core patches are applied and built. Fifteen additional
+  patches are kept in a separate candidate series and are not included.
+- The core stack includes targeted build and compatibility changes for
+  Panfrost CLC helper shader arrays, Bifrost `read_invocation`, and avoiding
+  unavailable Panthor fallbacks in the kbase-only configuration.
+- The Android arm64 Vulkan ICD package records its Mesa source tree, patch
+  digest, and build-toolchain identity. Static checks confirmed its AArch64
+  ELF format, Vulkan ICD entry points, and Android system-library dependencies.
+- The package name is neutral; its metadata and this project documentation
+  explicitly retain the **Experimental** status.
+
+The patch and build evidence is documented in the
+[`baseline manifest`](driver/patches/fourfectvk-test9/manifest.txt). No
+Mali-G57 device was available for loader, Vulkan runtime, rendering, or
+emulator testing.
 
 ## Patch baseline
 
@@ -126,6 +151,25 @@ Remaining validation sequence:
 This baseline has not been validated on a physical device. Compatibility with
 Suyu, Lemon, Eden, or other applications must not be assumed just because the
 package builds.
+
+## Emulator targets
+
+Emulator compatibility is a future test target, not a feature claim for the
+current package. After driver loading and a basic Vulkan render are verified on
+a real Mali-G57 device, the initial Switch-emulator candidates are
+[Suyu](https://github.com/suyu-emu) and
+[Lemon](https://github.com/Ghael-V/Lemon-Project). Later comparisons may
+include [Eden](https://github.com/eden-emulator),
+[Sakura](https://github.com/911TOAST/Sakura), and
+[Hokkaido](https://github.com/pavelgajdo/Hokkaido).
+
+[Peanuts Native](https://github.com/igawa6/peanuts-native), especially
+[issue #20](https://github.com/igawa6/peanuts-native/issues/20), is a useful
+reference for Vulkan readiness diagnostics; it is not a Switch-emulator target
+or evidence that this driver works. None of these projects' reports or
+compatibility claims validate ZyqDriversMali. See the
+[`reference-project audit`](docs/reference-projects.md) for scope and evidence
+boundaries.
 
 ## Reference audit
 
