@@ -1,5 +1,3 @@
-#include <stdlib.h>
-#include <stdio.h>
 /*
  * Copyright © 2024 Collabora Ltd.
  * Copyright © 2026 NXP
@@ -12,8 +10,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "../../lib/pan_trace_gate.h"
 #include "genxml/gen_macros.h"
+#include "pan_v9_trace.h"
 
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
@@ -22,19 +20,29 @@
 #include "panvk_cmd_draw.h"
 #include "panvk_cmd_meta.h"
 #include "panvk_cmd_precomp.h"
+#include "xfb_helper.h" /* PATCH v9: JM transform feedback */
+#include "geometry_helper.h" /* PATCH v9: JM indirect geometry shaders */
+#include "poly/geometry.h"   /* PATCH v9: JM tessellation */
+#include "poly/tessellator.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
+
+/* PATCH: seluruh jalur draw grafis (vertex/tiler/fragment) di file ini masih
+ * ditulis untuk Bifrost (RENDERER_STATE/rsd, dst) dan BELUM diadaptasi untuk
+ * v9/Valhall -- itu pekerjaan porting terpisah yang jauh lebih besar dari
+ * compute. Untuk PAN_ARCH >= 9, kode asli di-skip dan diganti stub kosong
+ * (lihat #else di akhir file) supaya libvulkan_panfrost.so bisa selesai
+ * di-link dan compute (yang sudah diadaptasi di jm_panvk_vX_cmd_dispatch.c)
+ * bisa divalidasi malam ini. Draw call APA PUN lewat jalur ini akan
+ * no-op/gagal untuk v9 sampai porting grafisnya dikerjakan. */
 #include "panvk_instance.h"
 #include "panvk_meta.h"
 #include "panvk_priv_bo.h"
 #include "panvk_shader.h"
-#include "panvk_v7_knobs.h"
-#include "panvk_perf_knobs.h"
 
 #include "draw_helper.h"
-#include "libpan/draw_helper_vp.h"
 #include "pan_desc.h"
 #include "pan_earlyzs.h"
 #include "pan_encoder.h"
@@ -46,33 +54,15 @@
 #include "vk_format.h"
 #include "vk_meta.h"
 #include "vk_pipeline_layout.h"
-
-/* PANVK_NO_SMC=1 disables shader_modifies_coverage (debug A/B) */
-#include <stdio.h>
-#include <stdlib.h>
-static __attribute__((unused)) bool
-v61a_no_smc(void)
-{
-   static int v = -1;
-   if (v < 0) {
-      const char *e = getenv("PANVK_NO_SMC");
-      v = (e && atoi(e)) ? 1 : 0;
-      (void)0;
-   }
-   return v;
-}
-
-#if PAN_ARCH != 9
-/* TODO(v9): draw-call path (RSD, attribute buffers, indirect varying
- * bufs) not yet implemented for arch 9 -- needs a from-scratch MVS/SPD
- * rewrite, see pan_jm.c PAN_ARCH==9 sections for reference pattern. */
-
+#include "panfrost/lib/pan_env.h"
 
 struct panvk_draw_data {
    struct panvk_draw_info info;
    unsigned vertex_range;
    unsigned padded_vertex_count;
+#if PAN_ARCH < 9
    struct mali_invocation_packed invocation;
+#endif
    struct {
       uint64_t varyings;
       uint64_t attributes;
@@ -83,40 +73,6 @@ struct panvk_draw_data {
       uint64_t varyings;
    } fs;
    uint64_t varying_bufs;
-   /* With a geometry shader the tiler reads a different set of varying
-    * buffers, the ones the emulation job writes. Zero without one.
-    */
-   uint64_t gs_varying_bufs;
-   /* Indexed draws: where the index min/max helper leaves the smallest
-    * index, which the vertex job starts at.
-    */
-   uint64_t index_min_addr;
-   /* vkCmdDrawIndexed goes through the indirect path, but its counts are
-    * known here: they size the geometry shader emulation exactly.
-    */
-   uint32_t cpu_count, cpu_instances;
-   /* A job the indirect draw helper must wait for: the one that writes the
-    * command (vkCmdDrawIndirectByteCountEXT), 0 for none.
-    */
-   unsigned indirect_dep_job;
-   /* Tessellation (jm-v7 014): which part of a tessellated draw this is
-    * (enum panvk_tess_phase), and for the tess eval draw the input primitive
-    * cap of the geometry emulation (0: PANVK_GS_INDIRECT_MAX_PRIMS).
-    */
-   uint32_t tess_phase;
-   uint32_t gs_max_prims;
-   /* Per-viewport tiler jobs (jm-v7 031, panvk_gs_vp_split()): how many
-    * (0: one tiler job), the ones with a non-empty scissor box, and the
-    * emulation's per-vertex viewport indices.
-    */
-   uint32_t vp_split;
-   uint32_t vp_split_mask;
-   uint64_t gs_out_viewport;
-   /* The restart-free index list and its command (jm-v7 030), built once
-    * per draw for all layers (jm-v7 078). 0 until built.
-    */
-   uint64_t gs_restart_list;
-   uint64_t gs_restart_cmd;
    uint64_t position;
    union {
       uint64_t psiz;
@@ -126,6 +82,12 @@ struct panvk_draw_data {
    uint64_t fb;
    const struct pan_tiler_context *tiler_ctx;
    uint64_t viewport;
+   /* PATCH v9: blend descriptor dialokasikan & diisi LEBIH AWAL (sebelum
+    * cmd_prepare_draw_sysvals/push-uniforms) - root cause "clear-only"
+    * (ditemukan komunitas): FAU sempat kebawa nilai blend_descs[] basi
+    * krn ke-baca sysval sebelum blend_emit_descs() sempat jalan. */
+   struct pan_ptr blend_ptr;
+   uint32_t bd_count;
    struct {
       struct pan_ptr vertex_copy_desc;
       struct pan_ptr frag_copy_desc;
@@ -144,17 +106,6 @@ struct panvk_draw_data {
    } indirect_info;
 };
 
-/* A tessellated draw is recorded as two draws (panvk_tess_draw()): the
- * vertex shader over the API draw followed by the tess control job instead
- * of a tiler job, then the tess eval shader as the vertex shader of an
- * indirect draw over the tessellator indices.
- */
-enum panvk_tess_phase {
-   PANVK_TESS_PHASE_NONE = 0,
-   PANVK_TESS_PHASE_VS_TCS,
-   PANVK_TESS_PHASE_TES,
-};
-
 static bool
 is_indirect_draw(const struct panvk_draw_data *draw)
 {
@@ -162,77 +113,7 @@ is_indirect_draw(const struct panvk_draw_data *draw)
           draw->info.index.index_size != 0;
 }
 
-/* Geometry shader input assembly: how the draw's topology groups vertices
- * into the shader's input primitives, and how many one instance makes.
- */
-static enum panvk_gs_topology
-gs_topology(enum mesa_prim prim)
-{
-   switch (prim) {
-   case MESA_PRIM_LINE_STRIP:
-   case MESA_PRIM_TRIANGLE_STRIP:
-   case MESA_PRIM_LINE_STRIP_ADJACENCY:
-      return PANVK_GS_TOPO_STRIP;
-   case MESA_PRIM_TRIANGLE_FAN:
-      return PANVK_GS_TOPO_FAN;
-   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
-      return PANVK_GS_TOPO_TRI_STRIP_ADJ;
-   default:
-      return PANVK_GS_TOPO_LIST;
-   }
-}
-
-static uint32_t
-gs_prims_per_instance(enum mesa_prim prim, uint32_t n,
-                      const struct panvk_shader_variant *gs)
-{
-   const uint32_t vpp = MAX2(gs->gs.input_verts_per_prim, 1);
-
-   switch (gs_topology(prim)) {
-   case PANVK_GS_TOPO_STRIP:
-      return n >= vpp ? n - (vpp - 1) : 0;
-   case PANVK_GS_TOPO_FAN:
-      return n >= 3 ? n - 2 : 0;
-   case PANVK_GS_TOPO_TRI_STRIP_ADJ:
-      return n >= 6 ? (n - 4) / 2 : 0;
-   default:
-      return n / vpp;
-   }
-}
-
-/* Input primitives the emulation is dispatched for: exact when the counts
- * are known on the CPU, the cap for a real indirect draw.
- */
-static uint64_t
-gs_input_prims(const struct panvk_draw_data *draw,
-               const struct panvk_shader_variant *gs)
-{
-   if (draw->info.indirect.buffer_dev_addr && !draw->cpu_count) {
-      if (draw->gs_max_prims)
-         return draw->gs_max_prims;
-      /* jm-v7 023: a budget of output vertices (growable memory), not a
-       * fixed 4096 primitives: transform feedback of large indirect draws
-       * through the passthrough GS was cut at 4096 primitives.
-       */
-      const uint32_t per_prim = MAX2(gs->gs.max_output_verts, 1) *
-                                MAX2(gs->gs.invocations, 1);
-      return CLAMP(PANVK_GS_INDIRECT_MAX_VERTS / per_prim,
-                   PANVK_GS_INDIRECT_MAX_PRIMS,
-                   PANVK_GS_INDIRECT_MAX_PRIMS_BIG);
-   }
-
-   const uint32_t n =
-      draw->cpu_count ? draw->cpu_count : draw->info.vertex.count;
-   const uint32_t inst =
-      draw->cpu_count ? draw->cpu_instances : draw->info.instance.count;
-   return (uint64_t)gs_prims_per_instance(draw->info.prim, n, gs) * inst;
-}
-
-/* jm-v7 073: the emulation buffers are sized for the worst case in 64 bits;
- * past this (also the 32-bit ATTRIBUTE_BUFFER size) the draw fails with
- * OOM instead of wrapping and letting the GPU write out of bounds.
- */
-#define PANVK_GS_MAX_BUF_BYTES (1ull << 31)
+#if PAN_ARCH < 9 /* PATCH: guard digeser ke sini, struct+includes di atas jadi unconditional */
 
 static bool
 has_depth_att(struct panvk_cmd_buffer *cmdbuf)
@@ -361,10 +242,6 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
                 dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_WRITE_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_COMPARE_OP) ||
                 dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_COMPARE_OP) ||
-                /* zs_read and the late ZS update of the depth bounds FS
-                 * (jm-v7 015) depend on the enable.
-                 */
-                dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_TEST_ENABLE) ||
                 dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_OP) ||
                 dyn_gfx_state_dirty(cmdbuf, DS_STENCIL_COMPARE_MASK) ||
@@ -443,17 +320,9 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
          uint8_t rt_written = color_attachment_written_mask(
             fs, &cmdbuf->vk.dynamic_graphics_state.cal);
          uint8_t rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
-         /* Depth bounds emulation (jm-v7 015): the lowered FS reads the
-          * tile depth with LD_TILE, as an input attachment read would. Same
-          * condition as the ds.enable sysval.
-          */
-         const bool db_on = fs->fs.depth_bounds &&
-                            dyns->ds.depth.bounds_test.enable &&
-                            (cmdbuf->state.gfx.render.bound_attachments &
-                             MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
          enum pan_earlyzs_zs_tilebuf_read zs_read =
             (z_attachment_read(fs, &dyns->ial) ||
-             s_attachment_read(fs, &dyns->ial) || db_on)
+             s_attachment_read(fs, &dyns->ial))
                ? PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT
                : PAN_EARLYZS_ZS_TILEBUF_NOT_READ;
 
@@ -478,16 +347,6 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
 
          cfg.properties.pixel_kill_operation = earlyzs.kill;
          cfg.properties.zs_update_operation = earlyzs.update;
-         /* With EarlyFragmentTests, an early ZS update would let the depth
-          * bounds FS read its own depth and keep the writes of samples
-          * outside the bounds: test early, update after the FS (v9 JM
-          * jm-v9/018, csf-v11/116). Not when the app FS discards, writes
-          * SampleMask or uses alpha-to-coverage.
-          */
-         if (db_on && fs->info.fs.early_fragment_tests &&
-             (writes_zs || oq) && !fs->info.fs.can_discard &&
-             !fs->fs.depth_bounds_app_mask && !alpha_to_coverage)
-            cfg.properties.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
          cfg.multisample_misc.evaluate_per_sample =
             (fs->info.fs.sample_shading && dyns->ms.rasterization_samples > 1);
       } else {
@@ -573,111 +432,6 @@ panvk_draw_prepare_tiler_context(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
-/* jm-v7 107: the heap half of the current batch is picked with its tiler
- * context. Creating it early must not change which layer's context a draw
- * already selected (batch->tiler.ctx), so that is kept.
- */
-static VkResult
-panvk_v7_batch_pick_half(struct panvk_cmd_buffer *cmdbuf)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   if (batch->tiler.ctx_descs.gpu)
-      return VK_SUCCESS; /* half already picked */
-   const struct pan_tiler_context saved = batch->tiler.ctx;
-   VkResult result = panvk_per_arch(cmd_prepare_tiler_context)(cmdbuf, 0);
-   batch->tiler.ctx = saved;
-   return result;
-}
-
-/* The allocator indirect draws take their varyings from, see
- * panlib_patch_varying_bufs(). One per batch (or per ~1024 indirect draws).
- */
-static VkResult
-panvk_draw_get_indirect_varying_info(struct panvk_cmd_buffer *cmdbuf)
-{
-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-
-   if (cmdbuf->state.gfx.vs.indirect_varying_bufs_infos)
-      return VK_SUCCESS;
-
-   /* jm-v7 106: odd heap half batches take the second buffer, so a batch
-    * reuses the memory of the previous batch of its half, never that of
-    * the batch whose fragment job may still run (PANVK_OVERLAP). The half
-    * is picked with the tiler context.
-    */
-   const struct panvk_priv_bo *vary_bo = dev->indirect_varying_buffer;
-   if (dev->indirect_varying_buffer2 && cmdbuf->cur_batch) {
-      VkResult result = panvk_v7_batch_pick_half(cmdbuf);
-      if (result != VK_SUCCESS)
-         return result;
-      if (cmdbuf->cur_batch->heap_half & 1)
-         vary_bo = dev->indirect_varying_buffer2;
-   }
-
-   struct pan_ptr bufs_info_storage = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct libpan_draw_helper_varying_buf_info), 8);
-
-   if (!bufs_info_storage.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   cmdbuf->state.gfx.vs.indirect_varying_bufs_infos = bufs_info_storage.gpu;
-
-   struct libpan_draw_helper_varying_buf_info *vary_bufs_info =
-      bufs_info_storage.cpu;
-   vary_bufs_info->address = vary_bo->addr.dev;
-   /* jm-v7 106: the GPU advances offset; a re-submitted batch must start
-    * from 0 again (panvk_reset_issued_batch()), or every submit of the
-    * same command buffer moves further into the buffer.
-    */
-   if (cmdbuf->cur_batch)
-      util_dynarray_append_typed(&cmdbuf->cur_batch->vary_infos, uint32_t *,
-                                 (uint32_t *)&vary_bufs_info->offset);
-   vary_bufs_info->size = PANVK_JM_MAX_PER_VTX_ATTRIBUTES_INDIRECT_SIZE *
-                          PANVK_JM_MAX_VERTICES_INDIRECT;
-   vary_bufs_info->offset = 0;
-   return VK_SUCCESS;
-}
-
-static uint32_t panvk_gs_vp_split(const struct panvk_cmd_buffer *cmdbuf);
-
-/* Geometry emulation buffers: GPU-only. jm-v7 078: always from the growable
- * GPU-only pool (NO_MMAP, alloc-on-fault, reused 2 MB slabs). The desc pool
- * has 64 KB slabs and no big-BO reuse, so each worst-case GS draw created a
- * fresh committed, CPU-mapped BO that EndCommandBuffer then cleaned byte by
- * byte. `growable` is kept for the callers; PANVK_V7_GS_DESC=1 restores the
- * desc pool for non-growable draws (A/B).
- */
-static struct pan_ptr
-gs_alloc(struct panvk_cmd_buffer *cmdbuf, bool growable, uint64_t size,
-         unsigned alignment)
-{
-   static int gs_desc = -1;
-   if (gs_desc < 0) {
-      const char *e = getenv("PANVK_V7_GS_DESC");
-      gs_desc = e && e[0] == '1';
-   }
-   /* jm-v7 106: a nested tess eval draw bump-allocates from the batch's
-    * half of the tess GS scratch, which the next batch of that half reuses.
-    */
-#if PAN_ARCH < 9
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   if (cmdbuf->state.gfx.tess.gs_scratch && batch) {
-      struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-      const struct panvk_priv_bo *bo =
-         dev->tess_gs_scratch[batch->heap_half & 1];
-      const uint64_t off =
-         ALIGN_POT(batch->tess_gs_off, MAX2(alignment, 64));
-      if (bo && off + size <= PANVK_TESS_GS_SCRATCH_SIZE) {
-         batch->tess_gs_off = off + size;
-         return (struct pan_ptr){.gpu = bo->addr.dev + off};
-      }
-   }
-#endif
-   if (growable || !gs_desc)
-      return panvk_cmd_alloc_dev_mem(cmdbuf, gs, size, alignment);
-   return panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, alignment);
-}
-
 static VkResult
 panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
                             struct panvk_draw_data *draw)
@@ -694,18 +448,27 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
    struct mali_attribute_buffer_packed *buf_descs = bufs.cpu;
    const struct vk_input_assembly_state *ia =
       &cmdbuf->vk.dynamic_graphics_state.ia;
-   const struct panvk_shader *gs_shader = cmdbuf->state.gfx.gs.emu;
    bool writes_point_size =
-      !gs_shader && vs->info.vs.writes_point_size &&
-      (ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
-       (draw->tess_phase == PANVK_TESS_PHASE_TES &&
-        draw->info.prim == MESA_PRIM_POINTS));
-   uint64_t psiz_buf = 0, general_buf = 0;
+      vs->info.vs.writes_point_size &&
+      ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   uint64_t psiz_buf = 0;
 
-   if (is_indirect_draw(draw)) {
-      VkResult result = panvk_draw_get_indirect_varying_info(cmdbuf);
-      if (result != VK_SUCCESS)
-         return result;
+   if (is_indirect_draw(draw) &&
+       !cmdbuf->state.gfx.vs.indirect_varying_bufs_infos) {
+      struct pan_ptr bufs_info_storage = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(struct libpan_draw_helper_varying_buf_info), 8);
+
+      if (!bufs_info_storage.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      cmdbuf->state.gfx.vs.indirect_varying_bufs_infos = bufs_info_storage.gpu;
+
+      struct libpan_draw_helper_varying_buf_info *vary_bufs_info =
+         bufs_info_storage.cpu;
+      vary_bufs_info->address = dev->indirect_varying_buffer->addr.dev;
+      vary_bufs_info->size = PANVK_JM_MAX_PER_VTX_ATTRIBUTES_INDIRECT_SIZE *
+                             PANVK_JM_MAX_VERTICES_INDIRECT;
+      vary_bufs_info->offset = 0;
    }
 
    for (unsigned i = 0; i < PANVK_VARY_BUF_MAX; i++) {
@@ -737,9 +500,6 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
 
       if (i == PANVK_VARY_BUF_PSIZ)
          psiz_buf = buf_addr;
-
-      if (i == PANVK_VARY_BUF_GENERAL)
-         general_buf = buf_addr;
    }
 
    /* We need an empty entry to stop prefetching on Bifrost */
@@ -749,206 +509,12 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
    if (writes_point_size)
       draw->psiz = psiz_buf;
    else if (ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-            ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
-            (draw->tess_phase == PANVK_TESS_PHASE_TES &&
-             draw->info.prim == MESA_PRIM_LINES))
+            ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
       draw->line_width = cmdbuf->vk.dynamic_graphics_state.rs.line.width;
    else
       draw->line_width = 1.0f;
 
    draw->varying_bufs = bufs.gpu;
-   /* The geometry emulation and the tess control job read the vertex
-    * shader's generic varyings from here (for an indirect draw, from the
-    * patched descriptor instead).
-    */
-   cmdbuf->state.gfx.gs.in_general = general_buf;
-   cmdbuf->state.gfx.gs.in_psiz =
-      vs->info.vs.writes_point_size && link->buf_strides[PANVK_VARY_BUF_PSIZ]
-         ? psiz_buf
-         : 0;
-   cmdbuf->state.gfx.gs.out_psiz = 0;
-
-   /* Geometry shader emulation: a second set of varying buffers, written by
-    * the emulation job and read by the tiler. Sized for the worst case
-    * (every input primitive emits its declared maximum): the real count is
-    * only known once the shader ran.
-    */
-   draw->gs_varying_bufs = 0;
-   if (gs_shader) {
-      const struct panvk_shader_variant *gs =
-         panvk_shader_only_variant(gs_shader);
-      /* Worst case in 64 bits (jm-v7 073): an instanced draw with a large
-       * max_vertices wrapped in 32 bits and under-allocated.
-       */
-      const uint64_t in_prims64 =
-         gs_input_prims(draw, gs) * MAX2(gs->gs.invocations, 1);
-      const uint64_t out_verts64 = in_prims64 * gs->gs.max_output_verts;
-      const uint64_t out_indices64 = in_prims64 * gs->gs.max_output_prims *
-                                     gs->gs.output_verts_per_prim;
-      {
-         uint64_t vert_bytes = link->gs_out_stride + 4 /* psiz, viewport */ +
-                               4 * gs->gs.xfb_dwords * 4 /* streams */;
-         for (unsigned i = 0; i < PANVK_VARY_BUF_MAX; i++)
-            vert_bytes += link->buf_strides[i];
-         /* full list, per-viewport lists, extra stream lists */
-         const uint64_t index_bytes = 4 * (1 + PANVK_GS_MAX_VIEWPORTS + 3);
-         if (in_prims64 > UINT32_MAX ||
-             out_verts64 > PANVK_GS_MAX_BUF_BYTES / vert_bytes ||
-             out_indices64 > PANVK_GS_MAX_BUF_BYTES / index_bytes) {
-            mesa_logw_once("panvk: geometry emulation buffers of a draw "
-                           "exceed %llu bytes, draw dropped",
-                           (unsigned long long)PANVK_GS_MAX_BUF_BYTES);
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         }
-      }
-      const uint32_t in_prims = in_prims64;
-      const uint32_t out_verts = out_verts64;
-      const uint32_t out_indices = out_indices64;
-      /* jm-v7 033: a tess eval draw's emulation is sized for
-       * PANVK_TESS_GS_MAX_PRIMS, from growable memory.
-       */
-      /* jm-v7 023: so is a real indirect draw's, sized for
-       * PANVK_GS_INDIRECT_MAX_VERTS: only the pages its real count touches
-       * get committed.
-       */
-      const bool growable =
-         draw->tess_phase == PANVK_TESS_PHASE_TES ||
-         (draw->info.indirect.buffer_dev_addr && !draw->cpu_count);
-      const bool gs_psiz = gs->gs.output_verts_per_prim == 1 &&
-                           (gs->gs.outputs_written & VARYING_BIT_PSIZ);
-
-      struct pan_ptr gs_bufs = panvk_cmd_alloc_desc_array(
-         cmdbuf, PANVK_VARY_BUF_MAX + 1, ATTRIBUTE_BUFFER);
-      if (!gs_bufs.gpu)
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-      struct mali_attribute_buffer_packed *gs_descs = gs_bufs.cpu;
-      uint64_t gs_addrs[PANVK_VARY_BUF_MAX] = {0};
-      for (unsigned i = 0; i < PANVK_VARY_BUF_MAX; i++) {
-         /* Point size (jm-v7 033): fp32, only for a shader emitting
-          * points with gl_PointSize.
-          */
-         const uint32_t stride =
-            i == PANVK_VARY_BUF_GENERAL ? link->gs_out_stride
-            : i == PANVK_VARY_BUF_PSIZ  ? (gs_psiz ? 4 : 0)
-                                        : link->buf_strides[i];
-         const uint32_t sz = out_verts * stride;
-         /* Not the varying pool: the emulation writes with plain compute
-          * stores, the tiler only needs a pointer and a stride.
-          */
-         gs_addrs[i] =
-            sz ? gs_alloc(cmdbuf, growable, sz, 64).gpu : 0;
-         if (sz && !gs_addrs[i])
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-         pan_pack(&gs_descs[i], ATTRIBUTE_BUFFER, cfg) {
-            cfg.stride = stride;
-            cfg.size = sz;
-            cfg.pointer = gs_addrs[i];
-         }
-      }
-      memset(gs_bufs.cpu + (pan_size(ATTRIBUTE_BUFFER) * PANVK_VARY_BUF_MAX),
-             0, pan_size(ATTRIBUTE_BUFFER));
-
-      /* Per-viewport index lists after the full one (jm-v7 031). */
-      draw->vp_split = gs->gs.writes_viewport ? panvk_gs_vp_split(cmdbuf) : 0;
-      draw->gs_out_viewport = 0;
-      if (draw->vp_split) {
-         draw->gs_out_viewport =
-            gs_alloc(cmdbuf, growable, (uint64_t)MAX2(out_verts, 1) * 4, 4)
-               .gpu;
-         if (!draw->gs_out_viewport)
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      }
-      const uint64_t idx =
-         gs_alloc(cmdbuf, growable,
-                                 (uint64_t)MAX2(out_indices, 1) * 4 *
-                                    (1 + draw->vp_split),
-                                 4)
-            .gpu;
-      /* slot -> byte offset tables: the vertex shader's generic layout on
-       * the way in, the emulation's own on the way out.
-       */
-      struct pan_ptr offs =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, 2 * VARYING_SLOT_MAX * 4, 4);
-      if (!idx || !offs.gpu)
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      memcpy(offs.cpu, link->buf_offsets, VARYING_SLOT_MAX * 4);
-      memcpy((uint32_t *)offs.cpu + VARYING_SLOT_MAX, link->gs_out_offsets,
-             VARYING_SLOT_MAX * 4);
-
-      draw->gs_varying_bufs = gs_bufs.gpu;
-      cmdbuf->state.gfx.gs.out_pos = gs_addrs[PANVK_VARY_BUF_POSITION];
-      cmdbuf->state.gfx.gs.out_general = gs_addrs[PANVK_VARY_BUF_GENERAL];
-      cmdbuf->state.gfx.gs.out_psiz = gs_addrs[PANVK_VARY_BUF_PSIZ];
-      cmdbuf->state.gfx.gs.out_index = idx;
-      cmdbuf->state.gfx.gs.in_offsets = offs.gpu;
-      cmdbuf->state.gfx.gs.out_offsets = offs.gpu + VARYING_SLOT_MAX * 4;
-      cmdbuf->state.gfx.gs.out_vertex_count = out_verts;
-      cmdbuf->state.gfx.gs.out_index_count = out_indices;
-      /* The FS gl_PrimitiveID is the tiler's primitive index modulo
-       * DRAW.instance_primitive_size (1 made it always 0). The output slots
-       * are instance-major: wrap per instance when that size is known and
-       * encodable exactly, else never.
-       */
-      {
-         const uint32_t out_prims =
-            MAX2(in_prims * gs->gs.max_output_prims, 1);
-         uint32_t wrap = pan_padded_vertex_count(out_prims);
-         const bool cpu_known =
-            !(draw->info.indirect.buffer_dev_addr && !draw->cpu_count);
-         const uint32_t inst =
-            draw->cpu_count ? draw->cpu_instances : draw->info.instance.count;
-         if (cpu_known && inst > 1 && out_prims % inst == 0 &&
-             pan_padded_vertex_count(out_prims / inst) == out_prims / inst)
-            wrap = out_prims / inst;
-         cmdbuf->state.gfx.gs.out_prims_per_instance = wrap;
-      }
-      /* The emulation writes independent primitives: the tiler draws a
-       * list, whatever strip the shader declared.
-       */
-      cmdbuf->state.gfx.gs.out_prim =
-         gs->gs.output_verts_per_prim == 3   ? MESA_PRIM_TRIANGLES
-         : gs->gs.output_verts_per_prim == 2 ? MESA_PRIM_LINES
-                                             : MESA_PRIM_POINTS;
-      draw->line_width = cmdbuf->state.gfx.gs.out_prim == MESA_PRIM_LINES
-                            ? cmdbuf->vk.dynamic_graphics_state.rs.line.width
-                            : 1.0f;
-
-      /* Transform feedback: a primitive count per emulation invocation and
-       * a capture record per output vertex slot, every stream up to the
-       * last one emitted on with its own copy. Captured on layer 0 only.
-       */
-      cmdbuf->state.gfx.gs.xfb_counts = 0;
-      cmdbuf->state.gfx.gs.xfb_staging = 0;
-      cmdbuf->state.gfx.gs.xfb_invocations = 0;
-      cmdbuf->state.gfx.gs.xfb_stream_index = 0;
-      cmdbuf->state.gfx.gs.xfb_stream_slots = 0;
-      cmdbuf->state.gfx.gs.xfb_stream_idx = 0;
-      if (cmdbuf->state.gfx.xfb.active && cmdbuf->state.gfx.xfb.offsets &&
-          gs->gs.xfb_dwords && draw->info.layer_id == 0 && in_prims) {
-         const unsigned nstreams = util_last_bit(gs->gs.stream_mask);
-         const uint32_t slots = MAX2(out_verts, 1);
-         struct pan_ptr counts = gs_alloc(
-            cmdbuf, growable, (uint64_t)nstreams * in_prims * 4, 4);
-         struct pan_ptr staging = gs_alloc(
-            cmdbuf, growable, (uint64_t)nstreams * slots * gs->gs.xfb_dwords * 4, 4);
-         struct pan_ptr stream_index = {0};
-         if (nstreams > 1)
-            stream_index = gs_alloc(
-               cmdbuf, growable, (uint64_t)(nstreams - 1) * MAX2(out_indices, 1) * 4, 4);
-         if (!counts.gpu || !staging.gpu ||
-             (nstreams > 1 && !stream_index.gpu))
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-         cmdbuf->state.gfx.gs.xfb_counts = counts.gpu;
-         cmdbuf->state.gfx.gs.xfb_staging = staging.gpu;
-         cmdbuf->state.gfx.gs.xfb_invocations = in_prims;
-         cmdbuf->state.gfx.gs.xfb_stream_index = stream_index.gpu;
-         cmdbuf->state.gfx.gs.xfb_stream_slots = slots;
-         cmdbuf->state.gfx.gs.xfb_stream_idx = out_indices;
-      }
-   }
-
    draw->indirect_info.varying_bufs =
       cmdbuf->state.gfx.vs.indirect_varying_bufs_infos;
    draw->vs.varyings = panvk_priv_mem_dev_addr(link->vs.attribs);
@@ -1044,7 +610,6 @@ static void
 panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
                        const struct vk_vertex_attribute_state *attrib_info,
                        const struct vk_vertex_binding_state *buf_info,
-                       uint32_t stride,
                        const struct panvk_attrib_buf *buf,
                        struct mali_attribute_packed *desc,
                        struct libpan_draw_helper_attrib_info *helper_attrib_info)
@@ -1063,20 +628,11 @@ panvk_draw_emit_attrib(const struct panvk_draw_data *draw,
       /* In case of indirect draw, the descriptor will be patched at runtime */
       if (helper_attrib_info != NULL) {
          helper_attrib_info->base_offset = offset;
-         helper_attrib_info->stride = per_instance ? stride : 0;
-         helper_attrib_info->start_stride =
-            per_instance && buf_info->divisor ? stride : 0;
+         helper_attrib_info->stride = per_instance ? buf_info->stride : 0;
       } else {
          cfg.offset = offset;
          if (per_instance)
-            cfg.offset += draw->info.instance.base * stride;
-         /* Bifrost adds the DCD offset_start (the raw vertex offset) to the
-          * index of instanced attributes as well: undo it, as gallium's
-          * panfrost_emit_vertex_data() does. Divisor 0 has a zero stride. */
-         if (per_instance && buf_info->divisor &&
-             draw->info.instance.count > 1)
-            cfg.offset -=
-               (int32_t)(draw->info.vertex.raw_offset * stride);
+            cfg.offset += draw->info.instance.base * buf_info->stride;
       }
    }
 }
@@ -1104,33 +660,6 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
                       vs_variant->info.attribute_count);
    unsigned attrib_count = num_vs_attribs + num_imgs;
 
-   /* jm-v7 097: a direct draw's tables depend only on the vertex input
-    * state, the vertex buffers, the VS and the draw's padded vertex count,
-    * instancing and raw vertex offset: reuse the previous ones while all of
-    * these are unchanged. Indirect draws are patched on the GPU and VS
-    * storage images (jm-v7 090) need a fresh table for their copy job, so
-    * both keep per-draw tables. PANVK_V7_ATTR_CACHE=0 = always rebuild.
-    */
-   const bool attr_cacheable =
-      panvk_v7_knob_attr_cache() && !is_indirect_draw(draw) && !num_imgs;
-   if (attr_cacheable && cmdbuf->state.gfx.vs.attr_key.valid &&
-       cmdbuf->state.gfx.vs.attribs && cmdbuf->state.gfx.vs.attrib_bufs &&
-       !gfx_state_dirty(cmdbuf, VB) && !gfx_state_dirty(cmdbuf, VS) &&
-       !dyn_gfx_state_dirty(cmdbuf, VI) &&
-       !dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) &&
-       !dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES) &&
-       cmdbuf->state.gfx.vs.attr_key.padded_vertex_count ==
-          draw->padded_vertex_count &&
-       cmdbuf->state.gfx.vs.attr_key.instance_base ==
-          draw->info.instance.base &&
-       cmdbuf->state.gfx.vs.attr_key.instance_count ==
-          draw->info.instance.count &&
-       cmdbuf->state.gfx.vs.attr_key.raw_offset ==
-          draw->info.vertex.raw_offset &&
-       cmdbuf->state.gfx.vs.attr_key.attrib_count == attrib_count)
-      return VK_SUCCESS;
-   cmdbuf->state.gfx.vs.attr_key.valid = false;
-
    unsigned attrib_buf_count = (num_vbs + num_imgs) * 2;
    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
       cmdbuf, attrib_buf_count + 1, ATTRIBUTE_BUFFER);
@@ -1153,9 +682,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
          cmdbuf, desc,
          num_vs_attribs * sizeof(struct libpan_draw_helper_attrib_info), 8);
 
-      /* A zero-size allocation is NULL: a draw without vertex buffers (the
-       * VS pulls its vertices) is not out of memory. */
-      if ((num_vbs && !bufs_infos_storage.gpu) ||
+      if (!bufs_infos_storage.gpu ||
           (num_vs_attribs && !attribs_infos_storage.gpu))
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -1185,7 +712,6 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
             attribs_infos ? &attribs_infos[i] : NULL;
          panvk_draw_emit_attrib(draw, &vi->attributes[i],
                                 &vi->bindings[buf_idx],
-                                dyns->vi_binding_strides[buf_idx],
                                 &cmdbuf->state.gfx.vb.bufs[buf_idx],
                                 &attrib_descs[i], helper_attrib_info);
       } else {
@@ -1201,22 +727,6 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.gfx.vs.attrib_bufs = bufs.gpu;
    cmdbuf->state.gfx.vs.attribs = attribs.gpu;
-
-   if (attr_cacheable) {
-      cmdbuf->state.gfx.vs.attr_key.padded_vertex_count =
-         draw->padded_vertex_count;
-      cmdbuf->state.gfx.vs.attr_key.instance_base = draw->info.instance.base;
-      cmdbuf->state.gfx.vs.attr_key.instance_count = draw->info.instance.count;
-      cmdbuf->state.gfx.vs.attr_key.raw_offset = draw->info.vertex.raw_offset;
-      cmdbuf->state.gfx.vs.attr_key.attrib_count = attrib_count;
-      cmdbuf->state.gfx.vs.attr_key.valid = true;
-   }
-
-   /* Image entries follow the vertex buffers in the attribute buffer table,
-    * whose ATTRIBUTE "Buffer index" is 9 bits (panvk_shader.h). */
-   static_assert((MAX_VBS + MAX_PER_STAGE_IMG_TABLE_ENTRIES) * 2 <= 512,
-                 "VS image attribute buffers overflow the buffer index");
-   assert(num_imgs <= MAX_PER_STAGE_IMG_TABLE_ENTRIES);
 
    if (num_imgs) {
       cmdbuf->state.gfx.vs.desc.img_attrib_table =
@@ -1240,67 +750,6 @@ panvk_draw_prepare_attributes(struct panvk_cmd_buffer *cmdbuf,
       cmdbuf->state.gfx.vs.indirect_attrib_bufs_infos;
 }
 
-/* The scissor box of viewport i: the viewport rectangle cut by scissor i,
- * max exclusive.
- */
-static void
-panvk_viewport_scissor_box(const struct vk_viewport_state *vp, unsigned i,
-                           int *minx, int *miny, int *maxx, int *maxy)
-{
-   const VkViewport *viewport = &vp->viewports[i];
-   const VkRect2D *scissor = &vp->scissors[MIN2(i, vp->scissor_count - 1)];
-
-   /* The spec says "width must be greater than 0.0" */
-   assert(viewport->width >= 0);
-   *minx = (int)viewport->x;
-   *maxx = (int)(viewport->x + viewport->width);
-
-   /* Viewport height can be negative */
-   *miny = MIN2((int)viewport->y, (int)(viewport->y + viewport->height));
-   *maxy = MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
-
-   assert(scissor->offset.x >= 0 && scissor->offset.y >= 0);
-   *minx = MAX2(scissor->offset.x, *minx);
-   *miny = MAX2(scissor->offset.y, *miny);
-   *maxx = MIN2(scissor->offset.x + scissor->extent.width, *maxx);
-   *maxy = MIN2(scissor->offset.y + scissor->extent.height, *maxy);
-}
-
-/* multiViewport (jm-v7 017): the bound geometry emulation selects the
- * viewport per primitive, so the tiler gets the union of the scissor boxes
- * and depth ranges, and each primitive is cut to its own scissor in the FS
- * (panvk_gs_lower_options::scissor_slot).
- */
-static bool
-panvk_multi_viewport_draw(const struct panvk_cmd_buffer *cmdbuf)
-{
-   const struct panvk_shader *emu = cmdbuf->state.gfx.gs.emu;
-
-   return emu && panvk_shader_only_variant(emu)->gs.writes_viewport &&
-          cmdbuf->vk.dynamic_graphics_state.vp.viewport_count > 1;
-}
-
-static void
-panvk_viewport_depth_range_i(const struct panvk_cmd_buffer *cmdbuf,
-                             unsigned i, float *z_min, float *z_max)
-{
-   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-
-   if (vp->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
-      *z_min = vp->depth_clamp_range.minDepthClamp;
-      *z_max = vp->depth_clamp_range.maxDepthClamp;
-      return;
-   }
-
-   float scale, offset;
-   panvk_viewport_z_coeffs(vp, &cmdbuf->vk.dynamic_graphics_state.rs, i,
-                           &scale, &offset);
-   const float a = vp->depth_clip_negative_one_to_one ? offset - scale : offset;
-   const float b = offset + scale;
-   *z_min = MIN2(a, b);
-   *z_max = MAX2(a, b);
-}
-
 static void
 panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
                     struct mali_viewport_packed *vpd)
@@ -1310,34 +759,26 @@ panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
    if (vp->viewport_count < 1)
       return;
 
+   const VkViewport *viewport = &vp->viewports[0];
+   const VkRect2D *scissor = &vp->scissors[0];
    float minz, maxz;
    panvk_depth_range(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state.vp,
                      &minz, &maxz);
 
-   int minx, miny, maxx, maxy;
-   panvk_viewport_scissor_box(vp, 0, &minx, &miny, &maxx, &maxy);
+   /* The spec says "width must be greater than 0.0" */
+   assert(viewport->width >= 0);
+   int minx = (int)viewport->x;
+   int maxx = (int)(viewport->x + viewport->width);
 
-   if (panvk_multi_viewport_draw(cmdbuf)) {
-      for (unsigned i = 1; i < vp->viewport_count; i++) {
-         int x0, y0, x1, y1;
-         panvk_viewport_scissor_box(vp, i, &x0, &y0, &x1, &y1);
-         if (x1 <= x0 || y1 <= y0)
-            continue;
-         if (maxx <= minx || maxy <= miny) {
-            minx = x0, miny = y0, maxx = x1, maxy = y1;
-         } else {
-            minx = MIN2(minx, x0);
-            miny = MIN2(miny, y0);
-            maxx = MAX2(maxx, x1);
-            maxy = MAX2(maxy, y1);
-         }
+   /* Viewport height can be negative */
+   int miny = MIN2((int)viewport->y, (int)(viewport->y + viewport->height));
+   int maxy = MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
 
-         float z0, z1;
-         panvk_viewport_depth_range_i(cmdbuf, i, &z0, &z1);
-         minz = MIN2(minz, z0);
-         maxz = MAX2(maxz, z1);
-      }
-   }
+   assert(scissor->offset.x >= 0 && scissor->offset.y >= 0);
+   minx = MAX2(scissor->offset.x, minx);
+   miny = MAX2(scissor->offset.y, miny);
+   maxx = MIN2(scissor->offset.x + scissor->extent.width, maxx);
+   maxy = MIN2(scissor->offset.y + scissor->extent.height, maxy);
 
    /* Make sure we don't end up with a max < min when width/height is 0 */
    maxx = maxx > minx ? maxx - 1 : maxx;
@@ -1359,73 +800,6 @@ panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
-/* jm-v7 031: the tiler clamps and clips depth to its one viewport's range,
- * so a union of different depth ranges lets primitives through that their
- * own viewport clamps or clips. When the viewports a GS may select have
- * different depth ranges, each viewport gets its own index list and tiler
- * job (panvk_gs_push::vp_split). Returns that viewport count, 0 when the
- * union is exact (jm-v7 017).
- *
- * Limit: primitives are then rasterized per viewport, so two primitives of
- * different viewports whose scissor boxes overlap are not drawn in API
- * order.
- */
-static uint32_t
-panvk_gs_vp_split(const struct panvk_cmd_buffer *cmdbuf)
-{
-   if (!panvk_multi_viewport_draw(cmdbuf))
-      return 0;
-
-   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-   const uint32_t n = MIN2(vp->viewport_count, PANVK_GS_MAX_VIEWPORTS);
-   float z0, z1;
-   panvk_viewport_depth_range_i(cmdbuf, 0, &z0, &z1);
-   for (uint32_t i = 1; i < n; i++) {
-      float a, b;
-      panvk_viewport_depth_range_i(cmdbuf, i, &a, &b);
-      if (a != z0 || b != z1)
-         return n;
-   }
-   return 0;
-}
-
-/* The VIEWPORT descriptor of viewport i alone: its scissor box and depth
- * range (jm-v7 031). Returns false for an empty box: that viewport's tiler
- * job is left out of the chain.
- */
-static bool
-panvk_emit_viewport_i(struct panvk_cmd_buffer *cmdbuf, unsigned i,
-                      struct mali_viewport_packed *vpd)
-{
-   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-   float minz, maxz;
-   int minx, miny, maxx, maxy;
-
-   if (i == 0)
-      panvk_depth_range(&cmdbuf->state.gfx, vp, &minz, &maxz);
-   else
-      panvk_viewport_depth_range_i(cmdbuf, i, &minz, &maxz);
-   panvk_viewport_scissor_box(vp, i, &minx, &miny, &maxx, &maxy);
-
-   const bool empty = maxx <= minx || maxy <= miny;
-   maxx = maxx > minx ? maxx - 1 : maxx;
-   maxy = maxy > miny ? maxy - 1 : maxy;
-   minx = CLAMP(minx, 0, UINT16_MAX);
-   maxx = CLAMP(maxx, 0, UINT16_MAX);
-   miny = CLAMP(miny, 0, UINT16_MAX);
-   maxy = CLAMP(maxy, 0, UINT16_MAX);
-
-   pan_pack(vpd, VIEWPORT, cfg) {
-      cfg.scissor_minimum_x = minx;
-      cfg.scissor_minimum_y = miny;
-      cfg.scissor_maximum_x = maxx;
-      cfg.scissor_maximum_y = maxy;
-      cfg.minimum_z = minz;
-      cfg.maximum_z = maxz;
-   }
-   return !empty;
-}
-
 static VkResult
 panvk_draw_prepare_viewport(struct panvk_cmd_buffer *cmdbuf,
                             struct panvk_draw_data *draw)
@@ -1437,8 +811,6 @@ panvk_draw_prepare_viewport(struct panvk_cmd_buffer *cmdbuf,
    if (!cmdbuf->state.gfx.vpd || dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        dyn_gfx_state_dirty(cmdbuf, VP_SCISSORS) ||
-       /* The union of the viewports while a GS selects one (017). */
-       gfx_state_dirty(cmdbuf, GS) ||
        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLAMP_RANGE)) {
@@ -1554,24 +926,17 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_input_assembly_state *ia = &dyns->ia;
    const struct vk_rasterization_state *rs = &dyns->rs;
-   const bool gs = draw->gs_varying_bufs != 0;
    bool writes_point_size =
-      (gs && cmdbuf->state.gfx.gs.out_psiz) ||
-      (!gs && vs->info.vs.writes_point_size &&
-       (ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
-        (draw->tess_phase == PANVK_TESS_PHASE_TES &&
-         draw->info.prim == MESA_PRIM_POINTS)));
+      vs->info.vs.writes_point_size &&
+      ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
    bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
    assert(!(vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID));
    bool fs_reads_primitive_id = fs ? fs->info.fs.reads_primitive_id : false;
 
    pan_pack(prim, PRIMITIVE, cfg) {
-      cfg.draw_mode =
-         translate_prim(gs ? cmdbuf->state.gfx.gs.out_prim : draw->info.prim);
+      cfg.draw_mode = translate_prim(draw->info.prim);
       if (writes_point_size)
-         cfg.point_size_array_format =
-            gs ? MALI_POINT_SIZE_ARRAY_FORMAT_FP32
-               : MALI_POINT_SIZE_ARRAY_FORMAT_FP16;
+         cfg.point_size_array_format = MALI_POINT_SIZE_ARRAY_FORMAT_FP16;
       cfg.primitive_index_enable = fs_reads_primitive_id;
       cfg.primitive_index_writeback = fs_reads_primitive_id;
 
@@ -1601,18 +966,6 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
       /* In case of indirect draw, the descriptor will be patched at runtime */
       cfg.index_count = is_indirect_draw(draw) ? 1 : draw->info.vertex.count;
 
-      /* With a geometry shader the tiler draws what the emulation wrote: an
-       * indexed list over its own index buffer. The emulation stores the
-       * real count of an indirect draw itself (tiler_index_count).
-       */
-      if (gs) {
-         cfg.primitive_restart = MALI_PRIMITIVE_RESTART_NONE;
-         cfg.index_type = MALI_INDEX_TYPE_UINT32;
-         cfg.index_count = cmdbuf->state.gfx.gs.out_index_count;
-         cfg.indices = cmdbuf->state.gfx.gs.out_index;
-         cfg.base_vertex_offset = 0;
-      }
-
       cfg.low_depth_cull = cfg.high_depth_cull =
          vk_rasterization_state_depth_clip_enable(rs);
 
@@ -1627,19 +980,12 @@ panvk_emit_tiler_primitive_size(struct panvk_cmd_buffer *cmdbuf,
 {
    const struct panvk_shader_variant *vs =
       panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
-   /* A tess eval shader in point mode draws points of its gl_PointSize
-    * (jm-v7 033): its draw's prim is POINTS. A geometry shader emitting
-    * points with gl_PointSize has its own size buffer (gs.out_psiz).
-    */
-   const bool gs_psiz =
-      draw->gs_varying_bufs && cmdbuf->state.gfx.gs.out_psiz;
    const bool writes_point_size =
-      gs_psiz || (!draw->gs_varying_bufs && vs->info.vs.writes_point_size &&
-                  draw->info.prim == MESA_PRIM_POINTS);
+      vs->info.vs.writes_point_size && draw->info.prim == MESA_PRIM_POINTS;
 
    pan_pack(primsz, PRIMITIVE_SIZE, cfg) {
       if (writes_point_size) {
-         cfg.size_array = gs_psiz ? cmdbuf->state.gfx.gs.out_psiz : draw->psiz;
+         cfg.size_array = draw->psiz;
       } else {
          cfg.fixed_sized = draw->line_width;
       }
@@ -1655,10 +1001,7 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
    const struct vk_rasterization_state *rs =
       &cmdbuf->vk.dynamic_graphics_state.rs;
 
-   /* A geometry shader's output replaces the application's primitives. */
-   const bool gs = draw->gs_varying_bufs != 0;
-   enum mesa_prim reduced_prim =
-      u_reduced_prim(gs ? cmdbuf->state.gfx.gs.out_prim : draw->info.prim);
+   enum mesa_prim reduced_prim = u_reduced_prim(draw->info.prim);
    const bool non_polygon = reduced_prim != MESA_PRIM_TRIANGLES;
 
    pan_pack(dcd, DRAW, cfg) {
@@ -1668,15 +1011,14 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
       cfg.cull_back_face =
          !non_polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
 
-      cfg.position = gs ? cmdbuf->state.gfx.gs.out_pos : draw->position;
+      cfg.position = draw->position;
       cfg.state = draw->fs.rsd;
       cfg.attributes = fs_desc_state->img_attrib_table;
       cfg.attribute_buffers =
          fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_IMG];
       cfg.viewport = draw->viewport;
       cfg.varyings = draw->fs.varyings;
-      cfg.varying_buffers =
-         cfg.varyings ? (gs ? draw->gs_varying_bufs : draw->varying_bufs) : 0;
+      cfg.varying_buffers = cfg.varyings ? draw->varying_bufs : 0;
       cfg.thread_storage = draw->tls;
 
       /* For all primitives but lines DRAW.flat_shading_vertex must
@@ -1687,15 +1029,7 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          cfg.flat_shading_vertex = true;
 
       /* In case of indirect draw, the descriptor will be patched at runtime */
-      if (gs) {
-         /* One instance. Both sizes are "padded" fields: 0 does not encode. */
-         cfg.offset_start = 0;
-         cfg.instance_size = 1;
-         cfg.instance_primitive_size =
-            cmdbuf->state.gfx.gs.out_prims_per_instance
-               ? cmdbuf->state.gfx.gs.out_prims_per_instance
-               : 1;
-      } else if (!is_indirect_draw(draw)) {
+      if (!is_indirect_draw(draw)) {
          cfg.offset_start = draw->info.vertex.raw_offset;
          cfg.instance_size =
             draw->info.instance.count > 1 ? draw->padded_vertex_count : 1;
@@ -1746,115 +1080,39 @@ set_provoking_vertex_mode(struct panvk_cmd_buffer *cmdbuf,
       state->render.first_provoking_vertex = U_TRISTATE_YES;
 }
 
-static void panvk_draw_fill_tiler_job(struct panvk_cmd_buffer *cmdbuf,
-                                      struct panvk_draw_data *draw,
-                                      struct pan_ptr ptr, uint64_t indices);
-
 static VkResult
 panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_draw_data *draw)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
-   struct pan_ptr ptr = {0};
+   struct pan_ptr ptr;
 
-   /* The FS descriptor copy job that runs is the one prepare_draw() builds
-    * when the FS tables change: panvk_cmd_draw() and
-    * panvk_cmd_draw_indirect() chain draw->jobs.frag_copy_desc before the
-    * per-layer prepare_draw_layer() calls that get here, so the copy job
-    * this built for every layer was never chained, only allocated, packed
-    * and reset on every resubmit. PANVK_V7_FS_COPY_ONCE=0 builds it again
-    * (old, without the uninitialized ptr on FS-less draws).
-    */
-   if (!to_panvk_device(cmdbuf->vk.base.device)->jm_opt.fs_copy_once) {
-      if (cmdbuf->state.gfx.fs.required) {
-         const struct panvk_shader_desc_info *fs_desc_info =
-            &cmdbuf->state.gfx.fs.shader->desc_info;
-         struct panvk_shader_desc_state *fs_desc_state =
-            &cmdbuf->state.gfx.fs.desc;
-         VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
-            cmdbuf, fs_desc_info, &cmdbuf->state.gfx.desc_state,
-            fs_desc_state, 0, &ptr);
-         if (result != VK_SUCCESS)
-            return result;
-      }
-
-      if (ptr.cpu)
-         util_dynarray_append(&batch->jobs, ptr.cpu);
-
-      draw->jobs.frag_copy_desc = ptr;
+   if (cmdbuf->state.gfx.fs.required) {
+      const struct panvk_shader_desc_info *fs_desc_info =
+         &cmdbuf->state.gfx.fs.shader->desc_info;
+      struct panvk_shader_desc_state *fs_desc_state =
+         &cmdbuf->state.gfx.fs.desc;
+      VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
+         cmdbuf, fs_desc_info, &cmdbuf->state.gfx.desc_state,
+         fs_desc_state, 0, &ptr);
+      if (result != VK_SUCCESS)
+         return result;
    }
 
-   /* Per-viewport tiler jobs (jm-v7 031): one array, the emulation patches
-    * each one's index count.
-    */
-   const uint32_t njobs = draw->gs_varying_bufs && draw->vp_split
-                             ? draw->vp_split
-                             : 1;
-   ptr = njobs > 1 ? panvk_cmd_alloc_desc_array(cmdbuf, njobs, TILER_JOB)
-                   : panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
-   if (!ptr.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (ptr.cpu)
+      util_dynarray_append(&batch->jobs, ptr.cpu);
+
+   draw->jobs.frag_copy_desc = ptr;
+
+   ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
    util_dynarray_append(&batch->jobs, ptr.cpu);
    draw->jobs.tiler = ptr;
-   draw->vp_split_mask = 0;
-   if (njobs > 1) {
-      struct pan_ptr vps = panvk_cmd_alloc_desc_array(cmdbuf, njobs, VIEWPORT);
-      if (!vps.gpu)
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      const uint64_t union_vp = draw->viewport;
-      for (uint32_t i = 0; i < njobs; i++) {
-         struct pan_ptr job = {
-            .cpu = (uint8_t *)ptr.cpu + i * pan_size(TILER_JOB),
-            .gpu = ptr.gpu + i * pan_size(TILER_JOB),
-         };
-         if (i)
-            util_dynarray_append(&batch->jobs, job.cpu);
-         struct mali_viewport_packed *vpd =
-            (struct mali_viewport_packed *)((uint8_t *)vps.cpu +
-                                            i * pan_size(VIEWPORT));
-         if (panvk_emit_viewport_i(cmdbuf, i, vpd))
-            draw->vp_split_mask |= BITFIELD_BIT(i);
-         draw->viewport = vps.gpu + i * pan_size(VIEWPORT);
-         panvk_draw_fill_tiler_job(
-            cmdbuf, draw, job,
-            cmdbuf->state.gfx.gs.out_index +
-               (uint64_t)(1 + i) * cmdbuf->state.gfx.gs.out_index_count * 4);
-      }
-      draw->viewport = union_vp;
-      return VK_SUCCESS;
-   }
 
-   panvk_draw_fill_tiler_job(cmdbuf, draw, ptr, 0);
-   return VK_SUCCESS;
-}
-
-/* The tiler job of a draw at job; indices, when not 0, replaces the
- * emulation's index list (a per-viewport copy).
- */
-static void
-panvk_draw_fill_tiler_job(struct panvk_cmd_buffer *cmdbuf,
-                          struct panvk_draw_data *draw, struct pan_ptr ptr,
-                          uint64_t indices)
-{
-   if (draw->gs_varying_bufs) {
-      /* The tiler iterates the geometry shader's output. */
-      pan_pack_work_groups_compute(
-         pan_section_ptr(ptr.cpu, TILER_JOB, INVOCATION), 1,
-         cmdbuf->state.gfx.gs.out_vertex_count, 1, 1, 1, 1, true, false);
-   } else {
-      memcpy(pan_section_ptr(ptr.cpu, TILER_JOB, INVOCATION),
-             &draw->invocation, pan_size(INVOCATION));
-   }
+   memcpy(pan_section_ptr(ptr.cpu, TILER_JOB, INVOCATION), &draw->invocation,
+          pan_size(INVOCATION));
 
    panvk_emit_tiler_primitive(cmdbuf, draw,
                               pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE));
-   if (indices) {
-      /* PRIMITIVE.Indices (words 4-5, Bifrost): the per-viewport copy. */
-      uint32_t *prim =
-         (uint32_t *)pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE);
-      prim[4] = (uint32_t)indices;
-      prim[5] = (uint32_t)(indices >> 32);
-   }
 
    panvk_emit_tiler_primitive_size(
       cmdbuf, draw, pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE_SIZE));
@@ -1869,6 +1127,8 @@ panvk_draw_fill_tiler_job(struct panvk_cmd_buffer *cmdbuf,
 
    pan_section_pack(ptr.cpu, TILER_JOB, PADDING, padding)
       ;
+
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -1967,65 +1227,22 @@ panvk_cmd_prepare_draw_link_shaders(struct panvk_cmd_buffer *cmd)
 {
    struct panvk_cmd_graphics_state *gfx = &cmd->state.gfx;
 
-   if (!gfx_state_dirty(cmd, VS) && !gfx_state_dirty(cmd, FS) &&
-       !gfx_state_dirty(cmd, GS))
+   if (!gfx_state_dirty(cmd, VS) && !gfx_state_dirty(cmd, FS))
       return VK_SUCCESS;
 
    const struct panvk_shader_variant *vs =
       panvk_shader_hw_variant(cmd->state.gfx.vs.shader);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmd));
-   const struct panvk_shader_variant *gs =
-      cmd->state.gfx.gs.emu ? panvk_shader_only_variant(cmd->state.gfx.gs.emu)
-                            : NULL;
-
-   /* The vertex shader of a tessellated draw feeds the tess control job:
-    * every generic slot is kept, as for a geometry shader, and nothing is
-    * rasterized.
-    */
-   if (gfx->tess.phase == PANVK_TESS_PHASE_VS_TCS) {
-      gs = panvk_shader_only_variant(gfx->tcs.shader);
-      fs = NULL;
-   }
 
    VkResult result =
-      panvk_per_arch(link_shaders)(&cmd->desc_pool, vs, gs, fs, &gfx->link);
+      panvk_per_arch(link_shaders)(&cmd->desc_pool, vs, fs, &gfx->link);
    if (result != VK_SUCCESS) {
       vk_command_buffer_set_error(&cmd->vk, result);
       return result;
    }
 
    return VK_SUCCESS;
-}
-
-/* fillModeNonSolid (jm-v7 018): a triangle topology drawn in line or point
- * polygon mode without a geometry shader.
- */
-static bool
-v7_polygon_mode_draw(const struct panvk_cmd_buffer *cmdbuf, enum mesa_prim prim)
-{
-   const VkPolygonMode mode =
-      cmdbuf->vk.dynamic_graphics_state.rs.polygon_mode;
-   const int cls = panvk_xfb_gs_class(prim);
-
-   return (mode == VK_POLYGON_MODE_LINE || mode == VK_POLYGON_MODE_POINT) &&
-          (cls == PANVK_XFB_GS_TRIANGLES || cls == PANVK_XFB_GS_TRIANGLES_ADJ) &&
-          !cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable;
-}
-
-/* Job indices a draw may use (the JM job index is 16 bits). Per layer, the
- * worst case is a GS + xfb draw split per viewport: descriptor copy, vertex,
- * restart list, GS, the xfb scan/copy jobs (up to 8) and one tiler job per
- * viewport (16), about 27; plus per-draw jobs outside the layer loop
- * (indirect helper, index min/max, vertex store dedup, pipeline statistics).
- */
-#define PANVK_DRAW_JOBS_PER_LAYER 32
-#define PANVK_DRAW_JOBS_FIXED     16
-
-static uint32_t
-panvk_draw_jobs(uint32_t layers)
-{
-   return PANVK_DRAW_JOBS_FIXED + PANVK_DRAW_JOBS_PER_LAYER * MAX2(layers, 1);
 }
 
 static VkResult
@@ -2047,74 +1264,13 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
     * pilot shader dealing with descriptor copies, and we need one
     * <vertex,tiler> pair per draw.
     */
-   /* The tess eval draw of panvk_tess_draw() must stay in the chain of its
-    * tessellator jobs: panvk_tess_draw_jobs() reserved its jobs already.
-    */
-   if (draw->tess_phase != PANVK_TESS_PHASE_TES &&
-       batch->vtc_jc.job_index +
-             panvk_draw_jobs(cmdbuf->state.gfx.render.layer_count) >=
-          UINT16_MAX) {
+   if (batch->vtc_jc.job_index + (4 * cmdbuf->state.gfx.render.layer_count) >=
+       UINT16_MAX) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
 
-   /* variableMultisampleRate (jm-v7 042): an attachment-less pass takes the
-    * sample count of its draws. The FBD and tiler context of a batch have
-    * one, so a draw with another count closes the batch (its fragment job
-    * keeps the old count) and the new batch is laid out with the new
-    * count. Same as v9_attachmentless_samples(). */
-   if (!rs->rasterizer_discard_enable &&
-       !cmdbuf->state.gfx.render.bound_attachments && batch->fb.desc.gpu &&
-       MAX2(cmdbuf->vk.dynamic_graphics_state.ms.rasterization_samples, 1) !=
-          cmdbuf->state.gfx.render.fb.nr_samples) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
-      /* cmd_select_tile_size() picks the tile size for the new count. */
-      cmdbuf->state.gfx.render.fb.layout.sample_count = 0;
-   }
-
-   /* The geometry emulation runs the bound geometry shader, or for a vertex
-    * shader compiled to feed it (transform feedback, or a shader object
-    * linked to a geometry shader that is not bound) the passthrough
-    * matching this draw's topology. Switching between them relinks.
-    */
-   const struct panvk_shader *emu = cmdbuf->state.gfx.gs.shader;
-   if (draw->tess_phase == PANVK_TESS_PHASE_VS_TCS) {
-      /* The geometry shader runs after the tess eval shader. */
-      emu = NULL;
-   } else if (!emu && vs->gs.vs_clip_space) {
-      emu = panvk_per_arch(passthrough_gs)(
-         to_panvk_device(cmdbuf->vk.base.device), cmdbuf->state.gfx.vs.shader,
-         draw->info.prim);
-      /* The vertex shader writes clip space: without the emulation there is
-       * nothing the tiler could draw.
-       */
-      if (!emu) {
-         vk_command_buffer_set_error(&cmdbuf->vk,
-                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      }
-   } else if (!emu && v7_polygon_mode_draw(cmdbuf, draw->info.prim)) {
-      /* fillModeNonSolid (jm-v7 018): the tiler has no polygon mode, so
-       * the triangles go through a passthrough that emits their edges or
-       * vertices (and culls faces itself).
-       */
-      emu = panvk_per_arch(polygon_gs)(
-         to_panvk_device(cmdbuf->vk.base.device), cmdbuf->state.gfx.vs.shader,
-         draw->info.prim, cmdbuf->vk.dynamic_graphics_state.rs.polygon_mode);
-      if (!emu) {
-         vk_command_buffer_set_error(&cmdbuf->vk,
-                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      }
-   }
-   if (emu != cmdbuf->state.gfx.gs.emu) {
-      cmdbuf->state.gfx.gs.emu = emu;
-      gfx_state_set_dirty(cmdbuf, GS);
-   }
-
-   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, VS) ||
-       gfx_state_dirty(cmdbuf, GS)) {
+   if (fs_user_dirty(cmdbuf)) {
       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
       if (result != VK_SUCCESS)
          return result;
@@ -2175,23 +1331,6 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    uint32_t used_set_mask =
       vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
 
-   /* jm-v7 097: with an exact changed-set mask, a stage's tables, dynamic
-    * buffers and copy job are only rebuilt when one of its sets changed (or
-    * the stage itself did).
-    */
-   const bool desc_dirty = gfx_state_dirty(cmdbuf, DESC_STATE);
-   const uint32_t dirty_sets =
-      !desc_dirty                              ? 0
-      : cmdbuf->state.gfx.v7_dirty_sets_valid ? cmdbuf->state.gfx.v7_dirty_sets
-                                               : ~0u;
-   cmdbuf->state.gfx.v7_dirty_sets = 0;
-   cmdbuf->state.gfx.v7_dirty_sets_valid = false;
-   const bool vs_desc_dirty = (dirty_sets & vs_desc_info->used_set_mask) ||
-                              gfx_state_dirty(cmdbuf, VS);
-   const bool fs_desc_dirty =
-      (fs ? (dirty_sets & fs_desc_info->used_set_mask) != 0 : desc_dirty) ||
-      gfx_state_dirty(cmdbuf, FS);
-
    if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS) ||
        gfx_state_dirty(cmdbuf, FS)) {
       result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
@@ -2200,7 +1339,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          return result;
    }
 
-   if (vs_desc_dirty) {
+   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
          cmdbuf, desc_state, vs_desc_info, false, vs_desc_state);
       if (result != VK_SUCCESS)
@@ -2217,22 +1356,13 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
     */
    panvk_draw_prepare_attributes(cmdbuf, draw);
 
-   /* jm-v7 090: the VS storage-image attributes live in the attribute
-    * table, which panvk_draw_prepare_vs_attribs() allocates anew for every
-    * draw. The copy job is what fills them, so it must run for every draw
-    * of a VS with storage images, not only when the descriptors are dirty;
-    * otherwise the second draw reads an unwritten table.
-    */
-   const bool vs_has_imgs =
-      vs_desc_info->others.count[PANVK_BIFROST_DESC_TABLE_IMG] != 0;
-
-   if (vs_desc_dirty || vs_has_imgs) {
+   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
       result = panvk_draw_prepare_vs_copy_desc_job(cmdbuf, draw);
       if (result != VK_SUCCESS)
          return result;
    }
 
-   if (fs_desc_dirty) {
+   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, FS)) {
       if (fs == NULL) {
          /* No need to setup the FS desc tables if the FS is not executed. */
          memset(fs_desc_state, 0, sizeof(*fs_desc_state));
@@ -2286,46 +1416,24 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
       panvk_shader_only_variant(get_fs(cmdbuf));
    VkResult result;
 
-   /* Before the varyings: transform feedback captures on layer 0 only. */
-   draw->info.layer_id = layer;
    result = panvk_draw_prepare_varyings(cmdbuf, draw);
    if (result != VK_SUCCESS)
       return result;
 
-   /* jm-v7 097: push uniforms are uploaded only when dirty (sysvals,
-    * push constants, a shader change, a layer change), as on CSF. The layer
-    * id is set for every layer, 0 included: it is read by the FS and by a
-    * multiview VS (gl_ViewIndex). Indirect draws keep a fresh VS block per
-    * layer (the helper patches it on the GPU) and leave VS_PUSH_UNIFORMS
-    * dirty for the next draw. PANVK_V7_PUSH_CACHE=0 = upload both every
-    * layer (old).
-    */
-   const bool push_cache = panvk_v7_knob_push_cache();
-   if (!push_cache) {
-      if (draw->info.layer_id > 0) {
-         cmdbuf->state.gfx.sysvals.layer_id = draw->info.layer_id;
-         gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
-      }
-   } else if (cmdbuf->state.gfx.sysvals.layer_id != draw->info.layer_id) {
+   draw->info.layer_id = layer;
+   if (draw->info.layer_id > 0) {
       cmdbuf->state.gfx.sysvals.layer_id = draw->info.layer_id;
       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
    }
 
-   if (!push_cache || !cmdbuf->state.gfx.vs.push_uniforms ||
-       gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS) ||
-       gfx_state_dirty(cmdbuf, VS)) {
-      struct pan_ptr vs_push_uniforms;
-      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
-         cmdbuf, vs, &vs_push_uniforms, 1);
-      if (result != VK_SUCCESS)
-         return result;
-      cmdbuf->state.gfx.vs.push_uniforms = vs_push_uniforms.gpu;
-   }
+   struct pan_ptr vs_push_uniforms;
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+      cmdbuf, vs, &vs_push_uniforms, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   cmdbuf->state.gfx.vs.push_uniforms = vs_push_uniforms.gpu;
 
-   if (fs && (!push_cache || !cmdbuf->state.gfx.fs.push_uniforms ||
-              gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS) ||
-              gfx_state_dirty(cmdbuf, FS))) {
+   if (fs) {
       struct pan_ptr fs_push_uniforms;
       result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
          cmdbuf, fs, &fs_push_uniforms, 1);
@@ -2347,26 +1455,10 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
       if (result != VK_SUCCESS)
          return result;
 
-      /* A vertex shader that writes no gl_Position leaves the position
-       * buffer undefined: rasterize nothing rather than garbage.
-       */
-      /* Same for a geometry shader without gl_Position (jm-v7 025): its
-       * position buffer is not even allocated.
-       */
-      const bool writes_pos =
-         draw->gs_varying_bufs
-            ? cmdbuf->state.gfx.gs.out_index_count != 0 &&
-                 cmdbuf->state.gfx.gs.out_pos != 0 &&
-                 (panvk_shader_only_variant(cmdbuf->state.gfx.gs.emu)
-                     ->gs.outputs_written &
-                  VARYING_BIT_POS)
-            : pan_varying_layout_find_slot(&vs->info.varyings.formats,
-                                           VARYING_SLOT_POS) != NULL;
       bool needs_tiling =
-         writes_pos && draw->tess_phase != PANVK_TESS_PHASE_VS_TCS &&
-         (!cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable ||
-          cmdbuf->state.gfx.occlusion_query.mode !=
-             MALI_OCCLUSION_MODE_DISABLED);
+         !cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable ||
+         cmdbuf->state.gfx.occlusion_query.mode !=
+            MALI_OCCLUSION_MODE_DISABLED;
 
       if (needs_tiling) {
          result = panvk_draw_prepare_tiler_job(cmdbuf, draw);
@@ -2378,808 +1470,20 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 
-/*
- * The descriptors of a shader the emulation runs as a compute job. It was
- * compiled as a compute shader, so it reads the bound graphics sets the way
- * a compute shader reads its own: tables filled by a copy job, and set
- * addresses in its compute sysvals. *copy_job is 0 when there is nothing to
- * copy. Returns false when an allocation fails.
- */
-static bool
-emu_prepare_descs(struct panvk_cmd_buffer *cmdbuf,
-                  const struct panvk_shader *shader,
-                  struct panvk_compute_sysvals *sysvals,
-                  struct panvk_shader_desc_state *ds, unsigned *copy_job)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-   const struct panvk_shader_desc_info *info = &shader->desc_info;
-
-   *ds = (struct panvk_shader_desc_state){0};
-   *copy_job = 0;
-
-   if (panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                              info->used_set_mask) !=
-          VK_SUCCESS ||
-       panvk_per_arch(cmd_prepare_shader_desc_tables)(cmdbuf, desc_state, info,
-                                                      true, ds) != VK_SUCCESS ||
-       panvk_per_arch(cmd_prepare_dyn_ssbos)(cmdbuf, desc_state, info, ds) !=
-          VK_SUCCESS)
-      return false;
-
-   u_foreach_bit(i, info->used_set_mask) {
-      if (i < MAX_SETS && desc_state->sets[i])
-         sysvals->desc.sets[i] = desc_state->sets[i]->descs.dev;
-   }
-   {
-      const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-      uint64_t base = panvk_desc_direct_base(dev);
-
-      u_foreach_bit(i, info->used_set_mask & BITFIELD_MASK(MAX_SETS)) {
-         const struct panvk_descriptor_set *set = desc_state->sets[i];
-
-         sysvals->desc.direct_idx[i] =
-            set ? panvk_desc_direct_idx(base, set->descs.dev) : 0;
-      }
-      sysvals->desc.dummy_sampler_idx =
-         panvk_desc_direct_idx(base, dev->null_descs.dummy_sampler_addr);
-      sysvals->desc.zero_addr = dev->null_descs.zero_addr;
-   }
-   sysvals->desc.sets[PANVK_DESC_TABLE_CS_DYN_SSBOS] = ds->dyn_ssbos;
-
-   struct pan_ptr job;
-   if (panvk_per_arch(meta_get_copy_desc_job)(cmdbuf, info, desc_state, ds, 0,
-                                              &job) != VK_SUCCESS)
-      return false;
-   if (job.cpu) {
-      util_dynarray_append(&batch->jobs, job.cpu);
-      *copy_job = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false,
-                                 false, 0, 0, &job, false);
-   }
-   return true;
-}
-
-/* PANVK_GS_CULL_* of the polygon-mode passthrough (jm-v7 018). */
-static uint32_t
-v7_polygon_cull(const struct panvk_cmd_buffer *cmdbuf)
-{
-   const struct vk_rasterization_state *rs =
-      &cmdbuf->vk.dynamic_graphics_state.rs;
-   uint32_t cull = 0;
-
-   if (rs->cull_mode & VK_CULL_MODE_FRONT_BIT)
-      cull |= PANVK_GS_CULL_FRONT;
-   if (rs->cull_mode & VK_CULL_MODE_BACK_BIT)
-      cull |= PANVK_GS_CULL_BACK;
-   if (rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE)
-      cull |= PANVK_GS_FRONT_CCW;
-   return cull;
-}
-
-/*
- * The geometry shader as a compute job between the vertex job (dep_job_id)
- * and the tiler job. Returns the job the tiler waits on, 0 on failure.
- */
-static unsigned
-emit_gs_job(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
-            unsigned dep_job_id)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   const struct panvk_shader *gs_shader = cmdbuf->state.gfx.gs.emu;
-   const struct panvk_shader_variant *gs = panvk_shader_only_variant(gs_shader);
-   const struct panvk_shader_link *link = &cmdbuf->state.gfx.link;
-   const struct panvk_graphics_sysvals *gfx_sysvals = &cmdbuf->state.gfx.sysvals;
-
-   if (!panvk_priv_mem_check_alloc(gs->rsd))
-      return 0;
-
-   const bool indirect = is_indirect_draw(draw);
-   const uint32_t in_prims = (uint32_t)gs_input_prims(draw, gs);
-   if (!in_prims)
-      return dep_job_id;
-
-   /* Primitive restart (jm-v7 030): the emulation assembles strips and fans
-    * by position, so a restart-free list of the draw's primitives is built
-    * first (panlib_v7_gs_restart_list()), and the emulation draws that list.
-    * Indexed draws always take the indirect path here.
-    */
-   uint64_t index_buf =
-      draw->info.index.index_size ? draw->info.index.buffer_dev_addr : 0;
-   uint32_t index_size = draw->info.index.index_size;
-   uint32_t topology = gs_topology(draw->info.prim);
-   uint64_t indirect_cmd = indirect ? draw->info.indirect.buffer_dev_addr : 0;
-   const uint32_t in_vpp = gs->gs.input_verts_per_prim;
-   if (index_size && draw->info.index.restart_enable &&
-       topology != PANVK_GS_TOPO_LIST && in_vpp && indirect_cmd) {
-      /* jm-v7 078: built once for all layers (the GS jobs of the later
-       * layers are barriers after it in the same chain), in the GPU-only
-       * pool: up to cap * in_vpp * 4 bytes (12-24 MB for a large indirect
-       * draw) used to come from the desc pool, per layer.
-       */
-      if (!draw->gs_restart_list) {
-         /* Primitives per instance never exceed the dispatched total. */
-         const uint32_t cap = in_prims;
-         struct pan_ptr list = gs_alloc(
-            cmdbuf, true, (uint64_t)cap * in_vpp * sizeof(uint32_t), 4);
-         struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(
-            cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-         if (!list.gpu || !cmd.gpu)
-            return 0;
-
-         struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-         /* A barrier: the command may come from earlier GPU work. */
-         panlib_v7_gs_restart_list(
-            &ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, list.gpu, cmd.gpu,
-            indirect_cmd, draw->info.index.buffer_dev_addr,
-            draw->info.index.buffer_size / index_size, index_size, topology,
-            in_vpp, cap);
-         draw->gs_restart_list = list.gpu;
-         draw->gs_restart_cmd = cmd.gpu;
-      }
-
-      index_buf = draw->gs_restart_list;
-      index_size = 4;
-      topology = PANVK_GS_TOPO_LIST;
-      indirect_cmd = draw->gs_restart_cmd;
-   }
-
-   /* gl_ViewportIndex (jm-v7 017): each viewport's transform and scissor
-    * box. An index past viewportCount (undefined) uses the last viewport.
-    */
-   uint64_t viewports = 0;
-   if (gs->gs.writes_viewport) {
-      const struct vk_viewport_state *vps =
-         &cmdbuf->vk.dynamic_graphics_state.vp;
-      struct pan_ptr vp = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, PANVK_GS_MAX_VIEWPORTS * PANVK_GS_VIEWPORT_STRIDE, 4);
-      if (!vp.gpu)
-         return 0;
-      for (unsigned i = 0; i < PANVK_GS_MAX_VIEWPORTS; i++) {
-         float *e = (float *)((uint8_t *)vp.cpu + i * PANVK_GS_VIEWPORT_STRIDE);
-         const unsigned v = MIN2(i, MAX2(vps->viewport_count, 1) - 1);
-         if (v == 0) {
-            memcpy(e, &gfx_sysvals->viewport, 24);
-         } else {
-            const VkViewport *w = &vps->viewports[v];
-            float z_scale, z_offset;
-            panvk_viewport_z_coeffs(vps, &cmdbuf->vk.dynamic_graphics_state.rs,
-                                    v, &z_scale, &z_offset);
-            e[0] = 0.5f * w->width;
-            e[1] = 0.5f * w->height;
-            e[2] = z_scale;
-            e[3] = 0.5f * w->width + w->x;
-            e[4] = 0.5f * w->height + w->y;
-            e[5] = z_offset;
-         }
-         int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-         if (vps->viewport_count)
-            panvk_viewport_scissor_box(vps, v, &x0, &y0, &x1, &y1);
-         e[6] = x0;
-         e[7] = y0;
-         e[8] = MAX2(x1, x0);
-         e[9] = MAX2(y1, y0);
-      }
-      viewports = vp.gpu;
-   }
-
-   /* Pipeline statistics of the app's geometry shader (not of the xfb
-    * passthrough), counted by the emulation itself (jm-v7 016). Layered
-    * draws repeat per layer: count layer 0, every view with multiview.
-    */
-   uint64_t pstats = 0;
-   const struct panvk_pstats_query_state *pq = &cmdbuf->state.gfx.pstats_query;
-   if (pq->report && cmdbuf->state.gfx.gs.shader && !cmdbuf->state.gfx.vk_meta &&
-       (cmdbuf->state.gfx.render.view_mask || draw->info.layer_id == 0)) {
-#define PSTAT(name) VK_QUERY_PIPELINE_STATISTIC_##name##_BIT
-      const uint64_t addrs[4] = {
-         panvk_pstats_counter_addr(pq, PSTAT(GEOMETRY_SHADER_INVOCATIONS), true),
-         panvk_pstats_counter_addr(pq, PSTAT(GEOMETRY_SHADER_PRIMITIVES), true),
-         panvk_pstats_counter_addr(pq, PSTAT(CLIPPING_INVOCATIONS), true),
-         panvk_pstats_counter_addr(pq, PSTAT(CLIPPING_PRIMITIVES), true),
-      };
-#undef PSTAT
-      if (addrs[0] || addrs[1] || addrs[2] || addrs[3]) {
-         struct pan_ptr tbl =
-            panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(addrs), 8);
-         if (!tbl.gpu)
-            return 0;
-         memcpy(tbl.cpu, addrs, sizeof(addrs));
-         pstats = tbl.gpu;
-      }
-   }
-
-   /* One invocation per (input primitive, gl_InvocationID) pair. */
-   const uint32_t wg =
-      DIV_ROUND_UP(in_prims * gs->gs.invocations, PANVK_GS_WORKGROUP_SIZE);
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
-
-   struct panvk_compute_sysvals sysvals = {0};
-   sysvals.num_work_groups.x = wg;
-   sysvals.num_work_groups.y = 1;
-   sysvals.num_work_groups.z = 1;
-   sysvals.local_group_size.x = PANVK_GS_WORKGROUP_SIZE;
-   sysvals.local_group_size.y = 1;
-   sysvals.local_group_size.z = 1;
-   sysvals.gs = (struct panvk_gs_push){
-      .in_pos = draw->position,
-      .in_general = cmdbuf->state.gfx.gs.in_general,
-      .out_pos = cmdbuf->state.gfx.gs.out_pos,
-      .out_general = cmdbuf->state.gfx.gs.out_general,
-      .out_index = cmdbuf->state.gfx.gs.out_index,
-      .in_offsets = cmdbuf->state.gfx.gs.in_offsets,
-      .out_offsets = cmdbuf->state.gfx.gs.out_offsets,
-      .in_general_stride = link->buf_strides[PANVK_VARY_BUF_GENERAL],
-      .out_general_stride = link->gs_out_stride,
-      .num_input_prims = in_prims,
-      /* Indexed draws always take the indirect path here: index_buf is the
-       * buffer base, the command supplies firstIndex.
-       */
-      .index_buf = index_buf,
-      .index_size = index_size,
-      .topology = topology,
-      .prims_per_instance =
-         indirect ? 0
-                  : gs_prims_per_instance(draw->info.prim,
-                                          draw->info.vertex.count, gs),
-      .instance_stride =
-         !indirect && draw->info.instance.count > 1
-            ? draw->padded_vertex_count
-            : 0,
-      .indirect_cmd = indirect_cmd,
-      .in_pos_desc = indirect ? draw->varying_bufs +
-                                   PANVK_VARY_BUF_POSITION *
-                                      pan_size(ATTRIBUTE_BUFFER)
-                              : 0,
-      .in_general_desc = indirect ? draw->varying_bufs +
-                                       PANVK_VARY_BUF_GENERAL *
-                                          pan_size(ATTRIBUTE_BUFFER)
-                                  : 0,
-      .vertex_dcd = indirect ? draw->jobs.vertex.gpu +
-                                  pan_section_offset(COMPUTE_JOB, DRAW)
-                             : 0,
-      .index_min = draw->index_min_addr,
-      /* An indirect draw's real index count is only known on the GPU. */
-      .tiler_index_count =
-         indirect && draw->jobs.tiler.gpu
-            ? draw->jobs.tiler.gpu + pan_section_offset(TILER_JOB, PRIMITIVE) +
-                 12
-            : 0,
-      .xfb_counts = cmdbuf->state.gfx.gs.xfb_counts,
-      .xfb_staging = cmdbuf->state.gfx.gs.xfb_staging,
-      .xfb_stream_index = cmdbuf->state.gfx.gs.xfb_stream_index,
-      .xfb_stream_slots = cmdbuf->state.gfx.gs.xfb_stream_slots,
-      .xfb_stream_idx = cmdbuf->state.gfx.gs.xfb_stream_idx,
-      .xfb_invocations = cmdbuf->state.gfx.gs.xfb_invocations,
-      .in_screen_space = !vs->gs.vs_clip_space,
-      .pstats = pstats,
-      .polygon_cull = gs->gs.polygon ? v7_polygon_cull(cmdbuf) : 0,
-      .viewports = viewports,
-      .out_viewport = draw->gs_out_viewport,
-      .vp_split = draw->vp_split,
-      .index_region = cmdbuf->state.gfx.gs.out_index_count,
-      .tiler_job_stride = pan_size(TILER_JOB),
-      .in_psiz = cmdbuf->state.gfx.gs.in_psiz,
-      .in_psiz_desc = indirect && cmdbuf->state.gfx.gs.in_psiz
-                         ? draw->varying_bufs +
-                              PANVK_VARY_BUF_PSIZ * pan_size(ATTRIBUTE_BUFFER)
-                         : 0,
-      .in_psiz_stride = link->buf_strides[PANVK_VARY_BUF_PSIZ],
-      .out_psiz = cmdbuf->state.gfx.gs.out_psiz,
-      /* gl_PrimitiveIDIn of a tess-fed GS is the patch ID (jm-v7 049). */
-      .tess_params = draw->tess_phase == PANVK_TESS_PHASE_TES
-                        ? cmdbuf->state.gfx.sysvals.tess_params
-                        : 0,
-      .viewport_scale = {gfx_sysvals->viewport.scale.x,
-                         gfx_sysvals->viewport.scale.y,
-                         gfx_sysvals->viewport.scale.z},
-      .viewport_offset = {gfx_sysvals->viewport.offset.x,
-                          gfx_sysvals->viewport.offset.y,
-                          gfx_sysvals->viewport.offset.z},
-   };
-
-   struct panvk_shader_desc_state ds;
-   unsigned copy_job;
-   if (!emu_prepare_descs(cmdbuf, gs_shader, &sysvals, &ds, &copy_job))
-      return 0;
-
-   struct pan_ptr push_uniforms;
-   if (panvk_per_arch(cmd_prepare_gs_push_uniforms)(
-          cmdbuf, gs, &sysvals, &push_uniforms) != VK_SUCCESS)
-      return 0;
-
-   struct pan_compute_dim dim = {wg, 1, 1};
-   uint64_t tls =
-      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, gs, &dim, false);
-   if (!tls)
-      return 0;
-
-   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
-   if (!job.gpu)
-      return 0;
-
-   pan_pack_work_groups_compute(
-      pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), wg, 1, 1,
-      PANVK_GS_WORKGROUP_SIZE, 1, 1, false, false);
-
-   pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
-      cfg.job_task_split = util_logbase2_ceil(PANVK_GS_WORKGROUP_SIZE + 1) + 2;
-   }
-
-   pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
-      cfg.state = panvk_priv_mem_dev_addr(gs->rsd);
-      cfg.attributes = ds.img_attrib_table;
-      cfg.attribute_buffers = ds.tables[PANVK_BIFROST_DESC_TABLE_IMG];
-      cfg.uniform_buffers = ds.tables[PANVK_BIFROST_DESC_TABLE_UBO];
-      cfg.textures = ds.tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
-      cfg.samplers = ds.tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
-      cfg.push_uniforms = push_uniforms.gpu;
-      cfg.thread_storage = tls;
-   }
-
-   util_dynarray_append(&batch->jobs, job.cpu);
-
-   /* barrier: the vertex job's varying writes must be visible to this one.
-    * suppress_prefetch: the tiler descriptor after it may be patched here.
-    */
-   return pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, true,
-                         dep_job_id, copy_job, &job, false);
-}
-
-/*
- * Transform feedback for a draw whose geometry shader emulation just ran
- * (dep_job_id). panlib_xfb_scan puts the primitives in draw order and fits
- * them into the buffers, panlib_xfb_copy moves the records. The capture
- * jobs of a batch are chained through xfb.last_job, and each draw reads the
- * write offsets the previous one left in its own slot.
- */
-static void
-emit_xfb_jobs(struct panvk_cmd_buffer *cmdbuf, unsigned dep_job_id)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   const struct panvk_shader_variant *gs =
-      panvk_shader_only_variant(cmdbuf->state.gfx.gs.emu);
-   const uint32_t n = cmdbuf->state.gfx.gs.xfb_invocations;
-   const uint32_t k_dw = gs->gs.xfb_dwords;
-   const uint32_t idx_per_invocation =
-      gs->gs.max_output_prims * gs->gs.output_verts_per_prim;
-
-   /* One scan and copy per vertex stream, over the buffers that stream
-    * captures to (the others get stride 0, which both kernels skip).
-    */
-   u_foreach_bit(s, gs->gs.stream_mask) {
-      bool captures = false;
-      for (unsigned b = 0; b < 4; b++)
-         captures |= gs->gs.xfb_strides[b] && gs->gs.xfb_buffer_stream[b] == s;
-      /* A stream query still counts the primitives of a stream that
-       * captures nothing (jm-v7 016): scan only.
-       */
-      const uint64_t query =
-         cmdbuf->state.gfx.vk_meta ? 0 : cmdbuf->state.gfx.xfb.queries[s];
-      if (!captures && !query)
-         continue;
-
-      /* [draw block][16: offsets after this draw][k_dw: table]
-       * [n: first primitive per invocation]
-       */
-      struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(struct libpan_xfb_draw) + 16 + (k_dw + n) * 4,
-         16);
-      if (!mem.gpu)
-         return;
-
-      const uint64_t slot = mem.gpu + sizeof(struct libpan_xfb_draw);
-      const uint64_t table = slot + 16;
-      struct libpan_xfb_draw *d = mem.cpu;
-      *d = (struct libpan_xfb_draw){
-         .offsets_in = cmdbuf->state.gfx.xfb.offsets,
-         .offsets_out = slot,
-         .counts = cmdbuf->state.gfx.gs.xfb_counts + (uint64_t)s * n * 4,
-         .first = table + k_dw * 4,
-         .indices = s ? cmdbuf->state.gfx.gs.xfb_stream_index +
-                           (uint64_t)(s - 1) *
-                              cmdbuf->state.gfx.gs.xfb_stream_idx * 4
-                      : cmdbuf->state.gfx.gs.out_index,
-         .staging = cmdbuf->state.gfx.gs.xfb_staging,
-         .table = table,
-         .invocations = n,
-         .idx_per_invocation = idx_per_invocation,
-         .vpp = gs->gs.output_verts_per_prim,
-         .record_dwords = k_dw,
-         .query = query,
-         .cond = cmdbuf->state.cond_render.enabled
-                    ? cmdbuf->state.cond_render.addr
-                    : 0,
-         .cond_inverted = cmdbuf->state.cond_render.inverted,
-      };
-      for (unsigned b = 0; b < 4; b++) {
-         d->buffer[b] = cmdbuf->state.gfx.xfb.buffers[b].addr;
-         d->size[b] = cmdbuf->state.gfx.xfb.buffers[b].size;
-         d->stride[b] =
-            gs->gs.xfb_buffer_stream[b] == s ? gs->gs.xfb_strides[b] : 0;
-      }
-      memcpy((uint8_t *)mem.cpu + sizeof(struct libpan_xfb_draw) + 16,
-             gs->gs.xfb_table, k_dw * 4);
-      cmdbuf->state.gfx.xfb.offsets = slot;
-
-      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-      const struct panlib_xfb_scan_args scan = {.d = mem.gpu};
-      panlib_xfb_scan_struct(
-         &precomp_ctx,
-         panlib_1d_with_jm_deps(1, dep_job_id, cmdbuf->state.gfx.xfb.last_job),
-         PANLIB_BARRIER_JM_BARRIER, scan);
-      const unsigned scanned = batch->vtc_jc.job_index;
-      /* Not NULLed by a failed predicate (jm-v7 074): it then passes the
-       * offsets through, else the next draw and the counters would read
-       * a slot nothing wrote.
-       */
-      if (cmdbuf->state.cond_render.enabled) {
-         if (cmdbuf->state.cond_render.keep_count <
-             ARRAY_SIZE(cmdbuf->state.cond_render.keep))
-            cmdbuf->state.cond_render
-               .keep[cmdbuf->state.cond_render.keep_count++] =
-               batch->vtc_jc.prev_job;
-         else
-            mesa_loge_once("panvk: too many xfb scans in a conditional draw");
-      }
-
-      if (captures) {
-         const struct panlib_xfb_copy_args copy = {.d = mem.gpu};
-         panlib_xfb_copy_struct(
-            &precomp_ctx,
-            panlib_1d_with_jm_deps(DIV_ROUND_UP(n, 64), scanned, 0),
-            PANLIB_BARRIER_JM_BARRIER, copy);
-      }
-      cmdbuf->state.gfx.xfb.last_job = batch->vtc_jc.job_index;
-   }
-}
-
-/*
- * Tessellation, after the vertex job of the API draw (dep_job_id):
- * panlib_v7_tess_setup() sizes the tess control job from the draw's command,
- * then the tess control shader runs as compute, one workgroup per patch and
- * instance, one invocation per output vertex. It reads the vertex shader's
- * varyings like the geometry emulation does (panvk_nir_lower_tcs_inputs()).
- * Returns the tess control job index, 0 on failure.
- */
-static unsigned
-emit_tess_tcs_job(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw,
-                  unsigned dep_job_id)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   const struct panvk_shader *tcs_shader = cmdbuf->state.gfx.tcs.shader;
-   const struct panvk_shader_variant *tcs =
-      panvk_shader_only_variant(tcs_shader);
-   const struct panvk_shader_variant *vs =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
-   const struct panvk_shader_link *link = &cmdbuf->state.gfx.link;
-   const struct panvk_graphics_sysvals *gfx_sysvals = &cmdbuf->state.gfx.sysvals;
-   const bool indirect = is_indirect_draw(draw);
-   const uint32_t local_size = MAX2(tcs->gs.tess.out_patch_size, 1);
-
-   if (!panvk_priv_mem_check_alloc(tcs->rsd))
-      return 0;
-
-   /* The vertex shader's generic layout, by slot. */
-   struct pan_ptr offs =
-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, VARYING_SLOT_MAX * 4, 4);
-   if (!offs.gpu)
-      return 0;
-   memcpy(offs.cpu, link->buf_offsets, VARYING_SLOT_MAX * 4);
-
-   /* The grid is written by panlib_v7_tess_setup(), the shader does not read
-    * the workgroup count.
-    */
-   struct panvk_compute_sysvals sysvals = {0};
-   sysvals.num_work_groups.x = 1;
-   sysvals.num_work_groups.y = 1;
-   sysvals.num_work_groups.z = 1;
-   sysvals.local_group_size.x = local_size;
-   sysvals.local_group_size.y = 1;
-   sysvals.local_group_size.z = 1;
-   sysvals.gs = (struct panvk_gs_push){
-      .in_pos = draw->position,
-      .in_general = cmdbuf->state.gfx.gs.in_general,
-      .in_offsets = offs.gpu,
-      .in_general_stride = link->buf_strides[PANVK_VARY_BUF_GENERAL],
-      /* Indexed draws always take the indirect path: index_buf is the
-       * buffer base, the command supplies firstIndex.
-       */
-      .index_buf = draw->info.index.index_size
-                      ? draw->info.index.buffer_dev_addr
-                      : 0,
-      .index_size = draw->info.index.index_size,
-      .topology = PANVK_GS_TOPO_LIST,
-      .instance_stride =
-         !indirect && draw->info.instance.count > 1
-            ? draw->padded_vertex_count
-            : 0,
-      .indirect_cmd = indirect ? draw->info.indirect.buffer_dev_addr : 0,
-      .in_pos_desc = indirect ? draw->varying_bufs +
-                                   PANVK_VARY_BUF_POSITION *
-                                      pan_size(ATTRIBUTE_BUFFER)
-                              : 0,
-      .in_general_desc = indirect ? draw->varying_bufs +
-                                       PANVK_VARY_BUF_GENERAL *
-                                          pan_size(ATTRIBUTE_BUFFER)
-                                  : 0,
-      .vertex_dcd = indirect ? draw->jobs.vertex.gpu +
-                                  pan_section_offset(COMPUTE_JOB, DRAW)
-                             : 0,
-      .index_min = draw->index_min_addr,
-      .in_psiz = cmdbuf->state.gfx.gs.in_psiz,
-      .in_psiz_desc = indirect && cmdbuf->state.gfx.gs.in_psiz
-                         ? draw->varying_bufs +
-                              PANVK_VARY_BUF_PSIZ * pan_size(ATTRIBUTE_BUFFER)
-                         : 0,
-      .in_psiz_stride = link->buf_strides[PANVK_VARY_BUF_PSIZ],
-      .in_screen_space = !vs->gs.vs_clip_space,
-      .viewport_scale = {gfx_sysvals->viewport.scale.x,
-                         gfx_sysvals->viewport.scale.y,
-                         gfx_sysvals->viewport.scale.z},
-      .viewport_offset = {gfx_sysvals->viewport.offset.x,
-                          gfx_sysvals->viewport.offset.y,
-                          gfx_sysvals->viewport.offset.z},
-      .tess_params =
-         cmdbuf->state.gfx.tess.td + offsetof(struct panlib_v7_tess, p),
-      .patch_size =
-         MAX2(cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points, 1),
-   };
-
-   struct panvk_shader_desc_state ds;
-   unsigned copy_job;
-   if (!emu_prepare_descs(cmdbuf, tcs_shader, &sysvals, &ds, &copy_job))
-      return 0;
-
-   struct pan_ptr push_uniforms;
-   if (panvk_per_arch(cmd_prepare_gs_push_uniforms)(
-          cmdbuf, tcs, &sysvals, &push_uniforms) != VK_SUCCESS)
-      return 0;
-
-   struct pan_compute_dim dim = {1, 1, 1};
-   uint64_t tls =
-      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, tcs, &dim, false);
-   if (!tls)
-      return 0;
-
-   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
-   if (!job.gpu)
-      return 0;
-
-   pan_pack_work_groups_compute(
-      pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), 1, 1, 1, local_size,
-      1, 1, false, false);
-
-   pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
-      cfg.job_task_split = util_logbase2_ceil(local_size + 1) + 2;
-   }
-
-   pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
-      cfg.state = panvk_priv_mem_dev_addr(tcs->rsd);
-      cfg.attributes = ds.img_attrib_table;
-      cfg.attribute_buffers = ds.tables[PANVK_BIFROST_DESC_TABLE_IMG];
-      cfg.uniform_buffers = ds.tables[PANVK_BIFROST_DESC_TABLE_UBO];
-      cfg.textures = ds.tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
-      cfg.samplers = ds.tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
-      cfg.push_uniforms = push_uniforms.gpu;
-      cfg.thread_storage = tls;
-   }
-
-   util_dynarray_append(&batch->jobs, job.cpu);
-
-   /* A barrier: the first write of this draw to the tess arena, after every
-    * earlier job of the chain (the previous tessellated draw is done with
-    * it). It patches the tess control job, which must not be prefetched.
-    */
-   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_v7_tess_setup(&precomp_ctx, panlib_1d(1),
-                        (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
-                                              PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
-                        cmdbuf->state.gfx.tess.td,
-                        cmdbuf->state.gfx.tess.src_draw, job.gpu);
-
-   return pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, true,
-                         dep_job_id, copy_job, &job, false);
-}
-
-static void panvk_tess_draw(struct panvk_cmd_buffer *cmdbuf,
-                            const struct panvk_draw_data *draw);
-
-/* Pipeline statistics of one draw (jm-v7 016), counted on the GPU by
- * panlib_v7_update_pstats_draw() from the draw's Vk[Indexed]DrawIndirect-
- * Command (written here for vkCmdDraw). The API draw counts the input
- * assembly, vertex shader and tess control patches; the tess eval draw of a
- * tessellated draw counts the tess eval invocations. Clipping is counted
- * here only without a geometry shader or tessellation: the geometry
- * emulation counts its own output (panvk_nir_lower_gs.c). vk_meta draws are
- * not counted.
- */
-/* The draw's tiler job, or its per-viewport tiler jobs (jm-v7 031, those
- * with a non-empty scissor box), after dep_job_id.
- */
-static void
-add_tiler_jobs(struct panvk_batch *batch, struct panvk_draw_data *draw,
-               unsigned dep_job_id, bool suppress_prefetch)
-{
-   if (!draw->gs_varying_bufs || !draw->vp_split) {
-      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false,
-                     suppress_prefetch, dep_job_id, 0, &draw->jobs.tiler,
-                     false);
-      return;
-   }
-
-   u_foreach_bit(i, draw->vp_split_mask) {
-      struct pan_ptr job = {
-         .cpu = (uint8_t *)draw->jobs.tiler.cpu + i * pan_size(TILER_JOB),
-         .gpu = draw->jobs.tiler.gpu + i * pan_size(TILER_JOB),
-      };
-      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false,
-                     suppress_prefetch, dep_job_id, 0, &job, false);
-   }
-}
-
-static void
-v7_count_draw_queries(struct panvk_cmd_buffer *cmdbuf,
-                      const struct panvk_draw_data *draw)
-{
-#define PSTAT(name) VK_QUERY_PIPELINE_STATISTIC_##name##_BIT
-   const struct panvk_pstats_query_state *q = &cmdbuf->state.gfx.pstats_query;
-
-   if (!q->report || cmdbuf->state.gfx.vk_meta ||
-       draw->tess_phase == PANVK_TESS_PHASE_VS_TCS)
-      return;
-
-   const bool tes = draw->tess_phase == PANVK_TESS_PHASE_TES;
-   const bool gs = cmdbuf->state.gfx.gs.shader != NULL;
-   const bool patches = draw->info.prim == MESA_PRIM_PATCHES;
-   /* IA vertices, IA primitives, VS invocations, clipping invocations,
-    * clipping primitives, TCS patches: see panlib_v7_update_pstats_draw.
-    */
-   uint32_t bits[6] = {0};
-   if (tes) {
-      bits[2] = PSTAT(TESSELLATION_EVALUATION_SHADER_INVOCATIONS);
-   } else {
-      bits[0] = PSTAT(INPUT_ASSEMBLY_VERTICES);
-      bits[1] = PSTAT(INPUT_ASSEMBLY_PRIMITIVES);
-      bits[2] = PSTAT(VERTEX_SHADER_INVOCATIONS);
-      if (patches)
-         bits[5] = PSTAT(TESSELLATION_CONTROL_SHADER_PATCHES);
-   }
-   if (!gs && !patches) {
-      bits[3] = PSTAT(CLIPPING_INVOCATIONS);
-      bits[4] = PSTAT(CLIPPING_PRIMITIVES);
-   }
-
-   uint32_t slots = 0;
-   bool any = false;
-   for (uint32_t i = 0; i < 6; i++) {
-      uint32_t slot = 0xf;
-      if (bits[i] && (q->mask & bits[i])) {
-         slot = util_bitcount(q->mask & (bits[i] - 1));
-         any = true;
-      }
-      slots |= slot << (i * 4);
-   }
-   if (!any)
-      return;
-
-   uint64_t cmd = draw->info.indirect.buffer_dev_addr;
-   if (!cmd) {
-      struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-      if (!ptr.gpu)
-         return;
-      *(VkDrawIndexedIndirectCommand *)ptr.cpu = (VkDrawIndexedIndirectCommand){
-         .indexCount = draw->info.vertex.count,
-         .instanceCount = draw->info.instance.count,
-      };
-      cmd = ptr.gpu;
-   }
-
-   const uint32_t index_size = tes ? 0 : draw->info.index.index_size;
-   const uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   /* A barrier: the command may come from earlier GPU work (indirect
-    * buffers, the tessellator, vkCmdDrawIndirectByteCountEXT).
-    */
-   panlib_v7_update_pstats_draw(
-      &ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-      q->report + util_bitcount(q->mask) * sizeof(uint64_t), slots, cmd,
-      index_size ? cmdbuf->state.gfx.ib.dev_addr : 0,
-      index_size ? cmdbuf->state.gfx.ib.size / index_size : 0, index_size,
-      index_size && draw->info.index.restart_enable ? 1 : 0, draw->info.prim,
-      view_mask ? util_bitcount(view_mask) : 1,
-      cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points);
-#undef PSTAT
-}
-
-#if PAN_ARCH < 9
-/*
- * jm-v7 076: pick the bound shaders' alternate compiles (panvk_shader::alt)
- * for this draw. The bound shader stays in the state as whichever compile was
- * last used; alt_parent leads back to the main one. A change marks the stage
- * dirty, as a bind would.
- */
-static void
-panvk_v7_select_alt_shaders(struct panvk_cmd_buffer *cmdbuf)
-{
-   const struct panvk_shader *fs = cmdbuf->state.gfx.fs.shader;
-   if (fs) {
-      const struct panvk_shader *main_fs = fs->alt_parent ? fs->alt_parent : fs;
-      if (main_fs->alt) {
-         /* The unlowered FS while the depth bounds test is off; same
-          * condition as db_on in panvk_draw_prepare_fs_rsd().
-          */
-         const bool db_on =
-            cmdbuf->vk.dynamic_graphics_state.ds.depth.bounds_test.enable &&
-            has_depth_att(cmdbuf);
-         const struct panvk_shader *want = db_on ? main_fs : main_fs->alt;
-         if (want != fs) {
-            cmdbuf->state.gfx.fs.shader = want;
-            gfx_state_set_dirty(cmdbuf, FS);
-            gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
-         }
-      }
-   }
-
-   /* jm-v7 077: the screen-space VS without xfb while transform feedback is
-    * inactive and no geometry shader is bound; the clip-space one (drawn
-    * through the capturing passthrough GS) otherwise.
-    */
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   if (vs && (vs->vk.stage == MESA_SHADER_VERTEX)) {
-      const struct panvk_shader *main_vs = vs->alt_parent ? vs->alt_parent : vs;
-      if (main_vs->alt) {
-         const bool plain =
-            !cmdbuf->state.gfx.xfb.active && !cmdbuf->state.gfx.gs.shader;
-         const struct panvk_shader *want = plain ? main_vs->alt : main_vs;
-         if (want != vs) {
-            cmdbuf->state.gfx.vs.shader = want;
-            gfx_state_set_dirty(cmdbuf, VS);
-            gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-         }
-      }
-   }
-}
-#endif
-
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
-#if PAN_ARCH < 9
-   if (!draw->tess_phase)
-      panvk_v7_select_alt_shaders(cmdbuf);
-#endif
    const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
    VkResult result;
 
-   /* If there's no vertex shader, we can skip the draw, unless a geometry
-    * shader runs after it (jm-v7 025): an empty vertex shader (no binary,
-    * no RSD) still feeds one that only reads gl_PrimitiveIDIn & co. The
-    * vertex job is then left out.
-    */
-   const bool vs_job = panvk_priv_mem_check_alloc(vs->rsd);
-   if (!vs_job && (!cmdbuf->state.gfx.gs.shader ||
-                   draw->info.prim == MESA_PRIM_PATCHES || draw->tess_phase))
+   /* If there's no vertex shader, we can skip the draw. */
+   if (!panvk_priv_mem_check_alloc(vs->rsd))
       return;
-
-   v7_count_draw_queries(cmdbuf, draw);
-
-   if (draw->info.prim == MESA_PRIM_PATCHES && !draw->tess_phase) {
-      panvk_tess_draw(cmdbuf, draw);
-      return;
-   }
 
    /* Needs to be done before get_fs() is called because it depends on
     * fs.required being initialized. */
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
-
-   /* Not indexed: every vertex of the range is referenced (jm-v7 046). */
-   if (cmdbuf->state.gfx.sysvals.vs_ref_bitmap) {
-      cmdbuf->state.gfx.sysvals.vs_ref_bitmap = 0;
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   }
 
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -3212,12 +1516,6 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
                                      ? util_bitcount(view_mask)
                                      : cmdbuf->state.gfx.render.layer_count;
 
-   /* The vertex shader of a tessellated draw runs once, the layers are the
-    * tess eval draw's.
-    */
-   if (draw->tess_phase == PANVK_TESS_PHASE_VS_TCS)
-      enabled_layer_count = 1;
-
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
       const uint32_t layer = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
       result = prepare_draw_layer(cmdbuf, draw, layer);
@@ -3225,37 +1523,17 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          return;
 
       if (vs->info.vs.idvs) {
-         /* Local dependency: pan_jc_add_job() replaces the global one of a
-          * tiling job with the previous tiler job. */
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX, false,
-                        false, copy_desc_job_id, 0, &draw->jobs.idvs, false);
+                        false, 0, copy_desc_job_id, &draw->jobs.idvs, false);
       } else {
          unsigned vjob_id =
-            vs_job ? pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX,
-                                    false, false, 0, copy_desc_job_id,
-                                    &draw->jobs.vertex, false)
-                   : copy_desc_job_id;
+            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, false,
+                           0, copy_desc_job_id, &draw->jobs.vertex, false);
 
-         /* Tessellation: the tess control job instead of a tiler job. The
-          * rest of the draw is recorded by panvk_tess_draw().
-          */
-         if (draw->tess_phase == PANVK_TESS_PHASE_VS_TCS) {
-            cmdbuf->state.gfx.tess.tcs_job =
-               emit_tess_tcs_job(cmdbuf, draw, vjob_id);
-            return;
+         if (draw->jobs.tiler.gpu != 0) {
+            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
+                           vjob_id, 0, &draw->jobs.tiler, false);
          }
-
-         /* Geometry shader emulation between the vertex and tiler jobs. */
-         if (draw->gs_varying_bufs) {
-            vjob_id = emit_gs_job(cmdbuf, draw, vjob_id);
-            if (!vjob_id)
-               return;
-            if (cmdbuf->state.gfx.gs.xfb_counts)
-               emit_xfb_jobs(cmdbuf, vjob_id);
-         }
-
-         if (draw->jobs.tiler.gpu != 0)
-            add_tiler_jobs(batch, draw, vjob_id, false);
       }
    }
 
@@ -3266,29 +1544,12 @@ static void
 panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
                         struct panvk_draw_data *draw)
 {
-#if PAN_ARCH < 9
-   if (!draw->tess_phase)
-      panvk_v7_select_alt_shaders(cmdbuf);
-#endif
    const struct panvk_shader_variant *vs = panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
    VkResult result;
 
-   /* If there's no vertex shader, we can skip the draw, unless a geometry
-    * shader runs after it (jm-v7 025): an empty vertex shader (no binary,
-    * no RSD) still feeds one that only reads gl_PrimitiveIDIn & co. The
-    * vertex job is then left out.
-    */
-   const bool vs_job = panvk_priv_mem_check_alloc(vs->rsd);
-   if (!vs_job && (!cmdbuf->state.gfx.gs.shader ||
-                   draw->info.prim == MESA_PRIM_PATCHES || draw->tess_phase))
+   /* If there's no vertex shader, we can skip the draw. */
+   if (!panvk_priv_mem_check_alloc(vs->rsd))
       return;
-
-   v7_count_draw_queries(cmdbuf, draw);
-
-   if (draw->info.prim == MESA_PRIM_PATCHES && !draw->tess_phase) {
-      panvk_tess_draw(cmdbuf, draw);
-      return;
-   }
 
    /* Needs to be done before get_fs() is called because it depends on
     * fs.required being initialized. */
@@ -3327,49 +1588,12 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
    uint64_t index_min_max_res_ptr = 0;
    uint32_t job_before_indirect_helper = copy_desc_job_id;
-
-   /* jm-v7 096: a direct indexed draw of at most PANVK_V7_MINMAX_FOLD_MAX
-    * indices searches its index range inside the indexed-indirect helper
-    * (one job instead of three). A vertex shader that writes memory keeps
-    * the separate search: its vs_ref clear/mark jobs need the range before
-    * the helper runs. PANVK_V7_MINMAX=nofold keeps the separate search,
-    * =0 also keeps the WRITE_VALUE init + atomics of every search (the
-    * pre-096 job layout, with the strided kernel).
-    */
-   static int minmax_mode = -1;
-   if (minmax_mode < 0) {
-      const char *e = getenv("PANVK_V7_MINMAX");
-      minmax_mode = !e ? 2 : !strcmp(e, "0") ? 0 : !strcmp(e, "nofold") ? 1 : 2;
-   }
-#define PANVK_V7_MINMAX_FOLD_MAX 4096
-   const bool fold_minmax = minmax_mode == 2 && draw->info.index.index_size &&
-                            draw->cpu_count &&
-                            draw->cpu_count <= PANVK_V7_MINMAX_FOLD_MAX &&
-                            !vs->info.writes_global;
-
    if (draw->info.index.index_size) {
-      struct pan_ptr res = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(struct libpan_draw_helper_index_min_max_result),
-         8);
-      index_min_max_res_ptr = res.gpu;
-      draw->index_min_addr =
-         index_min_max_res_ptr +
-         offsetof(struct libpan_draw_helper_index_min_max_result, min);
-   }
-
-   if (draw->info.index.index_size && !fold_minmax) {
-      /* Strided search: about 64 indices per lane, at most 64 workgroups
-       * (an indirect draw's count is only known on the GPU, so it is
-       * bounded by the index buffer).
-       */
-      const uint32_t index_count =
-         draw->cpu_count
-            ? draw->cpu_count
-            : draw->info.index.buffer_size / draw->info.index.index_size;
-      const uint32_t wg_count =
-         CLAMP(DIV_ROUND_UP(index_count, 64 * 64), 1, 64);
-      const bool single_wg = wg_count == 1 && minmax_mode != 0;
-
+      index_min_max_res_ptr =
+         panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc,
+            sizeof(struct libpan_draw_helper_index_min_max_result), 8)
+            .gpu;
       const struct panlib_draw_index_minmax_search_helper_args args = {
          .index_buffer_ptr = draw->info.index.buffer_dev_addr,
          .cmd = draw->info.indirect.buffer_dev_addr,
@@ -3379,91 +1603,39 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
          .max_ptr =
             index_min_max_res_ptr +
             offsetof(struct libpan_draw_helper_index_min_max_result, max),
-         .nthreads = wg_count * 64,
       };
 
-      unsigned search_dep = copy_desc_job_id;
-      if (!single_wg) {
-         struct libpan_draw_helper_index_min_max_result val = {
-            .min = ((uint64_t)1 << (draw->info.index.index_size * 8)) - 1,
-            .max = 0,
-         };
-         uint64_t *raw_val = (uint64_t *)&val;
+      struct libpan_draw_helper_index_min_max_result val = {
+         .min = ((uint64_t)1 << (draw->info.index.index_size * 8)) - 1,
+         .max = 0,
+      };
+      uint64_t *raw_val = (uint64_t *)&val;
 
-         struct pan_ptr write_job =
-            pan_pool_alloc_desc(&cmdbuf->desc_pool.base, WRITE_VALUE_JOB);
+      struct pan_ptr write_job =
+         pan_pool_alloc_desc(&cmdbuf->desc_pool.base, WRITE_VALUE_JOB);
 
-         pan_section_pack(write_job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
-            payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_64;
-            payload.address = index_min_max_res_ptr;
-            payload.immediate_value = *raw_val;
-         };
+      pan_section_pack(write_job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
+         payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_64;
+         payload.address = index_min_max_res_ptr;
+         payload.immediate_value = *raw_val;
+      };
 
-         search_dep =
-            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, false,
-                           false, 0, copy_desc_job_id, &write_job, false);
-         util_dynarray_append(&batch->jobs, write_job.cpu);
-      }
+      unsigned write_job_id =
+         pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, false, false,
+                        0, copy_desc_job_id, &write_job, false);
+      util_dynarray_append(&batch->jobs, write_job.cpu);
+
+      const uint32_t index_count =
+         draw->info.index.buffer_size / draw->info.index.index_size;
+      uint32_t wg_count = DIV_ROUND_UP(index_count, 65536);
+      assert(wg_count <= 65536);
 
       panlib_draw_index_minmax_search_helper_struct(
-         &precomp_ctx, panlib_1d_with_jm_deps(wg_count, 0, search_dep),
+         &precomp_ctx, panlib_1d_with_jm_deps(wg_count, 0, write_job_id),
          PANLIB_BARRIER_NONE, args, util_logbase2(draw->info.index.index_size),
-         draw->info.index.restart_enable, single_wg);
+         draw->info.index.restart_enable);
       job_before_indirect_helper = batch->vtc_jc.job_index;
    }
-
-   /* vertexPipelineStoresAndAtomics (jm-v7 046): the vertex job shades the
-    * whole [min, max] range, so a vertex shader that writes memory gets the
-    * bitmap of the referenced vertices (panvk_v7_lower_vs_ref_guard()).
-    * Ranges past the cap (1M vertices for 32-bit indices) shade every
-    * vertex of the range with its side effects.
-    */
-   uint64_t vs_ref_bitmap = 0;
-   if (draw->info.index.index_size && vs->info.writes_global) {
-      const uint32_t words = draw->info.index.index_size == 1   ? 8
-                             : draw->info.index.index_size == 2 ? 2048
-                                                                : 32768;
-      struct pan_ptr bitmap =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, (words + 1) * 4, 4);
-      vs_ref_bitmap = bitmap.gpu;
-      if (vs_ref_bitmap) {
-         const uint32_t index_count =
-            draw->info.index.buffer_size / draw->info.index.index_size;
-         /* jm-v7 080: explicit dependencies instead of two full barrier
-          * jobs that serialized the draw with all earlier ones: clear after
-          * the min/max search (it clears only that range), mark after the
-          * clear, and the indirect helper (so the vertex job) after the
-          * mark. 8-bit and 16-bit bitmaps (36 B, 8 KB) of a one-time
-          * command buffer are cleared on the CPU instead.
-          */
-         unsigned mark_dep = job_before_indirect_helper;
-         if (cmdbuf->one_time_submit && draw->info.index.index_size <= 2) {
-            memset(bitmap.cpu, 0, (words + 1) * 4);
-         } else {
-            panlib_v7_vs_ref_clear(
-               &precomp_ctx,
-               panlib_1d_with_jm_deps(DIV_ROUND_UP(words + 1, 64),
-                                      job_before_indirect_helper, 0),
-               PANLIB_BARRIER_NONE, vs_ref_bitmap, words,
-               index_min_max_res_ptr);
-            mark_dep = batch->vtc_jc.job_index;
-         }
-         panlib_v7_vs_ref_mark(
-            &precomp_ctx,
-            panlib_1d_with_jm_deps(DIV_ROUND_UP(index_count, 65536),
-                                   mark_dep, 0),
-            PANLIB_BARRIER_NONE, draw->info.index.buffer_dev_addr,
-            draw->info.indirect.buffer_dev_addr, index_min_max_res_ptr,
-            vs_ref_bitmap, words, util_logbase2(draw->info.index.index_size),
-            draw->info.index.restart_enable);
-         job_before_indirect_helper = batch->vtc_jc.job_index;
-      }
-   }
-   cmdbuf->state.gfx.sysvals.vs_ref_bitmap = vs_ref_bitmap;
-
-   /* The vertex shader of a tessellated draw runs once. */
-   if (draw->tess_phase == PANVK_TESS_PHASE_VS_TCS)
-      enabled_layer_count = 1;
 
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
       const uint32_t layer = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
@@ -3505,41 +1677,11 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
       enum panlib_barrier indirect_barrier =
          PANLIB_BARRIER_JM_SUPPRESS_PREFETCH;
-      struct panlib_precomp_grid indirect_grid = panlib_1d_with_jm_deps(
-         1, draw->indirect_dep_job, job_before_indirect_helper);
+      struct panlib_precomp_grid indirect_grid =
+         panlib_1d_with_jm_deps(1, 0, job_before_indirect_helper);
 
       if (draw->info.indirect.buffer_dev_addr != 0 &&
-          draw->info.index.index_size && fold_minmax) {
-         const struct panlib_draw_indexed_indirect_minmax_helper_args args = {
-            .cmd = draw->info.indirect.buffer_dev_addr,
-            .index_buffer_ptr = draw->info.index.buffer_dev_addr,
-            .index_min_max_res = index_min_max_res_ptr,
-            .index_size = draw->info.index.index_size,
-            .primitive_vertex_count =
-               mesa_vertices_per_prim(draw->info.prim),
-            .varying_bufs_descs = draw->varying_bufs,
-            .varying_bufs_info = draw->indirect_info.varying_bufs,
-            .attrib_bufs_descs = draw->vs.attribute_bufs,
-            .attrib_bufs_infos = draw->indirect_info.attrib_bufs,
-            .attrib_bufs_valid = attrib_bufs_valid,
-            .attribs_valid = attribs_valid,
-            .attribs_descs = draw->vs.attributes,
-            .attribs_infos = draw->indirect_info.attribs,
-            .first_vertex_sysval = first_vertex_sysval,
-            .first_instance_sysval = first_instance_sysval,
-            .raw_vertex_offset_sysval = raw_vertex_offset_sysval,
-            .idvs_job = vs->info.vs.idvs ? draw->jobs.idvs.gpu : 0,
-            .vertex_job = draw->jobs.vertex.gpu,
-            /* With a geometry shader the tiler draws what the emulation
-             * wrote, set up on the CPU.
-             */
-            .tiler_job = draw->gs_varying_bufs ? 0 : draw->jobs.tiler.gpu,
-            .primitive_restart = draw->info.index.restart_enable,
-         };
-         panlib_draw_indexed_indirect_minmax_helper_struct(
-            &precomp_ctx, indirect_grid, indirect_barrier, args);
-      } else if (draw->info.indirect.buffer_dev_addr != 0 &&
-                 draw->info.index.index_size) {
+          draw->info.index.index_size) {
          const struct panlib_draw_indexed_indirect_helper_args args = {
             .cmd = draw->info.indirect.buffer_dev_addr,
             .index_buffer_ptr = draw->info.index.buffer_dev_addr,
@@ -3560,10 +1702,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .raw_vertex_offset_sysval = raw_vertex_offset_sysval,
             .idvs_job = vs->info.vs.idvs ? draw->jobs.idvs.gpu : 0,
             .vertex_job = draw->jobs.vertex.gpu,
-            /* With a geometry shader the tiler draws what the emulation
-             * wrote, set up on the CPU.
-             */
-            .tiler_job = draw->gs_varying_bufs ? 0 : draw->jobs.tiler.gpu,
+            .tiler_job = draw->jobs.tiler.gpu,
          };
          panlib_draw_indexed_indirect_helper_struct(&precomp_ctx, indirect_grid,
                                                     indirect_barrier, args);
@@ -3585,7 +1724,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
             .raw_vertex_offset_sysval = raw_vertex_offset_sysval,
             .idvs_job = vs->info.vs.idvs ? draw->jobs.idvs.gpu : 0,
             .vertex_job = draw->jobs.vertex.gpu,
-            .tiler_job = draw->gs_varying_bufs ? 0 : draw->jobs.tiler.gpu,
+            .tiler_job = draw->jobs.tiler.gpu,
          };
          panlib_draw_indirect_helper_struct(&precomp_ctx, indirect_grid,
                                             indirect_barrier, args);
@@ -3597,41 +1736,17 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
       uint32_t prev_job = batch->vtc_jc.job_index;
 
       if (vs->info.vs.idvs) {
-         /* Local dependency, as in the direct path: the helper patches
-          * this job, which must not start before it. */
          pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_INDEXED_VERTEX, false,
-                        false, prev_job, 0, &draw->jobs.idvs, false);
+                        false, 0, prev_job, &draw->jobs.idvs, false);
       } else {
          unsigned vjob_id =
-            vs_job ? pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX,
-                                    false, true, 0, prev_job,
-                                    &draw->jobs.vertex, false)
-                   : prev_job;
+            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, true, 0,
+                           prev_job, &draw->jobs.vertex, false);
 
-         /* Tessellation: the tess control job instead of a tiler job, the
-          * rest of the draw is recorded by panvk_tess_draw(). No batch split
-          * and no dirty state reset in between.
-          */
-         if (draw->tess_phase == PANVK_TESS_PHASE_VS_TCS) {
-            cmdbuf->state.gfx.tess.tcs_job =
-               emit_tess_tcs_job(cmdbuf, draw, vjob_id);
-            return;
+         if (draw->jobs.tiler.gpu != 0) {
+            pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
+                           vjob_id, 0, &draw->jobs.tiler, false);
          }
-
-         /* Geometry shader emulation; it writes the tiler's index count,
-          * so the tiler descriptor must not be prefetched.
-          */
-         const bool gs = draw->gs_varying_bufs != 0;
-         if (gs) {
-            vjob_id = emit_gs_job(cmdbuf, draw, vjob_id);
-            if (!vjob_id)
-               return;
-            if (cmdbuf->state.gfx.gs.xfb_counts)
-               emit_xfb_jobs(cmdbuf, vjob_id);
-         }
-
-         if (draw->jobs.tiler.gpu != 0)
-            add_tiler_jobs(batch, draw, vjob_id, gs);
       }
    }
 
@@ -3652,389 +1767,6 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
    }
 
    clear_dirty_after_draw(cmdbuf);
-   /* jm-v7 097: the helper patched this VS push uniform block on the GPU,
-    * so the next draw must not reuse it (as v9 does).
-    */
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-}
-
-/* Job slots a tessellated draw may take in the batch, see panvk_tess_draw():
- * the vertex shader draw and the tess control job, the tessellator kernels,
- * and per layer the tess eval draw with its geometry emulation and transform
- * feedback jobs.
- */
-static uint32_t
-panvk_tess_draw_jobs(uint32_t layers)
-{
-   /* Two draws (prepare_draw() does not split the tess eval one) and the
-    * tessellator kernels.
-    */
-   return 16 + 2 * panvk_draw_jobs(layers);
-}
-
-/*
- * Tessellation on v6/v7 (jm-v7 014). Mali has no tessellation stage, so a
- * tessellated draw becomes, in one job chain:
- *
- * 1. the vertex shader over the API draw (compiled for clip space), with the
- *    tess control job after it instead of a tiler job (emit_tess_tcs_job());
- * 2. the libpoly tessellator: index counts per patch, an inclusive prefix
- *    sum that keeps the whole patches that fit, then the indices;
- * 3. an indirect draw of the tessellator indices with the tess eval shader as
- *    its vertex shader, the draw command written by the prefix sum. A
- *    geometry shader or transform feedback after it goes through the
- *    geometry emulation of that draw, layers and views are its own.
- *
- * Every kernel is a barrier job: they share the device tess arena with the
- * previous tessellated draw. No CPU readback, direct and indirect draws take
- * the same path.
- *
- * Limits: at most max_patches patches (whole instances, or the first patches
- * of the first instance), PANVK_TESS_MAX_INDICES indices, what the indirect
- * varying buffer still holds, and PANVK_TESS_GS_MAX_PRIMS primitives into a
- * geometry shader or transform feedback. Patches past them are dropped.
- */
-static void
-panvk_tess_draw(struct panvk_cmd_buffer *cmdbuf,
-                const struct panvk_draw_data *draw)
-{
-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
-   const struct vk_dynamic_graphics_state *dyns =
-      &cmdbuf->vk.dynamic_graphics_state;
-   const struct panvk_shader *vs = gfx->vs.shader;
-   const struct panvk_shader *tcs = gfx->tcs.shader;
-   const struct panvk_shader *tes = gfx->tes.shader;
-
-   if (!vs || !tcs || !tes || !dev->tess_arena) {
-      mesa_logw_once("panvk: patch list draw without tessellation shaders");
-      return;
-   }
-
-   const struct panvk_shader_variant *tcs_v = panvk_shader_only_variant(tcs);
-   const struct panvk_shader_variant *tes_v = panvk_shader_hw_variant(tes);
-   const struct panvk_tess_info *tc = &tcs_v->gs.tess;
-   const struct panvk_tess_info *te = &tes_v->gs.tess;
-   const uint32_t domain =
-      te->domain != PANVK_TESS_UNSET ? te->domain : tc->domain;
-   const uint32_t spacing =
-      te->spacing != PANVK_TESS_UNSET ? te->spacing : tc->spacing;
-   const bool points = te->point_mode || tc->point_mode;
-   const bool ccw =
-      (te->ccw || tc->ccw) !=
-      (dyns->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
-   const uint32_t ps = MAX2(dyns->ts.patch_control_points, 1);
-
-   if (domain == PANVK_TESS_UNSET || spacing == PANVK_TESS_UNSET ||
-       !tc->out_patch_size) {
-      mesa_logw_once("panvk: tessellation state incomplete, draw skipped");
-      return;
-   }
-
-   const bool indirect = is_indirect_draw(draw);
-   /* What the CPU knows of the draw: vkCmdDraw and vkCmdDrawIndexed. */
-   const bool cpu_known = !indirect || draw->cpu_count;
-   const uint32_t cpu_vertices =
-      draw->cpu_count ? draw->cpu_count : draw->info.vertex.count;
-   const uint32_t cpu_instances =
-      draw->cpu_count ? draw->cpu_instances : draw->info.instance.count;
-   if (cpu_known && (cpu_vertices < ps || !cpu_instances))
-      return;
-
-   const enum mesa_prim out_prim = points        ? MESA_PRIM_POINTS
-                                   : domain == 2 ? MESA_PRIM_LINES
-                                                 : MESA_PRIM_TRIANGLES;
-   const uint32_t vpp = mesa_vertices_per_prim(out_prim);
-
-   /* A geometry shader or transform feedback after the tess eval shader:
-    * the geometry emulation of the tess eval draw is sized for
-    * PANVK_TESS_GS_MAX_PRIMS input primitives, keep no more indices.
-    */
-   const bool nested = gfx->gs.shader || tes_v->gs.vs_clip_space ||
-                       v7_polygon_mode_draw(cmdbuf, out_prim);
-   uint32_t max_indices = PANVK_TESS_MAX_INDICES;
-   if (nested) {
-      max_indices = MIN2(max_indices, PANVK_TESS_GS_MAX_PRIMS * vpp);
-      /* jm-v7 105: a draw the CPU knows cannot emit more than its patches
-       * at the maximum tess level. Each nested draw gets its own emulation
-       * buffers (a GS after the TES), so sizing all of them for
-       * PANVK_TESS_GS_MAX_PRIMS made every draw 3 BOs of 96 + 96 + 24 MiB
-       * VA: 256 small tessellated GS draws (PanProbe tess_perf) took 768
-       * BOs and 55 GiB of VA in one command buffer, and the S9 (G72) went
-       * OOM. The tessellator keeps only the whole patches that fit in
-       * max_indices, and the emulation is sized from the same value
-       * (gs_max_prims), so this bound is never exceeded on the GPU.
-       * PANVK_V7_TESS_GS_TIGHT=0 = old.
-       */
-   }
-   /* jm-v7 106: the same bound for every draw the CPU knows, so the tess
-    * arena layout (and the arena pages the GPU commits by touching its
-    * index buffer) is sized for the draw, not for PANVK_TESS_MAX_INDICES.
-    */
-   const uint64_t cpu_patches =
-      cpu_known ? MIN2((uint64_t)(cpu_vertices / ps) * cpu_instances,
-                       PANVK_TESS_MAX_PATCHES)
-                : 0;
-   if (cpu_known && panvk_v7_tess_gs_tight()) {
-      const uint64_t bound =
-         MAX2(cpu_patches, 1) * PANVK_TESS_MAX_PRIMS_PER_PATCH * vpp;
-      max_indices = MIN2((uint64_t)max_indices, bound);
-   }
-
-   /* The tess arena: tess control output, counts and coordinate offsets per
-    * patch, the domain point heap and the index buffer. Every kept patch has
-    * at least as many indices as domain points, and an allocation is padded
-    * to 16 bytes, so the heap cannot overflow (poly_heap_alloc_offs() aborts
-    * on overflow).
-    */
-   const uint64_t tcs_stride_B = (uint64_t)tc->stride_el * 4;
-   const uint64_t heap_fixed_B =
-      (uint64_t)max_indices * sizeof(struct poly_tess_point) + 64;
-   const uint64_t fixed_B =
-      heap_fixed_B + (uint64_t)max_indices * sizeof(uint32_t) + 5 * 64;
-   const uint64_t per_patch_B =
-      tcs_stride_B + 2 * sizeof(uint32_t) + 32 /* heap padding */;
-   uint32_t max_patches = MIN2(
-      PANVK_TESS_MAX_PATCHES, (PANVK_TESS_HEAP_SIZE - fixed_B) / per_patch_B);
-   /* jm-v7 106: no arena room for patches the draw does not have. */
-   if (cpu_known && panvk_v7_tess_gs_tight() && max_patches)
-      max_patches = MIN2((uint64_t)max_patches, MAX2(cpu_patches, 1));
-   if (!max_patches) {
-      mesa_logw_once("panvk: tess control output too large, draw skipped");
-      return;
-   }
-
-   if (cpu_known && (uint64_t)(cpu_vertices / ps) * cpu_instances > max_patches)
-      mesa_logw_once("panvk: tessellated draw of %" PRIu64
-                     " patches, only %u are drawn",
-                     (uint64_t)(cpu_vertices / ps) * cpu_instances,
-                     max_patches);
-
-   const uint64_t arena = dev->tess_arena->addr.dev;
-   uint64_t off = 0;
-   const uint64_t l_tcs = arena + off;
-   off += ALIGN_POT((uint64_t)max_patches * tcs_stride_B, 64);
-   const uint64_t l_counts = arena + off;
-   off += ALIGN_POT((uint64_t)max_patches * sizeof(uint32_t), 64);
-   const uint64_t l_coord_allocs = arena + off;
-   off += ALIGN_POT((uint64_t)max_patches * sizeof(uint32_t), 64);
-   const uint64_t l_heap = arena + off;
-   const uint32_t heap_size = heap_fixed_B + (uint64_t)max_patches * 32;
-   off += ALIGN_POT((uint64_t)heap_size, 64);
-   const uint64_t l_index = arena + off;
-   off += (uint64_t)max_indices * sizeof(uint32_t);
-   assert(off <= PANVK_TESS_HEAP_SIZE);
-
-   /* Every job of the draw goes in this batch: the tess eval draw depends on
-    * the tessellator by job index. vkCmdDrawIndirectByteCountEXT reserved
-    * the room already (its command job is a dependency).
-    */
-   uint32_t view_mask = gfx->render.view_mask;
-   const uint32_t layers =
-      view_mask ? util_bitcount(view_mask) : gfx->render.layer_count;
-   if (!cmdbuf->cur_batch)
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   if (!draw->indirect_dep_job &&
-       cmdbuf->cur_batch->vtc_jc.job_index + panvk_tess_draw_jobs(layers) >=
-          UINT16_MAX) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-
-   /* jm-v7 106: bound the tessellation memory one batch can touch, so
-    * that a frame of many tessellated draws reuses it batch after batch
-    * instead of growing it draw after draw. Counted per batch: the worst
-    * case of the tess eval varyings this draw may take from the indirect
-    * varying buffer, and what the nested draws so far took from the tess
-    * GS scratch. Past the budget the draw starts a new batch (render pass
-    * contents are kept, as for any batch split). Also split before the
-    * ~5k-job split of panvk_cmd_draw_indirect() could fall between the
-    * phases of this draw.
-    */
-   const uint64_t tess_budget = panvk_v7_tess_batch_budget();
-   uint64_t vary_w =
-      (uint64_t)max_indices * layers *
-         (16 + 4 + tes_v->info.varyings.formats.generic_size_B) +
-      (uint64_t)layers * 3 * 64;
-   /* The worst case is every patch at level 64 (PANVK_TESS_MAX_PRIMS_PER_
-    * PATCH): 21.5 MiB for a 16-patch triangle draw, so with the whole worst
-    * case charged every tess draw started a new batch, and every batch
-    * after the first in a render pass stores and reloads the framebuffer.
-    * Real draws use a small part of it (1.4 MiB at level 16). Each draw is
-    * charged at most budget / PANVK_V7_TESS_BATCH_DRAWS (default 4), so
-    * that many share a batch. The prefix kernel still keeps only the
-    * patches whose varyings fit what is left of the indirect varying
-    * buffer, so a batch that really reaches the worst case only takes
-    * more of that buffer (up to N times 21.5 MiB). 0 = the whole worst
-    * case (old).
-    */
-   if (tess_budget && dev->jm_opt.tess_batch_draws)
-      vary_w = MIN2(vary_w, tess_budget / dev->jm_opt.tess_batch_draws);
-   if (!draw->indirect_dep_job && tess_budget) {
-      struct panvk_batch *b = cmdbuf->cur_batch;
-      const bool used = b->tess_vary_w || b->tess_gs_off;
-      const bool over = used && (b->tess_vary_w + vary_w > tess_budget ||
-                                 b->tess_gs_off >= tess_budget);
-      const bool jobs = b->vtc_jc.job_index + panvk_tess_draw_jobs(layers) +
-                           64 > 5 * 1024;
-      if (over || jobs) {
-         static unsigned logged;
-         if (over && logged < 3) {
-            logged++;
-            mesa_logi("panvk: v%u tess batch budget %llu MiB: new batch "
-                      "(varyings %llu MiB charged, %u draws per batch, "
-                      "GS scratch %llu MiB)",
-                      PAN_ARCH, (unsigned long long)(tess_budget >> 20),
-                      (unsigned long long)((b->tess_vary_w + vary_w) >> 20),
-                      dev->jm_opt.tess_batch_draws,
-                      (unsigned long long)(b->tess_gs_off >> 20));
-         }
-         panvk_per_arch(cmd_close_batch)(cmdbuf);
-         panvk_per_arch(cmd_open_batch)(cmdbuf);
-         gfx->vs.indirect_varying_bufs_infos = 0;
-      }
-   }
-   if (dev->tess_gs_scratch[0] || dev->indirect_varying_buffer2) {
-      /* The heap half picks the buffers this batch reuses. */
-      if (panvk_v7_batch_pick_half(cmdbuf) != VK_SUCCESS) {
-         vk_command_buffer_set_error(&cmdbuf->vk,
-                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-   }
-   cmdbuf->cur_batch->tess_vary_w += vary_w;
-
-   struct pan_ptr td =
-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(struct panlib_v7_tess), 16);
-   struct pan_ptr direct = {0};
-   if (!indirect)
-      direct = panvk_cmd_alloc_dev_mem(cmdbuf, desc,
-                                       sizeof(VkDrawIndirectCommand), 16);
-   if (!td.gpu || (!indirect && !direct.gpu) ||
-       panvk_draw_get_indirect_varying_info(cmdbuf) != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-#define TD(f) (td.gpu + offsetof(struct panlib_v7_tess, f))
-   struct panlib_v7_tess *t = td.cpu;
-   memset(t, 0, sizeof(*t));
-   t->p = (struct poly_tess_params){
-      .heap = TD(heap),
-      .patch_coord_buffer = l_heap,
-      .coord_allocs = l_coord_allocs,
-      .tcs_buffer = l_tcs,
-      .counts = l_counts,
-      .index_buffer = l_index,
-      .tcs_per_vertex_outputs = tc->per_vertex_outputs,
-      .input_patch_size = ps,
-      .output_patch_size = tc->out_patch_size,
-      .tcs_patch_constants = tc->patch_constants,
-      .tcs_stride_el = tc->stride_el,
-      .partitioning = spacing,
-      .points_mode = points,
-      .isolines = domain == 2,
-      /* PANVK_TESS_WINDING_INLINE (default 1): the tessellator writes the
-       * counter-clockwise triangles, no per-patch serial swap pass. Read
-       * once per device (it was an option lookup per tess draw). */
-      .ccw = !ccw                        ? 0
-             : dev->tess_opt.winding_inline ? POLY_TESS_CCW_INLINE
-                                            : 1,
-   };
-   t->heap.base = l_heap;
-   t->heap.size = heap_size;
-   t->input_patch_size = ps;
-   t->out_patch_size = tc->out_patch_size;
-   t->max_patches = max_patches;
-   t->max_indices = max_indices;
-
-   /* The tess eval draw takes 16 bytes of position, the point size and the
-    * generic varyings per vertex and layer from the indirect varying buffer
-    * (panlib_patch_varying_bufs()), each allocation padded to 64 bytes.
-    */
-   t->varying_info = gfx->vs.indirect_varying_bufs_infos;
-   t->varying_bytes =
-      layers * (16 + 4 + tes_v->info.varyings.formats.generic_size_B);
-   t->varying_margin = layers * 3 * 64 + (1u << 20);
-
-   if (!indirect) {
-      *(VkDrawIndirectCommand *)direct.cpu = (VkDrawIndirectCommand){
-         .vertexCount = draw->info.vertex.count,
-         .instanceCount = draw->info.instance.count,
-         .firstVertex = draw->info.vertex.base,
-         .firstInstance = draw->info.instance.base,
-      };
-   }
-
-   /* 1. The vertex shader and the tess control job. */
-   gfx->tess.td = td.gpu;
-   gfx->tess.src_draw =
-      indirect ? draw->info.indirect.buffer_dev_addr : direct.gpu;
-   gfx->tess.tcs_job = 0;
-   gfx->tess.phase = PANVK_TESS_PHASE_VS_TCS;
-   gfx_state_set_dirty(cmdbuf, VS);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-
-   struct panvk_draw_data vs_draw = *draw;
-   vs_draw.tess_phase = PANVK_TESS_PHASE_VS_TCS;
-   if (indirect)
-      panvk_cmd_draw_indirect(cmdbuf, &vs_draw);
-   else
-      panvk_cmd_draw(cmdbuf, &vs_draw);
-
-   gfx->tess.phase = PANVK_TESS_PHASE_NONE;
-   /* The next draw relinks and prepares the vertex shader again. */
-   gfx_state_set_dirty(cmdbuf, VS);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   if (!gfx->tess.tcs_job) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   /* 2. The tessellator. */
-   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   /* jm-v7 027: a draw the CPU knows takes a grid for its own patches, not
-    * for max_patches (now up to PANVK_TESS_MAX_PATCHES).
-    */
-   const uint64_t grid_patches =
-      cpu_known ? MIN2((uint64_t)(cpu_vertices / ps) * cpu_instances,
-                       max_patches)
-                : max_patches;
-   const struct panlib_precomp_grid tess_grid =
-      panlib_1d(MAX2(DIV_ROUND_UP(grid_patches, 64), 1));
-   panlib_v7_tessellate(&precomp_ctx, tess_grid, PANLIB_BARRIER_JM_BARRIER,
-                        TD(p), domain, POLY_TESS_MODE_COUNT);
-   panlib_v7_tess_prefix(&precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-                         td.gpu);
-   panlib_v7_tessellate(&precomp_ctx, tess_grid, PANLIB_BARRIER_JM_BARRIER,
-                        TD(p), domain, POLY_TESS_MODE_WITH_COUNTS);
-   const unsigned tess_job = cmdbuf->cur_batch->vtc_jc.job_index;
-
-   /* 3. The tess eval shader as the vertex shader of the generated draw. */
-   gfx->vs.shader = tes;
-   gfx->sysvals.tess_params = TD(p);
-   struct panvk_draw_data out = {
-      .info = {
-         .indirect.buffer_dev_addr = TD(draw),
-         .indirect.draw_count = 1,
-         .indirect.stride = sizeof(VkDrawIndirectCommand),
-         .prim = out_prim,
-      },
-      .indirect_dep_job = tess_job,
-      .tess_phase = PANVK_TESS_PHASE_TES,
-      .gs_max_prims = nested ? max_indices / vpp : 0,
-   };
-   /* Not with transform feedback: keep its buffers out of the per-batch
-    * reuse (jm-v7 107 review). */
-   gfx->tess.gs_scratch =
-      nested && dev->tess_gs_scratch[0] && !gfx->xfb.active;
-   panvk_cmd_draw_indirect(cmdbuf, &out);
-   gfx->tess.gs_scratch = false;
-#undef TD
-
-   gfx->vs.shader = vs;
-   gfx_state_set_dirty(cmdbuf, VS);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
 }
 
 static unsigned
@@ -4091,10 +1823,7 @@ panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
          padded_vertex_count(cmdbuf, vertexCount, instanceCount),
    };
 
-   struct panvk_cond_render_mark cond;
-   panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
    panvk_cmd_draw(cmdbuf, &draw);
-   panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4134,14 +1863,9 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
          .indirect.stride = 0,
          .prim = panvk_get_client_prim(cmdbuf),
       },
-      .cpu_count = indexCount,
-      .cpu_instances = instanceCount,
    };
 
-   struct panvk_cond_render_mark cond;
-   panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
    panvk_cmd_draw_indirect(cmdbuf, &draw);
-   panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4152,25 +1876,22 @@ panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
 
-   /* The job manager takes one indirect draw at a time: multiDrawIndirect
-    * is drawCount of them, each reading its own command.
-    */
-   for (uint32_t i = 0; i < drawCount; i++) {
-      struct panvk_draw_data draw = {
-         .info = {
-            .indirect.buffer_dev_addr =
-               panvk_buffer_gpu_ptr(buffer, offset + (VkDeviceSize)i * stride),
-            .indirect.draw_count = 1,
-            .indirect.stride = stride,
-            .prim = panvk_get_client_prim(cmdbuf),
-         },
-      };
+   if (drawCount == 0)
+      return;
 
-      struct panvk_cond_render_mark cond;
-      panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
-      panvk_cmd_draw_indirect(cmdbuf, &draw);
-      panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
-   }
+   /* We cannot support arbitrary draw count on JM */
+   assert(drawCount == 1);
+
+   struct panvk_draw_data draw = {
+      .info = {
+         .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+         .indirect.draw_count = drawCount,
+         .indirect.stride = stride,
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+   };
+
+   panvk_cmd_draw_indirect(cmdbuf, &draw);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4190,3388 +1911,20 @@ panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
    if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
       return;
 
-   /* One indirect draw at a time, as in CmdDrawIndirect. */
-   for (uint32_t i = 0; i < drawCount; i++) {
-      struct panvk_draw_data draw = {
-         .info = {
-            .index = panvk_draw_info_index(cmdbuf, 0),
-            .indirect.buffer_dev_addr =
-               panvk_buffer_gpu_ptr(buffer, offset + (VkDeviceSize)i * stride),
-            .indirect.draw_count = 1,
-            .indirect.stride = stride,
-            .prim = panvk_get_client_prim(cmdbuf),
-         },
-      };
-
-      struct panvk_cond_render_mark cond;
-      panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
-      panvk_cmd_draw_indirect(cmdbuf, &draw);
-      panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
-   }
-}
-
-/* VK_EXT_transform_feedback, captured from the geometry shader emulation. */
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdBindTransformFeedbackBuffersEXT)(
-   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
-   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets,
-   const VkDeviceSize *pSizes)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   for (uint32_t i = 0; i < bindingCount && firstBinding + i < 4; i++) {
-      VK_FROM_HANDLE(panvk_buffer, buffer, pBuffers[i]);
-      uint64_t size = vk_buffer_range(&buffer->vk, pOffsets[i],
-                                      pSizes ? pSizes[i] : VK_WHOLE_SIZE);
-
-      cmdbuf->state.gfx.xfb.buffers[firstBinding + i].addr =
-         panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
-      cmdbuf->state.gfx.xfb.buffers[firstBinding + i].size =
-         MIN2(size, UINT32_MAX);
-   }
-}
-
-/* Load the write offsets from the counter buffers (Begin) or store them
- * there (End). Without a counter Begin starts at 0, written by the CPU.
- */
-static void
-xfb_counters(struct panvk_cmd_buffer *cmdbuf, uint32_t first, uint32_t count,
-             const VkBuffer *buffers, const VkDeviceSize *offsets, bool load)
-{
-   uint64_t c[4] = {0};
-   for (uint32_t i = 0; buffers && i < count && first + i < 4; i++) {
-      VK_FROM_HANDLE(panvk_buffer, buffer, buffers[i]);
-      if (buffer)
-         c[first + i] = panvk_buffer_gpu_ptr(buffer, offsets ? offsets[i] : 0);
-   }
-   const bool any = c[0] || c[1] || c[2] || c[3];
-
-   if (load) {
-      struct pan_ptr slot = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 16, 16);
-      if (!slot.gpu)
-         return;
-      memset(slot.cpu, 0, 16);
-      cmdbuf->state.gfx.xfb.offsets = slot.gpu;
-   }
-   if (!any || !cmdbuf->state.gfx.xfb.offsets)
-      return;
-
-   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   const struct panlib_xfb_counters_args args = {
-      .offsets = cmdbuf->state.gfx.xfb.offsets,
-      .c0 = c[0],
-      .c1 = c[1],
-      .c2 = c[2],
-      .c3 = c[3],
-      .load = load,
-   };
-   panlib_xfb_counters_struct(
-      &precomp_ctx, panlib_1d_with_jm_deps(1, 0, cmdbuf->state.gfx.xfb.last_job),
-      PANLIB_BARRIER_JM_BARRIER, args);
-   cmdbuf->state.gfx.xfb.last_job = cmdbuf->cur_batch->vtc_jc.job_index;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdBeginTransformFeedbackEXT)(
-   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-   uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-   const VkDeviceSize *pCounterBufferOffsets)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   xfb_counters(cmdbuf, firstCounterBuffer, counterBufferCount,
-                pCounterBuffers, pCounterBufferOffsets, true);
-   cmdbuf->state.gfx.xfb.active = true;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdEndTransformFeedbackEXT)(
-   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-   uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-   const VkDeviceSize *pCounterBufferOffsets)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   xfb_counters(cmdbuf, firstCounterBuffer, counterBufferCount,
-                pCounterBuffers, pCounterBufferOffsets, false);
-   cmdbuf->state.gfx.xfb.active = false;
-}
-
-/* transformFeedbackDraw: a one-thread job turns the counter into a
- * VkDrawIndirectCommand, then it is an ordinary indirect draw whose helper
- * waits for that job.
- */
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndirectByteCountEXT)(
-   VkCommandBuffer commandBuffer, uint32_t instanceCount,
-   uint32_t firstInstance, VkBuffer counterBuffer,
-   VkDeviceSize counterBufferOffset, uint32_t counterOffset,
-   uint32_t vertexStride)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, counter, counterBuffer);
-
-   if (!instanceCount)
-      return;
-
-   struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(VkDrawIndirectCommand), 16);
-   if (!cmd.gpu)
-      return;
-
-   /* Before the count job, so that a batch split of the predicate job does
-    * not separate the count job from its draw. */
-   struct panvk_cond_render_mark cond;
-   panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
-
-   /* The draw may open a new batch (job index overflow), which would leave
-    * this job behind in the old one: open it first.
-    */
-   if (!cmdbuf->cur_batch)
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   const uint32_t draw_jobs =
-      panvk_get_client_prim(cmdbuf) == MESA_PRIM_PATCHES
-         ? panvk_tess_draw_jobs(cmdbuf->state.gfx.render.layer_count)
-         : panvk_draw_jobs(cmdbuf->state.gfx.render.layer_count);
-   if (cmdbuf->cur_batch->vtc_jc.job_index + draw_jobs + 1 >= UINT16_MAX) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-
-   /* A barrier: the counter is written by an earlier End in this chain. */
-   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   const struct panlib_xfb_byte_count_draw_args args = {
-      .counter = panvk_buffer_gpu_ptr(counter, counterBufferOffset),
-      .counter_offset = counterOffset,
-      .stride = vertexStride,
-      .instance_count = instanceCount,
-      .first_instance = firstInstance,
-      .draw = cmd.gpu,
-   };
-   panlib_xfb_byte_count_draw_struct(&precomp_ctx, panlib_1d(1),
-                                     PANLIB_BARRIER_JM_BARRIER, args);
+   /* We cannot support arbitrary draw count on JM */
+   assert(drawCount == 1);
 
    struct panvk_draw_data draw = {
       .info = {
-         .indirect.buffer_dev_addr = cmd.gpu,
-         .indirect.draw_count = 1,
-         .indirect.stride = sizeof(VkDrawIndirectCommand),
+         .index = panvk_draw_info_index(cmdbuf, 0),
+         .indirect.buffer_dev_addr = panvk_buffer_gpu_ptr(buffer, offset),
+         .indirect.draw_count = drawCount,
+         .indirect.stride = stride,
          .prim = panvk_get_client_prim(cmdbuf),
       },
-      .indirect_dep_job = cmdbuf->cur_batch->vtc_jc.job_index,
    };
 
    panvk_cmd_draw_indirect(cmdbuf, &draw);
-   panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
-}
-#else /* PAN_ARCH == 9 */
-
-static enum mali_draw_mode
-v9_translate_prim(enum mesa_prim prim)
-{
-   switch (prim) {
-   case MESA_PRIM_POINTS:                   return MALI_DRAW_MODE_POINTS;
-   case MESA_PRIM_LINES:                    return MALI_DRAW_MODE_LINES;
-   case MESA_PRIM_LINE_STRIP:               return MALI_DRAW_MODE_LINE_STRIP;
-   case MESA_PRIM_TRIANGLES:                return MALI_DRAW_MODE_TRIANGLES;
-   case MESA_PRIM_TRIANGLE_STRIP:           return MALI_DRAW_MODE_TRIANGLE_STRIP;
-   case MESA_PRIM_TRIANGLE_FAN:             return MALI_DRAW_MODE_TRIANGLE_FAN;
-   case MESA_PRIM_LINES_ADJACENCY:          return MALI_DRAW_MODE_LINES_ADJACENCY;
-   case MESA_PRIM_LINE_STRIP_ADJACENCY:     return MALI_DRAW_MODE_LINE_STRIP_ADJACENCY;
-   case MESA_PRIM_TRIANGLES_ADJACENCY:      return MALI_DRAW_MODE_TRIANGLES_ADJACENCY;
-   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY: return MALI_DRAW_MODE_TRIANGLE_STRIP_ADJACENCY;
-   default:
-      UNREACHABLE("Invalid primitive type");
-   }
-}
-
-static enum mali_func
-v9_translate_compare_func(VkCompareOp comp)
-{
-   return (enum mali_func)comp;
-}
-
-static enum mali_stencil_op
-v9_translate_stencil_op(VkStencilOp in)
-{
-   switch (in) {
-   case VK_STENCIL_OP_KEEP:                return MALI_STENCIL_OP_KEEP;
-   case VK_STENCIL_OP_ZERO:                return MALI_STENCIL_OP_ZERO;
-   case VK_STENCIL_OP_REPLACE:             return MALI_STENCIL_OP_REPLACE;
-   case VK_STENCIL_OP_INCREMENT_AND_CLAMP: return MALI_STENCIL_OP_INCR_SAT;
-   case VK_STENCIL_OP_DECREMENT_AND_CLAMP: return MALI_STENCIL_OP_DECR_SAT;
-   case VK_STENCIL_OP_INCREMENT_AND_WRAP:  return MALI_STENCIL_OP_INCR_WRAP;
-   case VK_STENCIL_OP_DECREMENT_AND_WRAP:  return MALI_STENCIL_OP_DECR_WRAP;
-   case VK_STENCIL_OP_INVERT:              return MALI_STENCIL_OP_INVERT;
-   default:
-      UNREACHABLE("Invalid stencil op");
-   }
-}
-
-static void
-v9_emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf, uint32_t attrib_idx,
-                  uint32_t vb_desc_offset, struct mali_attribute_packed *desc,
-                  uint32_t base_instance, bool sw_divisor)
-{
-   const struct vk_dynamic_graphics_state *dyns =
-      &cmdbuf->vk.dynamic_graphics_state;
-   const struct vk_vertex_input_state *vi = dyns->vi;
-   const struct vk_vertex_attribute_state *attrib_info = &vi->attributes[attrib_idx];
-   const struct vk_vertex_binding_state *buf_info = &vi->bindings[attrib_info->binding];
-   const uint32_t stride = dyns->vi_binding_strides[attrib_info->binding];
-   bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
-   enum pipe_format f = vk_format_to_pipe_format(attrib_info->format);
-
-   pan_pack(desc, ATTRIBUTE, cfg) {
-      /* Valhall fetches per-instance attributes with the 0-based instance
-       * (divided by the divisor), so fold firstInstance into the attribute
-       * offset: element = firstInstance + (instance - firstInstance) / div,
-       * also for divisor 0. Same as CSF emit_vs_attrib(). */
-      cfg.offset = attrib_info->offset +
-                   (per_instance ? base_instance * stride : 0);
-      cfg.format = GENX(pan_format_from_pipe_format)(f)->hw;
-      cfg.table = 0;
-      cfg.buffer_index = vb_desc_offset + attrib_info->binding;
-      cfg.stride = stride;
-      if (!per_instance || sw_divisor) {
-         /* sw_divisor: the lowered VS passes the element index of an
-          * instance-rate attribute as its vertex ID
-          * (panvk_v9_prerast_sw_divisor_intr(), divisors from
-          * v9_prerast_vs()). */
-         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
-         cfg.offset_enable = true;
-         if (per_instance && buf_info->divisor == 0)
-            cfg.stride = 0;
-      } else if (buf_info->divisor <= 1) {
-         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
-         if (buf_info->divisor == 0)
-            cfg.stride = 0;
-      } else if (util_is_power_of_two_or_zero(buf_info->divisor)) {
-         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
-         cfg.divisor_r = __builtin_ctz(buf_info->divisor);
-      } else {
-         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
-         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
-         cfg.divisor_d = pan_compute_npot_divisor(buf_info->divisor,
-                                                  &cfg.divisor_r, &cfg.divisor_e);
-      }
-   }
-}
-
-static VkResult
-v9_prepare_vs_driver_set_ex(struct panvk_cmd_buffer *cmdbuf,
-                            const struct panvk_shader *vs_shader,
-                            struct panvk_shader_desc_state *st,
-                            uint32_t base_instance, bool sw_divisor)
-{
-   const struct panvk_shader_desc_info *vs_desc_info = &vs_shader->desc_info;
-   const struct vk_vertex_input_state *vi =
-      cmdbuf->vk.dynamic_graphics_state.vi;
-   const struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-
-   uint32_t vb_count = 0;
-   u_foreach_bit(i, vi->attributes_valid)
-      vb_count = MAX2(vi->attributes[i].binding + 1, vb_count);
-
-   uint32_t vb_offset = vs_desc_info->dyn_bufs.count + MAX_VS_ATTRIBS + 1;
-   uint32_t desc_count = vb_offset + vb_count;
-   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
-   if (!driver_set.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   struct panvk_opaque_desc *descs = driver_set.cpu;
-   for (uint32_t i = 0; i < MAX_VS_ATTRIBS; i++) {
-      if (vi->attributes_valid & BITFIELD_BIT(i))
-         v9_emit_vs_attrib(cmdbuf, i, vb_offset, (void *)&descs[i], base_instance,
-                           sw_divisor);
-      else
-         pan_cast_and_pack(&descs[i], NULL_DESCRIPTOR, cfg);
-   }
-
-   pan_cast_and_pack(&descs[MAX_VS_ATTRIBS], SAMPLER, cfg) {
-      cfg.clamp_integer_array_indices = false;
-   }
-   panvk_per_arch(cmd_fill_dyn_bufs)(desc_state, vs_desc_info,
-      (struct mali_buffer_packed *)(&descs[MAX_VS_ATTRIBS + 1]));
-
-   for (uint32_t i = 0; i < vb_count; i++) {
-      const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[i];
-      if ((vi->bindings_valid & BITFIELD_BIT(i)) && vb->size) {
-         pan_cast_and_pack(&descs[vb_offset + i], BUFFER, cfg) {
-            cfg.address = vb->address;
-            cfg.size = vb->size;
-         }
-      } else {
-         pan_cast_and_pack(&descs[vb_offset + i], NULL_DESCRIPTOR, cfg);
-      }
-   }
-
-   st->driver_set.dev_addr = driver_set.gpu;
-   st->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   return VK_SUCCESS;
-}
-
-static VkResult
-v9_prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t base_instance,
-                         bool sw_divisor)
-{
-   return v9_prepare_vs_driver_set_ex(cmdbuf, cmdbuf->state.gfx.vs.shader,
-                                      &cmdbuf->state.gfx.vs.desc, base_instance,
-                                      sw_divisor);
-}
-
-/* Driver set of a stage without vertex attributes (FS, GS kernel): the
- * dummy sampler and the dynamic buffers. */
-static VkResult
-v9_prepare_stage_driver_set(struct panvk_cmd_buffer *cmdbuf,
-                            const struct panvk_shader *shader,
-                            struct panvk_shader_desc_state *st)
-{
-   const struct panvk_shader_desc_info *info = &shader->desc_info;
-   uint32_t desc_count = info->dyn_bufs.count + 1;
-   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
-   if (desc_count && !driver_set.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   struct panvk_opaque_desc *descs = driver_set.cpu;
-   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
-      cfg.clamp_integer_array_indices = false;
-   }
-   panvk_per_arch(cmd_fill_dyn_bufs)(&cmdbuf->state.gfx.desc_state, info,
-      (struct mali_buffer_packed *)(&descs[1]));
-   st->driver_set.dev_addr = driver_set.gpu;
-   st->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   return VK_SUCCESS;
-}
-
-static VkResult
-v9_prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
-{
-   if (!cmdbuf->state.gfx.fs.shader)
-      return VK_SUCCESS;
-
-   return v9_prepare_stage_driver_set(cmdbuf, cmdbuf->state.gfx.fs.shader,
-                                      &cmdbuf->state.gfx.fs.desc);
-}
-
-static VkResult
-v9_prepare_blend_zsd(struct panvk_cmd_buffer *cmdbuf,
-                     const struct panvk_shader_variant *fs,
-                     uint64_t *blend_gpu, uint64_t *zsd_gpu)
-{
-   uint32_t bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
-   struct pan_ptr bptr = panvk_cmd_alloc_desc_array(cmdbuf, bd_count, BLEND);
-   if (bd_count && !bptr.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   if (fs) {
-      VkResult r = panvk_per_arch(blend_emit_descs)(cmdbuf, bptr.cpu);
-      if (r != VK_SUCCESS)
-         return r;
-   } else {
-      struct mali_blend_packed *bds = bptr.cpu;
-      for (unsigned i = 0; i < bd_count; i++) {
-         pan_pack(&bds[i], BLEND, cfg) {
-            cfg.enable = false;
-            cfg.internal.mode = MALI_BLEND_MODE_OFF;
-         }
-      }
-   }
-   *blend_gpu = bptr.gpu;
-
-   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
-   const struct vk_depth_stencil_state *ds = &dyns->ds;
-   const struct vk_rasterization_state *rs = &dyns->rs;
-   bool test_z = (cmdbuf->state.gfx.render.bound_attachments &
-                  MESA_VK_RP_ATTACHMENT_DEPTH_BIT) && ds->depth.test_enable;
-   bool test_s = (cmdbuf->state.gfx.render.bound_attachments &
-                  MESA_VK_RP_ATTACHMENT_STENCIL_BIT) && ds->stencil.test_enable;
-
-   struct pan_ptr zsd = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
-   if (!zsd.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   pan_cast_and_pack(zsd.cpu, DEPTH_STENCIL, cfg) {
-      cfg.stencil_test_enable = test_s;
-      if (test_s) {
-         cfg.front_compare_function = v9_translate_compare_func(ds->stencil.front.op.compare);
-         cfg.front_stencil_fail = v9_translate_stencil_op(ds->stencil.front.op.fail);
-         cfg.front_depth_fail = v9_translate_stencil_op(ds->stencil.front.op.depth_fail);
-         cfg.front_depth_pass = v9_translate_stencil_op(ds->stencil.front.op.pass);
-         cfg.back_compare_function = v9_translate_compare_func(ds->stencil.back.op.compare);
-         cfg.back_stencil_fail = v9_translate_stencil_op(ds->stencil.back.op.fail);
-         cfg.back_depth_fail = v9_translate_stencil_op(ds->stencil.back.op.depth_fail);
-         cfg.back_depth_pass = v9_translate_stencil_op(ds->stencil.back.op.pass);
-      }
-      cfg.stencil_from_shader = fs ? fs->info.fs.writes_stencil : 0;
-      cfg.front_write_mask = ds->stencil.front.write_mask;
-      cfg.back_write_mask = ds->stencil.back.write_mask;
-      cfg.front_value_mask = ds->stencil.front.compare_mask;
-      cfg.back_value_mask = ds->stencil.back.compare_mask;
-      cfg.front_reference_value = ds->stencil.front.reference;
-      cfg.back_reference_value = ds->stencil.back.reference;
-      cfg.depth_cull_enable = vk_rasterization_state_depth_clip_enable(rs);
-      if (rs->depth_clamp_enable)
-         cfg.depth_clamp_mode = MALI_DEPTH_CLAMP_MODE_BOUNDS;
-      if (fs)
-         cfg.depth_source = pan_depth_source(&fs->info);
-      cfg.depth_write_enable = test_z && ds->depth.write_enable;
-      cfg.depth_bias_enable = rs->depth_bias.enable;
-      cfg.depth_function = test_z ? v9_translate_compare_func(ds->depth.compare_op)
-                                  : MALI_FUNC_ALWAYS;
-      cfg.depth_units = rs->depth_bias.constant_factor;
-      cfg.depth_factor = rs->depth_bias.slope_factor;
-      cfg.depth_bias_clamp = rs->depth_bias.clamp;
-   }
-   *zsd_gpu = zsd.gpu;
-   return VK_SUCCESS;
-}
-
-/* A viewport-selecting shader with more than one viewport: its passthrough
- * does each primitive's viewport transform and scissor itself (clip planes),
- * the fixed function only clamps depth. */
-static bool
-v9_multi_viewport(const struct panvk_cmd_buffer *cmdbuf)
-{
-   return panvk_prerast_viewport_shader(&cmdbuf->state.gfx) &&
-          cmdbuf->vk.dynamic_graphics_state.vp.viewport_count > 1;
-}
-
-/* Depth clamp range of one viewport, CSF panvk_viewport_depth_range(). */
-static void
-v9_viewport_depth_range(const struct panvk_cmd_buffer *cmdbuf, unsigned index,
-                        float *z_min, float *z_max)
-{
-   const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
-
-   if (vp->depth_clamp_mode == VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT) {
-      *z_min = vp->depth_clamp_range.minDepthClamp;
-      *z_max = vp->depth_clamp_range.maxDepthClamp;
-      return;
-   }
-
-   float sz, oz;
-   panvk_viewport_z_coeffs(vp, &cmdbuf->vk.dynamic_graphics_state.rs, index,
-                           &sz, &oz);
-   float a = vp->depth_clip_negative_one_to_one ? oz - sz : oz;
-   float b = oz + sz;
-   *z_min = MIN2(a, b);
-   *z_max = MAX2(a, b);
-}
-
-static void
-v9_emit_scissor(struct panvk_cmd_buffer *cmdbuf, struct mali_scissor_packed *out)
-{
-   if (v9_multi_viewport(cmdbuf)) {
-      /* The framebuffer: it cannot cut a primitive of another viewport. */
-      uint32_t w = cmdbuf->state.gfx.render.fb.layout.width_px;
-      uint32_t h = cmdbuf->state.gfx.render.fb.layout.height_px;
-
-      w = w ? w : MAX_FRAMEBUFFER_DIMENSION;
-      h = h ? h : MAX_FRAMEBUFFER_DIMENSION;
-      pan_pack(out, SCISSOR, cfg) {
-         cfg.scissor_minimum_x = 0;
-         cfg.scissor_minimum_y = 0;
-         cfg.scissor_maximum_x = MIN2(w - 1, (uint32_t)UINT16_MAX);
-         cfg.scissor_maximum_y = MIN2(h - 1, (uint32_t)UINT16_MAX);
-      }
-      return;
-   }
-
-   const VkViewport *vp = &cmdbuf->vk.dynamic_graphics_state.vp.viewports[0];
-   const VkRect2D *sc = &cmdbuf->vk.dynamic_graphics_state.vp.scissors[0];
-   int minx = MAX2(sc->offset.x, (int)vp->x);
-   int maxx = MIN2(sc->offset.x + (int)sc->extent.width, (int)(vp->x + vp->width));
-   int miny = MAX2(sc->offset.y, (int)MIN2(vp->y, vp->y + vp->height));
-   int maxy = MIN2(sc->offset.y + (int)sc->extent.height,
-                   (int)MAX2(vp->y, vp->y + vp->height));
-   maxx = maxx > minx ? maxx - 1 : maxx;
-   maxy = maxy > miny ? maxy - 1 : maxy;
-   pan_pack(out, SCISSOR, cfg) {
-      cfg.scissor_minimum_x = CLAMP(minx, 0, UINT16_MAX);
-      cfg.scissor_minimum_y = CLAMP(miny, 0, UINT16_MAX);
-      cfg.scissor_maximum_x = CLAMP(maxx, 0, UINT16_MAX);
-      cfg.scissor_maximum_y = CLAMP(maxy, 0, UINT16_MAX);
-   }
-}
-
-/* PANVK_SKIP_FS workaround (default off): some fragment shaders that spill
- * registers run past the kernel job timeout (Far Cry 3). 1 = skip draws
- * whose fragment shader spills (tls > 0), 2 = also skip shaders using 64
- * registers. Skipped draws are culled, so those objects are missing. */
-static bool
-panvk_skip_fs(unsigned regs, unsigned tls)
-{
-   static int mode = -1;
-
-   if (mode < 0) {
-      const char *e = getenv("PANVK_SKIP_FS");
-      mode = e ? atoi(e) : 0;
-      if (mode)
-         fprintf(stderr, "panvk: PANVK_SKIP_FS=%d\n", mode);
-   }
-   return (mode == 1 && tls > 0) || (mode == 2 && (tls > 0 || regs > 32));
-}
-
-/* Instance-rate attributes of an indirect draw: the patch kernels fold the
- * GPU-side firstInstance into their Offset (v9_emit_vs_attrib only saw the
- * placeholder 0). Returns false when out of memory. */
-static bool
-v9_inst_attr_info(struct panvk_cmd_buffer *cmdbuf, uint32_t *mask,
-                  uint64_t *info_gpu, uint64_t *vs_attribs)
-{
-   const struct vk_dynamic_graphics_state *dyns =
-      &cmdbuf->vk.dynamic_graphics_state;
-   const struct vk_vertex_input_state *vi = dyns->vi;
-   uint32_t info[MAX_VS_ATTRIBS][3] = {0};
-
-   *mask = 0;
-   *info_gpu = 0;
-   *vs_attribs = 0;
-   u_foreach_bit(a, vi->attributes_valid) {
-      const uint32_t b = vi->attributes[a].binding;
-      if (vi->bindings[b].input_rate != VK_VERTEX_INPUT_RATE_INSTANCE)
-         continue;
-      *mask |= BITFIELD_BIT(a);
-      info[a][0] = vi->attributes[a].offset;
-      info[a][1] = dyns->vi_binding_strides[b];
-      info[a][2] = vi->bindings[b].divisor;
-   }
-   if (!*mask)
-      return true;
-
-   struct pan_ptr ii = panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(info), 4);
-   if (!ii.gpu)
-      return false;
-   memcpy(ii.cpu, info, sizeof(info));
-   *info_gpu = ii.gpu;
-   *vs_attribs = cmdbuf->state.gfx.vs.desc.driver_set.dev_addr;
-   return true;
-}
-
-static VkResult
-v9_emit_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
-                          const struct panvk_draw_info *info,
-                          const struct panvk_shader_variant *vs,
-                          const struct panvk_shader_variant *fs,
-                          uint64_t blend_gpu, uint64_t zsd_gpu)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, MALLOC_VERTEX_JOB);
-   /* Shaders that spill or use scratch (e.g. DXVK indexable temps) need
-    * thread-local storage; the v9 path never sized it. */
-   batch->tlsinfo.tls.size = MAX3(vs->info.tls_size,
-                                  fs ? fs->info.tls_size : 0,
-                                  batch->tlsinfo.tls.size);
-   if (!job.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   util_dynarray_append(&batch->jobs, job.cpu);
-   util_dynarray_append(&batch->malloc_vertex_jobs, job.cpu);
-
-   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
-   const struct vk_rasterization_state *rs = &dyns->rs;
-   enum mesa_prim reduced = u_reduced_prim(info->prim);
-   bool polygon = reduced == MESA_PRIM_TRIANGLES;
-   float z_min, z_max;
-   if (info->viewport_clamp)
-      v9_viewport_depth_range(cmdbuf, info->viewport_clamp - 1, &z_min, &z_max);
-   else
-      panvk_depth_range(&cmdbuf->state.gfx, &dyns->vp, &z_min, &z_max);
-
-   const bool secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
-   /* Use the real varying count from the linked vs/fs pair instead of a
-    * vkcube-only hardcoded guess. Position is IDVS-side and not counted here,
-    * so vs varying count (fs consumes a subset/same set) drives the stride. */
-   const unsigned vary_slots = MAX2(vs->info.varyings.formats.count, 1);
-   /* The compiler places varyings by layout offset, not densely by count:
-    * use the layout's real byte size (as CSF does) so a vertex's varyings
-    * never spill into the next vertex packet. Never smaller than before. */
-   const unsigned vary_bytes =
-      MAX2(vary_slots * 16, ALIGN_POT(vs->info.varyings.formats.generic_size_B, 16));
-   const unsigned vary_stride = secondary_shader ? vary_bytes : 0;
-   PANVK_TRACE_PRINTF(
-           "[V9-VARY] secondary=%d slots=%u packet=%u attr=%u var_spd=%d\n",
-           (int)secondary_shader, vary_slots,
-           secondary_shader ? vary_stride + 16 : 16, vary_stride,
-           (int)panvk_priv_mem_check_alloc(vs->spds.var));
-
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE, cfg) {
-      cfg.draw_mode = v9_translate_prim(info->prim);
-      cfg.allow_rotating_primitives = polygon;
-      cfg.primitive_restart = false;
-      cfg.low_depth_cull = cfg.high_depth_cull =
-         vk_rasterization_state_depth_clip_enable(rs);
-      cfg.index_count = info->vertex.count;
-      cfg.base_vertex_offset = info->vertex.base;
-      if (info->index.index_size == 4)
-         cfg.index_type = MALI_INDEX_TYPE_UINT32;
-      else if (info->index.index_size == 2)
-         cfg.index_type = MALI_INDEX_TYPE_UINT16;
-      else if (info->index.index_size == 1)
-         cfg.index_type = MALI_INDEX_TYPE_UINT8;
-      else
-         cfg.index_type = MALI_INDEX_TYPE_NONE;
-      cfg.primitive_restart = info->index.restart_enable;
-      cfg.secondary_shader = secondary_shader;
-      /* gl_PrimitiveID (Noysz 0067, CSF): the HW primitive index for the
-       * FS, overridden by the value the raster VS writes (GS, TES or
-       * viewport passthrough). A written ID needs the override even when
-       * the FS does not read it: without it the G57 drops every primitive
-       * whose ID is not 0 (TES viewport-select draws of 2+ patches). */
-      const bool writes_prim_id =
-         (vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) != 0;
-      cfg.primitive_index_enable =
-         writes_prim_id || (fs && fs->info.fs.reads_primitive_id);
-      cfg.primitive_index_override = writes_prim_id;
-   }
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, INSTANCE_COUNT, cfg) {
-      cfg.count = info->instance.count;
-   }
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, ALLOCATION, cfg) {
-      cfg.vertex_packet_stride = secondary_shader ? (vary_stride + 16) : 16;
-      cfg.vertex_attribute_stride = vary_stride;
-   }
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, TILER, cfg) {
-      cfg.address = batch->tiler.ctx.valhall.desc;
-   }
-   v9_emit_scissor(cmdbuf, pan_section_ptr(job.cpu, MALLOC_VERTEX_JOB, SCISSOR));
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, PRIMITIVE_SIZE, cfg) {
-      cfg.fixed_sized = rs->line.width;
-   }
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, INDICES, cfg) {
-      cfg.address = info->index.buffer_dev_addr
-                    ? (info->index.buffer_dev_addr + info->index.offset)
-                    : 0;
-   }
-   (void)0;
-
-   static int tess_nocull = -1;
-   if (tess_nocull < 0) {
-      const char *e = getenv("PANVK_TESS_NOCULL");
-      tess_nocull = e && e[0] == '1';
-      if (tess_nocull)
-         (void)0;
-   }
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, DRAW, cfg) {
-      cfg.flags_0.cull_front_face = !tess_nocull && polygon && (rs->cull_mode & VK_CULL_MODE_FRONT_BIT);
-      cfg.flags_0.cull_back_face = !tess_nocull && polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT);
-      cfg.flags_0.front_face_ccw =
-         rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-      cfg.flags_0.multisample_enable = dyns->ms.rasterization_samples > 1;
-      cfg.flags_1.sample_mask = cfg.flags_0.multisample_enable ? dyns->ms.sample_mask : 0xFFFF;
-      cfg.flags_0.aligned_line_ends = rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM;
-      cfg.vertex_array.packet = true;
-      /* v58e: occlusion queries on the v9 MALLOC_VERTEX path */
-      cfg.flags_0.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
-      cfg.occlusion = cmdbuf->state.gfx.occlusion_query.ptr;
-      cfg.minimum_z = z_min;
-      cfg.maximum_z = z_max;
-      cfg.depth_stencil = zsd_gpu;
-      cfg.blend = blend_gpu;
-      cfg.blend_count = MAX2(cmdbuf->state.gfx.render.fb.layout.rt_count, 1);
-      if (fs) {
-         static int force_early = -1;
-         if (force_early < 0) {
-            const char *e = getenv("PANVK_FORCE_EARLYZS");
-            force_early = e && e[0] == '1';
-         }
-         const bool late_zs = !force_early &&
-            !fs->info.fs.early_fragment_tests &&
-            (fs->info.fs.can_discard || fs->info.fs.writes_depth ||
-             fs->info.fs.writes_stencil || fs->info.fs.writes_coverage ||
-             dyns->ms.alpha_to_coverage_enable);
-         if (panvk_skip_fs(fs->info.work_reg_count, fs->info.tls_size)) {
-            cfg.flags_0.cull_front_face = true;
-            cfg.flags_0.cull_back_face = true;
-         }
-         cfg.flags_0.pixel_kill_operation =
-            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
-         cfg.flags_0.zs_update_operation =
-            late_zs ? MALI_PIXEL_KILL_FORCE_LATE : MALI_PIXEL_KILL_FORCE_EARLY;
-         /* Depth bounds emulation (csf-v11 092/116): the lowered FS reads the
-          * tile depth and clears SampleMask bits outside the bounds, which
-          * already makes ZS late without EarlyFragmentTests. With them, an
-          * early update would let the FS read its own depth and keep the
-          * writes of samples outside the bounds: test early, update after
-          * the FS. Not when the app FS discards, writes SampleMask or uses
-          * alpha-to-coverage (those must not gate EFT ZS writes). Same
-          * condition as the ds.enable sysval. */
-         const bool db_on = fs->fs.depth_bounds &&
-                            dyns->ds.depth.bounds_test.enable &&
-                            (cmdbuf->state.gfx.render.bound_attachments &
-                             MESA_VK_RP_ATTACHMENT_DEPTH_BIT);
-         const bool writes_zs_or_oq =
-            ((cmdbuf->state.gfx.render.bound_attachments &
-              MESA_VK_RP_ATTACHMENT_DEPTH_BIT) &&
-             dyns->ds.depth.test_enable && dyns->ds.depth.write_enable) ||
-            ((cmdbuf->state.gfx.render.bound_attachments &
-              MESA_VK_RP_ATTACHMENT_STENCIL_BIT) &&
-             dyns->ds.stencil.test_enable) ||
-            cmdbuf->state.gfx.occlusion_query.mode !=
-               MALI_OCCLUSION_MODE_DISABLED;
-         if (db_on && fs->info.fs.early_fragment_tests && writes_zs_or_oq &&
-             !fs->info.fs.can_discard && !fs->fs.depth_bounds_app_mask &&
-             !dyns->ms.alpha_to_coverage_enable)
-            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
-         /* Per-sample shading (sampleShadingEnable, gl_SampleID and friends),
-          * and with MSAA for a blend shader, which writes one sample at a
-          * time: CSF build_dcd_flags(). After Noysz/panvk-g99-jm 0059. */
-         cfg.flags_0.evaluate_per_sample =
-            (fs->info.fs.sample_shading ||
-             cmdbuf->state.gfx.cb.info.needs_shader) &&
-            dyns->ms.rasterization_samples > 1;
-         cfg.flags_0.alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
-         /* the GPU must wait for the shader's coverage (discard,
-          * sample mask, alpha-to-coverage) before updating depth/stencil. */
-         cfg.flags_0.shader_modifies_coverage = !v61a_no_smc() &&
-            (fs->info.fs.can_discard || fs->info.fs.writes_coverage ||
-             dyns->ms.alpha_to_coverage_enable);
-         /* FPK would discard what lies underneath; only allowed when blending
-          * doesn't read the destination (and no alpha-to-coverage). */
-         cfg.flags_0.allow_forward_pixel_to_kill =
-            fs->info.fs.can_fpk &&
-            !cmdbuf->state.gfx.cb.info.any_dest_read &&
-            !dyns->ms.alpha_to_coverage_enable;
-         cfg.flags_0.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
-         cfg.flags_1.render_target_mask =
-            color_attachment_written_mask(fs, &cmdbuf->vk.dynamic_graphics_state.cal);
-         cfg.shader.resources = cmdbuf->state.gfx.fs.desc.res_table;
-         cfg.shader.shader = panvk_priv_mem_dev_addr(fs->spd);
-         cfg.shader.thread_storage = batch->tls.gpu;
-         cfg.shader.fau = cmdbuf->state.gfx.fs.push_uniforms;
-         cfg.shader.fau_count = fs->fau.total_count;
-      } else {
-         cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
-         cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
-         cfg.flags_0.allow_forward_pixel_to_kill = true;
-         cfg.flags_0.allow_forward_pixel_to_be_killed = true;
-      }
-   }
-
-   const bool points = info->prim == MESA_PRIM_POINTS;
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, POSITION, cfg) {
-      cfg.resources = cmdbuf->state.gfx.vs.desc.res_table;
-      cfg.thread_storage = batch->tls.gpu;
-      cfg.shader = points ? panvk_priv_mem_dev_addr(vs->spds.pos_points)
-                          : panvk_priv_mem_dev_addr(vs->spds.pos_triangles);
-      cfg.fau = cmdbuf->state.gfx.vs.push_uniforms;
-      cfg.fau_count = vs->fau.total_count;
-   }
-
-   (void)0;
-   pan_section_pack(job.cpu, MALLOC_VERTEX_JOB, VARYING, cfg) {
-      if (panvk_priv_mem_check_alloc(vs->spds.var)) {
-         cfg.resources = cmdbuf->state.gfx.vs.desc.res_table;
-         cfg.thread_storage = batch->tls.gpu;
-         cfg.shader = panvk_priv_mem_dev_addr(vs->spds.var);
-         cfg.fau = cmdbuf->state.gfx.vs.push_uniforms;
-         cfg.fau_count = vs->fau.total_count;
-      } else {
-         cfg.resources = 0;
-         cfg.thread_storage = 0;
-         cfg.shader = 0;
-         cfg.fau = 0;
-         cfg.fau_count = 0;
-      }
-   }
-
-   unsigned indirect_dep = 0;
-   if (info->indirect.buffer_dev_addr) {
-      uint64_t fv_ptr = 0, bi_ptr = 0;
-      if (shader_uses_sysval(vs, graphics, vs.first_vertex))
-         fv_ptr = cmdbuf->state.gfx.vs.push_uniforms +
-                  shader_remapped_sysval_offset(
-                     vs, sysval_offset(graphics, vs.first_vertex));
-      if (shader_uses_sysval(vs, graphics, vs.base_instance))
-         bi_ptr = cmdbuf->state.gfx.vs.push_uniforms +
-                  shader_remapped_sysval_offset(
-                     vs, sysval_offset(graphics, vs.base_instance));
-
-      uint32_t inst_mask;
-      uint64_t inst_info_gpu, vs_attribs;
-      if (!v9_inst_attr_info(cmdbuf, &inst_mask, &inst_info_gpu, &vs_attribs))
-         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-      struct panvk_precomp_ctx pctx = panvk_per_arch(precomp_cs)(cmdbuf);
-      panlib_v9_draw_indirect_patch(&pctx, panlib_1d(1),
-                                    (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
-                                    PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
-                                    info->indirect.buffer_dev_addr, job.gpu,
-                                    info->index.buffer_dev_addr, fv_ptr, bi_ptr,
-                                    info->index.index_size,
-                                    info->indirect.count_buffer_dev_addr,
-                                    info->indirect.draw_index, vs_attribs,
-                                    inst_mask, inst_info_gpu);
-      indirect_dep = batch->vtc_jc.job_index;
-   }
-   static int draw_barrier = -1;
-   if (draw_barrier < 0) {
-      const char *e = getenv("PANVK_TESS_DRAWBARRIER");
-      draw_barrier = e && e[0] == '1';
-      if (draw_barrier)
-         (void)0;
-   }
-   /* A gpu_prerast generated draw reads the records and indices the
-    * producer jobs just wrote: wait for them. */
-   const bool barrier = draw_barrier || info->gpu_prerast_generated;
-   /* Local dependency: pan_jc_add_job() replaces the global one of a
-    * tiling job with the previous tiler job. */
-   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, barrier,
-                  draw_barrier != 0, indirect_dep, 0, &job, false);
-   return VK_SUCCESS;
-}
-
-/* gpu_prerast on v9 JM. The pre-raster stages the hardware cannot run (the
- * transform feedback capture, later GS and tessellation) run on the shared
- * gpu_prerast shader variants, as COMPUTE jobs in the batch's vertex/tiler
- * chain, and the records they leave in the device arena are drawn with the
- * passthrough VS through MALLOC_VERTEX. Same variants and arena layout as
- * csf/panvk_vX_cmd_draw.c (gpu_prerast_vs/_xfb/_draw_generated). JM has no
- * command stream: what CSF stores with cs_store32 the CPU writes into
- * per-draw memory, and job barriers order the jobs. Every prerast job is a
- * barrier, so the next draw's producer only starts once the previous
- * generated draw stopped reading the arena; vertex/tiler atoms are ordered
- * by the queue. After Noysz/panvk-g99-jm 0060 (JM gfx-compute helper).
- */
-static void v9_cmd_draw_layer(struct panvk_cmd_buffer *cmdbuf,
-                              struct panvk_draw_info *info);
-
-#define v9_prerast_unhandled(why)                                              \
-   mesa_loge_once("panvk: v9 gpu_prerast cannot lower this draw (%s), "       \
-                  "skipping it", why)
-
-static bool
-v9_prerast_xfb_active(const struct panvk_cmd_buffer *cmdbuf)
-{
-   const struct panvk_shader *last = cmdbuf->state.gfx.gs.shader
-                                        ? cmdbuf->state.gfx.gs.shader
-                                        : cmdbuf->state.gfx.vs.shader;
-
-   return cmdbuf->state.gfx.xfb.active && last &&
-          panvk_gpu_prerast_has_xfb(&last->gpu_prerast.xfb);
-}
-
-/* Polygon mode of a draw without a GS, see gpu_prerast_poly_mode(). */
-static enum panvk_gpu_prerast_poly_mode
-v9_prerast_poly_mode(const struct panvk_cmd_buffer *cmdbuf,
-                     const struct panvk_draw_info *info)
-{
-   return cmdbuf->state.gfx.gs.shader
-             ? PANVK_GPU_PRERAST_POLY_NONE
-             : panvk_per_arch(gpu_prerast_poly_mode)(cmdbuf, info);
-}
-
-static bool
-v9_prerast_needed(const struct panvk_cmd_buffer *cmdbuf,
-                  const struct panvk_draw_info *info)
-{
-   return !info->gpu_prerast_generated &&
-          (cmdbuf->state.gfx.gs.shader ||
-           panvk_prerast_viewport_shader(&cmdbuf->state.gfx) ||
-           v9_prerast_xfb_active(cmdbuf) ||
-           v9_prerast_poly_mode(cmdbuf, info) != PANVK_GPU_PRERAST_POLY_NONE);
-}
-
-/* VS stores and atomics run once per vertex through gpu_prerast, like CSF
- * gpu_prerast_wanted(). Draws it cannot lower fall back to IDVS, which runs
- * them per position and varying shader invocation (allowed: the number of
- * VS invocations is implementation-defined). */
-static bool
-v9_prerast_side_effects(struct panvk_cmd_buffer *cmdbuf,
-                        const struct panvk_draw_info *info)
-{
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-
-   if (info->gpu_prerast_generated || !vs ||
-       !vs->gpu_prerast.has_side_effects)
-      return false;
-
-   /* v9_prerast_draw() splits direct draws over the arena. */
-   struct panvk_draw_info probe = *info;
-   if (!probe.indirect.buffer_dev_addr)
-      probe.vertex.count = probe.instance.count = 1;
-   return panvk_per_arch(gpu_prerast_can_lower)(cmdbuf, &probe,
-                                                &vs->gpu_prerast);
-}
-
-/* Raster VS of a draw: the GS passthrough after a GS, the VS passthrough for
- * generated draws and viewport-selecting VSs, else the HW variant. */
-static const struct panvk_shader_variant *
-v9_raster_vs_variant(const struct panvk_cmd_buffer *cmdbuf, bool generated)
-{
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   if (gs)
-      return &gs->variants[PANVK_GS_VARIANT_PASSTHROUGH];
-
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   return generated || (vs && vs->gpu_prerast.vp_scissor_loc)
-             ? panvk_shader_gpu_prerast_variant(
-                  vs, PANVK_VS_VARIANT_GPU_PASSTHROUGH)
-             : panvk_shader_hw_variant(vs);
-}
-
-/* One COMPUTE job of a gpu_prerast variant in the vertex/tiler chain, a
- * barrier: it waits for every earlier job of the batch. */
-/* COMPUTE job of a gpu_prerast variant. It is added to the vertex/tiler
- * chain by v9_prerast_add_job() as a barrier: it waits for every earlier job
- * of the batch. Indirect jobs get their workgroup counts from
- * panlib_v9_prerast_indirect(), which must be added before them. */
-static struct pan_ptr
-v9_prerast_job(struct panvk_cmd_buffer *cmdbuf,
-               const struct panvk_shader_variant *cs, uint64_t res_table,
-               uint64_t push, uint32_t x, uint32_t y, uint32_t z,
-               bool indirect)
-{
-   struct pan_compute_dim dim = {x, y, z};
-   uint64_t tsd =
-      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, cs, &dim, indirect);
-   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
-
-   if (!tsd || !job.gpu)
-      return (struct pan_ptr){0};
-
-   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
-      cfg.workgroup_size_x = MAX2(cs->cs.local_size.x, 1);
-      cfg.workgroup_size_y = MAX2(cs->cs.local_size.y, 1);
-      cfg.workgroup_size_z = MAX2(cs->cs.local_size.z, 1);
-      cfg.workgroup_count_x = x;
-      cfg.workgroup_count_y = y;
-      cfg.workgroup_count_z = z;
-      cfg.allow_merging_workgroups =
-         PANVK_PERF(V9_JM_MERGE_WG) && cs->info.cs.allow_merging_workgroups;
-      cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
-      cfg.compute.resources = res_table;
-      cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);
-      cfg.compute.thread_storage = tsd;
-      cfg.compute.fau = push;
-      cfg.compute.fau_count = cs->fau.total_count;
-   }
-   return job;
-}
-
-static void
-v9_prerast_add_job(struct panvk_cmd_buffer *cmdbuf, struct pan_ptr *job)
-{
-   struct panvk_batch *batch = cmdbuf->cur_batch;
-
-   util_dynarray_append(&batch->jobs, job->cpu);
-   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, false, 0, 0,
-                  job, false);
-}
-
-/* Fills the panvk_gpu_prerast_params of a direct draw, like the STORE_PARAM
- * list of CSF gpu_prerast_vs(). */
-static void
-v9_prerast_fill_params(const struct panvk_draw_info *src,
-                       const struct panvk_shader *shader, uint64_t records,
-                       uint64_t indices, struct panvk_gpu_prerast_params *p)
-{
-   memset(p, 0, sizeof(*p));
-   p->vertex.index_buffer = src->index.buffer_dev_addr;
-   p->vertex.index_size_B = src->index.index_size;
-   p->vertex.index_buffer_range_el =
-      src->index.index_size ? src->index.buffer_size / src->index.index_size
-                            : 0;
-   p->vertex.verts_per_instance = src->vertex.count;
-   p->vertex.output_buffer = records;
-   p->vertex.outputs = shader->gpu_prerast.io.outputs_written;
-   /* JM draw infos carry the index offset in bytes, the params (like CSF
-    * draw infos) in indices. */
-   p->index_offset =
-      src->index.index_size ? src->index.offset / src->index.index_size : 0;
-   p->vertex_count = src->vertex.count;
-   p->instance_count = src->instance.count;
-   p->first_instance = src->instance.base;
-   p->generated_indices = indices;
-   p->restart_index = src->index.index_size == 1   ? UINT8_MAX
-                      : src->index.index_size == 2 ? UINT16_MAX
-                                                   : UINT32_MAX;
-   p->primitive_restart = src->index.restart_enable;
-   p->record_capacity =
-      panvk_gpu_prerast_record_capacity(shader->gpu_prerast.io.record_stride);
-   p->draw_id = src->indirect.draw_index;
-}
-
-/* VS (or TES) descriptors and resource table for the lowered variant. */
-static VkResult
-v9_prerast_prepare_vs_descs(struct panvk_cmd_buffer *cmdbuf,
-                            const struct panvk_draw_info *info)
-{
-   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   VkResult result = panvk_per_arch(cmd_prepare_push_descs)(
-      cmdbuf, desc_state, vs->desc_info.used_set_mask);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = v9_prepare_vs_driver_set(cmdbuf, info->instance.base, true);
-   if (result != VK_SUCCESS)
-      return result;
-
-   return panvk_per_arch(cmd_prepare_shader_res_table)(
-      cmdbuf, desc_state, &vs->desc_info, &cmdbuf->state.gfx.vs.desc, 1);
-}
-
-/* Lowered VS of a draw: one invocation per vertex and instance, records at
- * arena + PANVK_GPU_PRERAST_RECORD_OFFSET. Fills the per-draw params (the
- * counts of an indirect draw come from panlib_v9_prerast_indirect()) and
- * prepares the job, the caller adds it. */
-struct v9_prerast_vs_job {
-   uint64_t params;
-   struct panvk_gpu_prerast_params *params_cpu;
-   uint64_t push;
-   struct pan_ptr job;
-};
-
-static bool
-v9_prerast_vs(struct panvk_cmd_buffer *cmdbuf,
-              const struct panvk_draw_info *src, uint64_t arena,
-              struct v9_prerast_vs_job *out)
-{
-   const struct panvk_shader *shader = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader_variant *lowered =
-      panvk_shader_gpu_prerast_variant(shader, PANVK_VS_VARIANT_GPU_LOWERED);
-   const uint64_t records = arena + PANVK_GPU_PRERAST_RECORD_OFFSET;
-   const uint64_t indices = arena + PANVK_GPU_PRERAST_INDEX_OFFSET;
-   const bool indirect = src->indirect.buffer_dev_addr != 0;
-
-   struct pan_ptr params = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc,
-      PANVK_V9_PRERAST_DIVISORS_OFFSET + MAX_VS_ATTRIBS * sizeof(uint32_t), 64);
-   if (!params.gpu)
-      return false;
-   v9_prerast_fill_params(src, shader, records, indices, params.cpu);
-   /* Per attribute slot for the lowered VS
-    * (panvk_v9_prerast_sw_divisor_intr()): 0 = vertex rate, else the
-    * instance divisor (1 for divisor 0, whose stride is 0). */
-   const struct vk_vertex_input_state *vi =
-      cmdbuf->vk.dynamic_graphics_state.vi;
-   uint32_t *divs =
-      (uint32_t *)((uint8_t *)params.cpu + PANVK_V9_PRERAST_DIVISORS_OFFSET);
-   for (uint32_t i = 0; i < MAX_VS_ATTRIBS; i++) {
-      const struct vk_vertex_binding_state *b =
-         &vi->bindings[vi->attributes[i].binding];
-      divs[i] = (vi->attributes_valid & BITFIELD_BIT(i)) &&
-                      b->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE
-                   ? MAX2(b->divisor, 1)
-                   : 0;
-   }
-   /* jm-v7 118: a CPU split chunk starts this many instances into the API
-    * draw (0 otherwise). An indirect draw gets chunk_instance from
-    * panlib_v9_prerast_indirect(). */
-   if (!indirect)
-      ((struct panvk_gpu_prerast_params *)params.cpu)->chunk_instance =
-         cmdbuf->state.gpu_prerast_inst_base;
-
-   if (v9_prerast_prepare_vs_descs(cmdbuf, src) != VK_SUCCESS)
-      return false;
-
-   panvk_per_arch(cmd_prepare_draw_sysvals)(
-      cmdbuf, src, panvk_shader_only_variant(get_fs(cmdbuf)));
-   cmdbuf->state.gfx.sysvals.gpu_prerast_params = params.gpu;
-   cmdbuf->state.gfx.sysvals.gpu_prerast_records = records;
-
-   struct pan_ptr push;
-   if (panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, lowered, &push,
-                                                     1) != VK_SUCCESS)
-      return false;
-
-   out->params = params.gpu;
-   out->params_cpu = params.cpu;
-   out->push = push.gpu;
-   out->job = v9_prerast_job(cmdbuf, lowered,
-                             cmdbuf->state.gfx.vs.desc.res_table, push.gpu,
-                             indirect ? 1 : src->vertex.count,
-                             indirect ? 1 : src->instance.count, 1, indirect);
-   return out->job.gpu != 0;
-}
-
-/* GS kernel of a draw, CSF gpu_prerast_gs_run(): one invocation per input
- * vertex slot, instance and GS invocation, reading the lowered VS records and
- * appending strips to arena + PANVK_GPU_PRERAST_GS_RECORD_OFFSET/_INDEX_OFFSET.
- * The GS params and the generated draw command live in per-draw memory, not
- * the arena: the CPU fills the params, a fill job zeroes the draw command
- * the kernel appends to (so a resubmitted command buffer starts from 0). The
- * job is prepared here and added by the caller. After Noysz/panvk-g99-jm
- * 0063/0065. */
-struct v9_prerast_gs_job {
-   uint64_t params;
-   uint64_t draw;
-   struct pan_ptr job;
-};
-
-static bool
-v9_prerast_gs(struct panvk_cmd_buffer *cmdbuf,
-              const struct panvk_draw_info *src, uint64_t arena,
-              struct v9_prerast_gs_job *out)
-{
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   const struct panvk_gpu_prerast_gs_info *gsi = &gs->gpu_prerast.gs;
-   const struct panvk_shader_variant *kernel =
-      &gs->variants[PANVK_GS_VARIANT_KERNEL];
-   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-   struct panvk_shader_desc_state *gs_desc = &cmdbuf->state.gfx.gs.desc;
-   const bool indirect = src->indirect.buffer_dev_addr != 0;
-
-   if (panvk_per_arch(cmd_prepare_push_descs)(
-          cmdbuf, desc_state, gs->desc_info.used_set_mask) != VK_SUCCESS ||
-       v9_prepare_stage_driver_set(cmdbuf, gs, gs_desc) != VK_SUCCESS ||
-       panvk_per_arch(cmd_prepare_shader_res_table)(
-          cmdbuf, desc_state, &gs->desc_info, gs_desc, 1) != VK_SUCCESS)
-      return false;
-
-   struct pan_ptr params = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct panvk_gpu_prerast_gs_params), 64);
-   struct pan_ptr draw = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-   if (!params.gpu || !draw.gpu)
-      return false;
-
-   const struct panvk_pstats_query_state *pstats =
-      &cmdbuf->state.gfx.pstats_query;
-   struct panvk_gpu_prerast_gs_params *p = params.cpu;
-   *p = (struct panvk_gpu_prerast_gs_params){
-      .vs_records = arena + PANVK_GPU_PRERAST_RECORD_OFFSET,
-      .vs_outputs = vs->gpu_prerast.io.outputs_written,
-      .gen_indices = arena + PANVK_GPU_PRERAST_INDEX_OFFSET,
-      .records = arena + PANVK_GPU_PRERAST_GS_RECORD_OFFSET,
-      .indices = arena + PANVK_GPU_PRERAST_GS_INDEX_OFFSET,
-      .draw = draw.gpu,
-      /* panlib_v9_prerast_indirect() writes the counts of indirect draws. */
-      .vertex_count = indirect ? 0 : src->vertex.count,
-      .instance_count = indirect ? 0 : src->instance.count,
-      .primitive_restart = src->index.restart_enable,
-      .prim = src->prim,
-      .cap_slots = panvk_gpu_prerast_gs_cap_slots(gsi),
-      .vs_record_capacity =
-         panvk_gpu_prerast_record_capacity(vs->gpu_prerast.io.record_stride),
-      .provoking_last = cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
-                        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
-      .prim_id_base = src->gpu_prerast_prim_base,
-      .raster_stream =
-         cmdbuf->vk.dynamic_graphics_state.rs.rasterization_stream,
-      .stats = {
-         panvk_pstats_counter_addr(
-            pstats, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT,
-            true),
-         panvk_pstats_counter_addr(
-            pstats, VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_PRIMITIVES_BIT,
-            true),
-         panvk_pstats_counter_addr(
-            pstats, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT, true),
-         panvk_pstats_counter_addr(
-            pstats, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT, true),
-      },
-      .prims_generated = cmdbuf->state.gfx.prims_generated_query.ptr,
-      .strips = arena + PANVK_GPU_PRERAST_GS_STRIP_OFFSET,
-   };
-
-   struct pan_ptr push;
-   if (panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, kernel, &push,
-                                                     1) != VK_SUCCESS)
-      return false;
-   if (shader_uses_sysval(kernel, graphics, gpu_prerast_params))
-      *(uint64_t *)((uint8_t *)push.cpu +
-                    shader_remapped_sysval_offset(
-                       kernel, sysval_offset(graphics, gpu_prerast_params))) =
-         params.gpu;
-
-   out->params = params.gpu;
-   out->draw = draw.gpu;
-   out->job = v9_prerast_job(cmdbuf, kernel, gs_desc->res_table, push.gpu,
-                             indirect ? 1 : src->vertex.count,
-                             indirect ? 1 : src->instance.count,
-                             gsi->invocations, indirect);
-   return out->job.gpu != 0;
-}
-
-/* Jobs before the GS kernel: zero its draw command, and with primitive
- * restart build the strip table (panlib_gs_strip_table()) from the lowered
- * VS indices. */
-static void
-v9_prerast_gs_prologue(struct panvk_cmd_buffer *cmdbuf,
-                       const struct panvk_draw_info *src, uint64_t arena,
-                       const struct v9_prerast_gs_job *gs)
-{
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-
-   panlib_fill_scalar(&ctx, panlib_1d(sizeof(VkDrawIndexedIndirectCommand) / 4),
-                      PANLIB_BARRIER_JM_BARRIER, gs->draw, 0);
-
-   if (src->gpu_prerast_prim_base_addr)
-      panlib_v9_copy32(
-         &ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-         gs->params + offsetof(struct panvk_gpu_prerast_gs_params, prim_id_base),
-         src->gpu_prerast_prim_base_addr);
-
-   if (src->index.restart_enable)
-      panlib_gs_strip_table(
-         &ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-         arena + PANVK_GPU_PRERAST_INDEX_OFFSET,
-         gs->params + offsetof(struct panvk_gpu_prerast_gs_params, vertex_count),
-         PANVK_GPU_PRERAST_GS_STRIP_CAP, src->prim,
-         arena + PANVK_GPU_PRERAST_GS_STRIP_OFFSET);
-}
-
-/* fillModeNonSolid, the polygon kernel of CSF gpu_prerast_vs(): one
- * invocation per lowered VS record, turning each triangle of the records
- * into PANVK_GPU_PRERAST_POLY_INDICES_PER_PRIM line or point indices (culled
- * like the rasterizer would) at arena + PANVK_GPU_PRERAST_POLY_INDEX_OFFSET,
- * and writing the draw command. The command lives in per-draw memory,
- * zeroed by a fill job first: an indirect draw past its count or empty runs
- * no kernel. Fills the poly params, prepares the job (added by the caller
- * after the lowered VS job) and returns the draw command, 0 on failure. */
-static uint64_t
-v9_prerast_poly(struct panvk_cmd_buffer *cmdbuf,
-                const struct panvk_draw_info *src, uint64_t arena,
-                const struct v9_prerast_vs_job *vs,
-                enum panvk_gpu_prerast_poly_mode mode, struct pan_ptr *job)
-{
-   const struct vk_dynamic_graphics_state *dyns =
-      &cmdbuf->vk.dynamic_graphics_state;
-   const struct panvk_shader_variant *polygon = panvk_shader_gpu_prerast_variant(
-      cmdbuf->state.gfx.vs.shader, PANVK_VS_VARIANT_GPU_POLYGON);
-   const bool indirect = src->indirect.buffer_dev_addr != 0;
-   struct pan_ptr draw = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-   struct pan_ptr push;
-
-   if (!draw.gpu ||
-       panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, polygon, &push,
-                                                     1) != VK_SUCCESS)
-      return 0;
-   if (shader_uses_sysval(polygon, graphics, gpu_prerast_params))
-      *(uint64_t *)((uint8_t *)push.cpu +
-                    shader_remapped_sysval_offset(
-                       polygon, sysval_offset(graphics, gpu_prerast_params))) =
-         vs->params;
-
-   struct panvk_gpu_prerast_params *p = vs->params_cpu;
-   p->poly.indices = arena + PANVK_GPU_PRERAST_POLY_INDEX_OFFSET;
-   p->poly.draw = draw.gpu;
-   p->poly.mode = mode;
-   p->poly.prim = src->prim;
-   p->poly.cull = dyns->rs.cull_mode;
-   p->poly.front_ccw = dyns->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-   p->poly.flip_y = dyns->vp.viewports[0].height < 0.0f;
-
-   *job = v9_prerast_job(cmdbuf, polygon, cmdbuf->state.gfx.vs.desc.res_table,
-                         push.gpu, indirect ? 1 : src->vertex.count,
-                         indirect ? 1 : src->instance.count, 1, indirect);
-   if (!job->gpu)
-      return 0;
-
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_fill_scalar(&ctx, panlib_1d(sizeof(VkDrawIndexedIndirectCommand) / 4),
-                      PANLIB_BARRIER_JM_BARRIER, draw.gpu, 0);
-   return draw.gpu;
-}
-
-/* panlib_xfb_capture() over the records the lowered VS or GS left, CSF
- * gpu_prerast_xfb() without the conditional rendering part (v9 has no
- * VK_EXT_conditional_rendering). */
-static void
-v9_prerast_xfb(struct panvk_cmd_buffer *cmdbuf,
-               const struct panvk_draw_info *src, uint64_t arena,
-               uint64_t params)
-{
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   const struct panvk_shader *last = gs ? gs : cmdbuf->state.gfx.vs.shader;
-   const struct panvk_gpu_prerast_xfb_info *xi = &last->gpu_prerast.xfb;
-   struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct panlib_xfb_params), 16);
-
-   if (!ptr.gpu)
-      return;
-
-   struct panlib_xfb_params *x = ptr.cpu;
-   memset(x, 0, sizeof(*x));
-   x->offsets = cmdbuf->state.gfx.xfb.offsets;
-   for (unsigned i = 0; i < PANLIB_XFB_MAX_BUFFERS; i++) {
-      x->buffers[i] = cmdbuf->state.gfx.xfb.buffers[i].addr;
-      x->sizes[i] = cmdbuf->state.gfx.xfb.buffers[i].size;
-      x->strides[i] = xi->stride[i];
-      x->buffer_to_stream |= xi->buffer_to_stream[i] << (2 * i);
-      x->queries[i] = cmdbuf->state.gfx.xfb.queries[i];
-   }
-   x->output_count = xi->output_count;
-   memcpy(x->outputs, xi->outputs, xi->output_count * sizeof(uint32_t));
-
-   if (gs) {
-      const struct panvk_gpu_prerast_gs_info *g = &gs->gpu_prerast.gs;
-
-      x->records = arena + PANVK_GPU_PRERAST_GS_RECORD_OFFSET;
-      x->counts = params + offsetof(struct panvk_gpu_prerast_gs_params,
-                                    vertex_count);
-      x->record_stride = g->record_stride;
-      x->record_capacity = panvk_gpu_prerast_gs_cap_slots(g);
-      x->prim = g->output_prim;
-      x->gs_max_vertices = g->max_vertices;
-      x->gs_invocations = g->invocations;
-   } else {
-      x->records = arena + PANVK_GPU_PRERAST_RECORD_OFFSET;
-      x->indices = arena + PANVK_GPU_PRERAST_INDEX_OFFSET;
-      x->counts =
-         params + offsetof(struct panvk_gpu_prerast_params, vertex_count);
-      x->record_stride = last->gpu_prerast.io.record_stride;
-      x->record_capacity = panvk_gpu_prerast_record_capacity(x->record_stride);
-      x->prim = src->prim;
-      x->restart = src->index.index_size && src->index.restart_enable;
-   }
-   x->active = 1;
-
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_xfb_capture(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, ptr.gpu);
-}
-
-/* Draws the records of a lowering. VS only: the generated indices (vertex
- * IDs of instance 0, ~0 at restarts) with the passthrough VS, gen_draw is
- * the VkDrawIndexedIndirectCommand panlib_v9_prerast_indirect() wrote for an
- * indirect draw, 0 for a direct one. GS: the strips with the GS passthrough,
- * gen_draw is the GS kernel's draw command. Polygon mode: the line or point
- * indices of v9_prerast_poly(), gen_draw is its draw command. */
-static void
-v9_prerast_draw_generated(struct panvk_cmd_buffer *cmdbuf,
-                          const struct panvk_draw_info *src, uint64_t arena,
-                          uint64_t gen_draw,
-                          enum panvk_gpu_prerast_poly_mode poly)
-{
-   struct panvk_draw_info generated = *src;
-
-   generated.index.buffer_dev_addr = arena + PANVK_GPU_PRERAST_INDEX_OFFSET;
-   generated.index.buffer_size =
-      PANVK_GPU_PRERAST_MAX_INVOCATIONS * sizeof(uint32_t);
-   generated.index.index_size = 4;
-   generated.index.offset = 0;
-   generated.vertex.base = 0;
-   generated.indirect.buffer_dev_addr = gen_draw;
-   generated.indirect.count_buffer_dev_addr = 0;
-   generated.indirect.draw_index = 0;
-   generated.gpu_prerast_generated = true;
-   cmdbuf->state.gfx.sysvals.gpu_prerast_records =
-      arena + PANVK_GPU_PRERAST_RECORD_OFFSET;
-
-   /* The GS strips: one instance, restart-separated, the count the kernel
-    * appended in gen_draw. */
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   if (gs) {
-      switch (gs->gpu_prerast.gs.output_prim) {
-      case MESA_PRIM_POINTS:
-         generated.prim = MESA_PRIM_POINTS;
-         break;
-      case MESA_PRIM_LINE_STRIP:
-         generated.prim = MESA_PRIM_LINE_STRIP;
-         break;
-      default:
-         generated.prim = MESA_PRIM_TRIANGLE_STRIP;
-         break;
-      }
-      generated.index.buffer_dev_addr = arena + PANVK_GPU_PRERAST_GS_INDEX_OFFSET;
-      generated.index.buffer_size =
-         PANVK_GPU_PRERAST_GS_INDEX_CAPACITY * sizeof(uint32_t);
-      generated.index.restart_enable = true;
-      generated.vertex.count = 1;
-      generated.instance.base = 0;
-      generated.instance.count = 1;
-      cmdbuf->state.gfx.sysvals.gpu_prerast_records =
-         arena + PANVK_GPU_PRERAST_GS_RECORD_OFFSET;
-   } else if (poly != PANVK_GPU_PRERAST_POLY_NONE) {
-      generated.prim = poly == PANVK_GPU_PRERAST_POLY_POINT ? MESA_PRIM_POINTS
-                                                            : MESA_PRIM_LINES;
-      generated.index.buffer_dev_addr =
-         arena + PANVK_GPU_PRERAST_POLY_INDEX_OFFSET;
-      generated.index.buffer_size = PANVK_GPU_PRERAST_MAX_INVOCATIONS *
-                                    PANVK_GPU_PRERAST_POLY_INDICES_PER_PRIM *
-                                    sizeof(uint32_t);
-      generated.index.restart_enable = true;
-      generated.vertex.count = 1;
-      generated.instance.base = 0;
-      generated.instance.count = 1;
-   }
-   gfx_state_set_dirty(cmdbuf, VS);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   v9_cmd_draw_layer(cmdbuf, &generated);
-   gfx_state_set_dirty(cmdbuf, VS);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-}
-
-/* panlib_v9_prerast_indirect() for an indirect draw: patches the params and
- * the lowered VS job, returns the generated draw command, 0 on failure. */
-static uint64_t
-v9_prerast_indirect(struct panvk_cmd_buffer *cmdbuf,
-                    const struct panvk_draw_info *src,
-                    const struct v9_prerast_vs_job *vs,
-                    const struct v9_prerast_gs_job *gs, uint64_t chunk,
-                    uint64_t poly_job)
-{
-   const struct panvk_shader *shader = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader_variant *lowered =
-      panvk_shader_gpu_prerast_variant(shader, PANVK_VS_VARIANT_GPU_LOWERED);
-   struct pan_ptr args = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct panlib_v9_prerast_patch), 16);
-   struct pan_ptr gen = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-   uint32_t inst_mask;
-   uint64_t inst_info, vs_attribs;
-
-   if (!args.gpu || !gen.gpu ||
-       !v9_inst_attr_info(cmdbuf, &inst_mask, &inst_info, &vs_attribs))
-      return 0;
-
-   static_assert(offsetof(struct panvk_gpu_prerast_params, instance_count) ==
-                    offsetof(struct panvk_gpu_prerast_params, vertex_count) + 4,
-                 "panlib_v9_prerast_indirect counts layout");
-   static_assert(offsetof(struct panvk_gpu_prerast_params, first_instance) ==
-                    offsetof(struct panvk_gpu_prerast_params, vertex_count) + 8,
-                 "panlib_v9_prerast_indirect counts layout");
-   static_assert(offsetof(struct panvk_gpu_prerast_params, index_offset) ==
-                    offsetof(struct panvk_gpu_prerast_params, vertex_count) + 20,
-                 "panlib_v9_prerast_indirect counts layout");
-   static_assert(offsetof(struct panvk_gpu_prerast_params, chunk_vertex) ==
-                    offsetof(struct panvk_gpu_prerast_params, vertex_count) + 32,
-                 "panlib_v9_prerast_indirect counts layout");
-   static_assert(offsetof(struct panvk_gpu_prerast_params, chunk_instance) ==
-                    offsetof(struct panvk_gpu_prerast_params, vertex_count) + 36,
-                 "panlib_v9_prerast_indirect counts layout");
-
-   struct panlib_v9_prerast_patch *a = args.cpu;
-   *a = (struct panlib_v9_prerast_patch){
-      .cmd = src->indirect.buffer_dev_addr,
-      .draw_count = src->indirect.count_buffer_dev_addr,
-      .counts =
-         vs->params + offsetof(struct panvk_gpu_prerast_params, vertex_count),
-      .verts_per_instance =
-         vs->params + offsetof(struct panvk_gpu_prerast_params,
-                               vertex.verts_per_instance),
-      .vs_job = vs->job.gpu,
-      .vs_attribs = vs_attribs,
-      .inst_attr_info = inst_info,
-      .gen_draw = gen.gpu,
-      .chunk = chunk,
-      .indexed = src->index.index_size != 0,
-      .draw_index = src->indirect.draw_index,
-      .capacity = panvk_gpu_prerast_record_capacity(
-         shader->gpu_prerast.io.record_stride),
-      .inst_attr_mask = inst_mask,
-   };
-   if (gs) {
-      const struct panvk_gpu_prerast_gs_info *gsi =
-         &cmdbuf->state.gfx.gs.shader->gpu_prerast.gs;
-
-      a->gs_job = gs->job.gpu;
-      a->gs_counts =
-         gs->params + offsetof(struct panvk_gpu_prerast_gs_params, vertex_count);
-      a->gs_invocations = gsi->invocations;
-      /* The GS slots bound the draw too, see gpu_prerast_can_lower(). */
-      a->capacity = MIN2(a->capacity,
-                         panvk_gpu_prerast_gs_cap_slots(gsi) / gsi->invocations);
-   } else if (poly_job) {
-      /* No GS with a polygon mode: the GS job slot sizes the polygon kernel
-       * job like the lowered VS one (z = 1). gs_counts takes the {vertex,
-       * instance} counts the kernel already wrote to the params. */
-      a->gs_job = poly_job;
-      a->gs_counts = a->counts;
-      a->gs_invocations = 1;
-   }
-   if (shader_uses_sysval(lowered, graphics, vs.first_vertex))
-      a->first_vertex_sysval =
-         vs->push + shader_remapped_sysval_offset(
-                       lowered, sysval_offset(graphics, vs.first_vertex));
-   if (shader_uses_sysval(lowered, graphics, vs.base_instance))
-      a->base_instance_sysval =
-         vs->push + shader_remapped_sysval_offset(
-                       lowered, sysval_offset(graphics, vs.base_instance));
-
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_v9_prerast_indirect(&ctx, panlib_1d(1),
-                              (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
-                              PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
-                              args.gpu);
-   return gen.gpu;
-}
-
-/* Multi-viewport form of v9_prerast_draw_generated(): panlib_vp_runs() sorts
- * the primitives of the records into viewport runs, as on CSF
- * (gpu_prerast_vp_prepare()), panlib_v9_vp_partition() packs them per
- * viewport, and each viewport gets one draw clamped to its depth range. One
- * draw when every viewport has the same range. counts is the VS params
- * {vertex count, instance count} or the GS draw command. */
-static void
-v9_prerast_draw_viewports(struct panvk_cmd_buffer *cmdbuf,
-                          const struct panvk_draw_info *src, uint64_t arena,
-                          uint64_t counts)
-{
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   const struct panvk_shader *vps =
-      panvk_prerast_viewport_shader(&cmdbuf->state.gfx);
-   const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(get_fs(cmdbuf));
-   const uint32_t vp_count =
-      MIN2(cmdbuf->vk.dynamic_graphics_state.vp.viewport_count,
-           PANLIB_VP_MAX_VIEWPORTS);
-   uint64_t in_indices, records, outputs;
-   uint32_t record_stride, prim, index_count = 0, out_count = 0;
-   uint32_t run_capacity = 0;
-   bool count_ok, per_instance;
-
-   if (gs) {
-      const struct panvk_gpu_prerast_gs_info *gsi = &gs->gpu_prerast.gs;
-      const uint32_t slots = panvk_gpu_prerast_gs_cap_slots(gsi);
-
-      count_ok = slots && gsi->index_stride &&
-                 !__builtin_mul_overflow(slots, gsi->index_stride,
-                                         &index_count);
-      /* A strip expands to 3 indices per triangle. */
-      out_count = gsi->output_prim == MESA_PRIM_TRIANGLE_STRIP &&
-                        index_count > 2
-                     ? (index_count - 2) * 3
-                     : index_count;
-      run_capacity = count_ok ? MIN2(out_count, PANLIB_VP_MAX_RUNS) : 0;
-      in_indices = arena + PANVK_GPU_PRERAST_GS_INDEX_OFFSET;
-      records = arena + PANVK_GPU_PRERAST_GS_RECORD_OFFSET;
-      outputs = gsi->outputs_written;
-      record_stride = gsi->record_stride;
-      prim = gsi->output_prim;
-      per_instance = false;
-   } else {
-      const struct panvk_gpu_prerast_io *io = &vps->gpu_prerast.io;
-
-      index_count = panvk_gpu_prerast_record_capacity(io->record_stride);
-      uint64_t total = index_count;
-      if (!src->indirect.buffer_dev_addr)
-         total = MIN2(total,
-                      (uint64_t)src->vertex.count * src->instance.count);
-      const uint32_t mult =
-         src->prim == MESA_PRIM_LINE_STRIP                 ? 2
-         : (src->prim == MESA_PRIM_TRIANGLE_STRIP ||
-            src->prim == MESA_PRIM_TRIANGLE_FAN)           ? 3
-                                                           : 1;
-      const uint32_t vpp = src->prim == MESA_PRIM_POINTS ? 1
-                           : (src->prim == MESA_PRIM_LINES ||
-                              src->prim == MESA_PRIM_LINE_STRIP)
-                              ? 2
-                              : 3;
-      count_ok = index_count && total && total * mult <= UINT32_MAX;
-      out_count = count_ok ? total * mult : 0;
-      run_capacity =
-         count_ok ? MIN2(DIV_ROUND_UP(out_count, vpp), PANLIB_VP_MAX_RUNS) : 0;
-      in_indices = arena + PANVK_GPU_PRERAST_INDEX_OFFSET;
-      records = arena + PANVK_GPU_PRERAST_RECORD_OFFSET;
-      outputs = io->outputs_written;
-      record_stride = io->record_stride;
-      prim = src->prim;
-      per_instance = true;
-   }
-
-   uint64_t run_bytes = 0, index_bytes = 0;
-   if (!count_ok || index_count > PANLIB_VP_MAX_INPUT_INDICES ||
-       out_count > PANLIB_VP_MAX_OUT_INDICES ||
-       !panlib_vp_run_bytes(run_capacity, &run_bytes) ||
-       !panvk_gpu_prerast_checked_size(out_count, sizeof(uint32_t), 4,
-                                       &index_bytes)) {
-      mesa_loge_once("panvk: viewport run list does not fit, draw discarded");
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   /* One draw when no viewport's depth clamp differs from viewport 0's. */
-   float z0_min, z0_max;
-   bool merged = true;
-   v9_viewport_depth_range(cmdbuf, 0, &z0_min, &z0_max);
-   for (uint32_t v = 1; v < vp_count; v++) {
-      float lo, hi;
-      v9_viewport_depth_range(cmdbuf, v, &lo, &hi);
-      merged &= lo == z0_min && hi == z0_max;
-   }
-
-   struct pan_ptr runs = panvk_cmd_alloc_dev_mem(cmdbuf, desc, run_bytes, 16);
-   struct pan_ptr out = panvk_cmd_alloc_dev_mem(cmdbuf, desc, index_bytes, 16);
-   struct pan_ptr part = {0};
-   if (!merged)
-      part = panvk_cmd_alloc_dev_mem(cmdbuf, desc, index_bytes, 16);
-   struct pan_ptr draws = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, PANLIB_VP_MAX_VIEWPORTS * 5 * sizeof(uint32_t), 16);
-   if (!runs.gpu || !out.gpu || (!merged && !part.gpu) || !draws.gpu) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   const struct panlib_vp_runs_launch_args args = {
-      .in_indices = in_indices,
-      .records = records,
-      .out_indices = out.gpu,
-      .header = runs.gpu,
-      .outputs_written = outputs,
-      .counts = counts,
-      .record_stride = record_stride,
-      .viewport_count = vp_count,
-      .prim = prim,
-      .provoking_last = cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
-                        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
-      .index_bound = index_count,
-      .index_capacity = out_count,
-      .run_capacity = run_capacity,
-      .per_instance = per_instance,
-      /* A VS has no PrimitiveID output (a TES has one): give the FS one that
-       * does not restart with each draw. */
-      .pack_prim_id = per_instance && fs && fs->info.fs.reads_primitive_id &&
-                      !(outputs & VARYING_BIT_PRIMITIVE_ID),
-      .prim_base = src->gpu_prerast_prim_base,
-   };
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_vp_runs_launch_struct(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-                                args);
-   panlib_v9_vp_partition(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-                          runs.gpu, out.gpu, merged ? 0 : part.gpu, draws.gpu,
-                          vp_count, merged);
-
-   struct panvk_draw_info generated = *src;
-   generated.prim = prim == MESA_PRIM_POINTS ? MESA_PRIM_POINTS
-                    : (prim == MESA_PRIM_LINE_STRIP || prim == MESA_PRIM_LINES)
-                       ? MESA_PRIM_LINES
-                       : MESA_PRIM_TRIANGLES;
-   generated.index.buffer_dev_addr = merged ? out.gpu : part.gpu;
-   generated.index.buffer_size = index_bytes;
-   generated.index.index_size = 4;
-   generated.index.offset = 0;
-   generated.index.restart_enable = false;
-   generated.vertex.base = 0;
-   generated.vertex.count = 1;
-   generated.instance.base = 0;
-   generated.instance.count = 1;
-   generated.indirect.count_buffer_dev_addr = 0;
-   generated.indirect.draw_index = 0;
-   generated.gpu_prerast_generated = true;
-
-   for (uint32_t v = 0; v < (merged ? 1 : vp_count); v++) {
-      cmdbuf->state.gfx.sysvals.gpu_prerast_records = records;
-      generated.indirect.buffer_dev_addr =
-         draws.gpu + v * 5 * sizeof(uint32_t);
-      generated.viewport_clamp = merged ? 0 : v + 1;
-      gfx_state_set_dirty(cmdbuf, VS);
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-      v9_cmd_draw_layer(cmdbuf, &generated);
-   }
-   gfx_state_set_dirty(cmdbuf, VS);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-}
-
-/* Lowers one draw that fits the arena (direct) or is dropped when it does
- * not (indirect, see panlib_v9_prerast_indirect()). */
-static void
-v9_prerast_draw_one(struct panvk_cmd_buffer *cmdbuf,
-                    const struct panvk_draw_info *src, uint64_t chunk)
-{
-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   const struct panvk_shader *shader = cmdbuf->state.gfx.vs.shader;
-   /* Committed at the first draw that needs it, at record time (before any
-    * submit can touch it), as on CSF. */
-   const uint64_t arena = panvk_priv_mem_dev_addr(
-      panvk_per_arch(device_gpu_prerast_arena)(dev, false));
-
-   if (!arena ||
-       !panvk_per_arch(gpu_prerast_can_lower)(cmdbuf, src,
-                                              &shader->gpu_prerast)) {
-      v9_prerast_unhandled("shader variants or arena missing");
-      return;
-   }
-
-   if (!cmdbuf->cur_batch)
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-
-   /* Patch, producer, capture, draw patch and draw jobs. */
-   if (cmdbuf->cur_batch->vtc_jc.job_index + 16 >= UINT16_MAX) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-
-   if (panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true) != VK_SUCCESS)
-      return;
-
-   const bool has_gs = cmdbuf->state.gfx.gs.shader != NULL;
-   const enum panvk_gpu_prerast_poly_mode poly = v9_prerast_poly_mode(cmdbuf, src);
-   struct v9_prerast_vs_job vs;
-   struct v9_prerast_gs_job gs;
-   struct pan_ptr poly_job = {0};
-   uint64_t gen_draw = 0, poly_draw = 0;
-   if (!v9_prerast_vs(cmdbuf, src, arena, &vs) ||
-       (has_gs && !v9_prerast_gs(cmdbuf, src, arena, &gs)) ||
-       (poly != PANVK_GPU_PRERAST_POLY_NONE &&
-        !(poly_draw = v9_prerast_poly(cmdbuf, src, arena, &vs, poly,
-                                      &poly_job))) ||
-       (src->indirect.buffer_dev_addr &&
-        !(gen_draw = v9_prerast_indirect(cmdbuf, src, &vs,
-                                         has_gs ? &gs : NULL, chunk,
-                                         poly_job.gpu)))) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-   v9_prerast_add_job(cmdbuf, &vs.job);
-   if (has_gs) {
-      v9_prerast_gs_prologue(cmdbuf, src, arena, &gs);
-      v9_prerast_add_job(cmdbuf, &gs.job);
-      gen_draw = gs.draw;
-   }
-   if (poly != PANVK_GPU_PRERAST_POLY_NONE) {
-      v9_prerast_add_job(cmdbuf, &poly_job);
-      gen_draw = poly_draw;
-   }
-
-   /* Captured once per draw: multiview and transform feedback are
-    * exclusive, a layered draw captures layer 0. */
-   if (src->layer_id == 0 && v9_prerast_xfb_active(cmdbuf))
-      v9_prerast_xfb(cmdbuf, src, arena, has_gs ? gs.params : vs.params);
-
-   /* Capture-only draws (rasterizer discard) have nothing to tile. */
-   if (cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
-      return;
-
-   /* A polygon-mode draw has no viewport runs, as on CSF: its passthrough
-    * still picks the viewport per vertex. */
-   if (v9_multi_viewport(cmdbuf) && poly == PANVK_GPU_PRERAST_POLY_NONE)
-      v9_prerast_draw_viewports(
-         cmdbuf, src, arena,
-         has_gs ? gs.draw
-                : vs.params + offsetof(struct panvk_gpu_prerast_params,
-                                       vertex_count));
-   else
-      v9_prerast_draw_generated(cmdbuf, src, arena, gen_draw, poly);
-}
-
-/* jm-v7 118: PANVK_V9_SPLIT_BASE_INST=0 = old (CPU split chunks drawn with
- * instance.base = firstInstance + offset). */
-static bool
-v9_split_keeps_base_instance(void)
-{
-   static int v = -1;
-   if (v < 0) {
-      const char *e = getenv("PANVK_V9_SPLIT_BASE_INST");
-      v = !(e && !strcmp(e, "0"));
-   }
-   return v;
-}
-
-/* Lowers a CPU split chunk that starts inst instances into the API draw,
- * the v9 form of CSF gpu_prerast_draw_split() (csf-v11 191). The chunk keeps
- * the API firstInstance, so gl_BaseInstance and the per-instance attribute
- * offsets (base * stride, v9_emit_vs_attrib()) stay the API ones, and the
- * offset goes to the lowered VS as params.chunk_instance, which it adds to
- * load_instance_id (the ID gl_InstanceIndex and the attribute fetch use).
- * Before, the chunk was drawn with instance.base = firstInstance + inst:
- * gl_BaseInstance was off by inst and an attribute with divisor d read
- * element firstInstance + inst + i / d instead of
- * firstInstance + (inst + i) / d.
- */
-static void
-v9_prerast_draw_split(struct panvk_cmd_buffer *cmdbuf,
-                      const struct panvk_draw_info *chunk, uint32_t inst)
-{
-   if (!v9_split_keeps_base_instance()) {
-      struct panvk_draw_info old = *chunk;
-      old.instance.base += inst;
-      v9_prerast_draw_one(cmdbuf, &old, 0);
-      return;
-   }
-
-   const uint32_t saved = cmdbuf->state.gpu_prerast_inst_base;
-   cmdbuf->state.gpu_prerast_inst_base = saved + inst;
-   v9_prerast_draw_one(cmdbuf, chunk, 0);
-   cmdbuf->state.gpu_prerast_inst_base = saved;
-}
-
-/* Fans over the arena: chunks of hub + window vertices, like CSF
- * gpu_prerast_split_fan(). */
-static void
-v9_prerast_split_fan(struct panvk_cmd_buffer *cmdbuf,
-                     const struct panvk_draw_info *draw, uint32_t max_verts)
-{
-   const uint32_t isz = draw->index.index_size;
-   /* First index in elements, the JM offset is in bytes. */
-   const uint32_t first = isz ? draw->index.offset / isz : 0;
-   const uint32_t win = max_verts - 1;
-   struct panvk_draw_info chunk = *draw;
-
-   chunk.index.index_size = 4;
-   chunk.index.offset = 0;
-   chunk.index.restart_enable = false;
-   chunk.instance.count = 1;
-
-   for (uint32_t inst = 0; inst < draw->instance.count; inst++) {
-      for (uint32_t s = 1; s + 1 < draw->vertex.count; s += win - 1) {
-         const uint32_t n = MIN2(win, draw->vertex.count - s);
-         struct pan_ptr ib = panvk_cmd_alloc_dev_mem(
-            cmdbuf, desc, (n + 1) * sizeof(uint32_t), 16);
-         if (!ib.gpu) {
-            vk_command_buffer_set_error(&cmdbuf->vk,
-                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
-            return;
-         }
-
-         /* The lowered VS job of the chunk is a barrier, it waits for this
-          * one. */
-         struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-         panlib_fan_chunk_indices(
-            &ctx, panlib_1d(DIV_ROUND_UP(n + 1, 64)), PANLIB_BARRIER_NONE,
-            ib.gpu, draw->index.buffer_dev_addr, isz,
-            isz ? draw->index.buffer_size / isz : 0,
-            first, first + s, n + 1);
-
-         chunk.index.buffer_dev_addr = ib.gpu;
-         chunk.index.buffer_size = (n + 1) * sizeof(uint32_t);
-         chunk.vertex.count = n + 1;
-         chunk.gpu_prerast_prim_base = s - 1;
-         v9_prerast_draw_split(cmdbuf, &chunk, inst);
-      }
-   }
-}
-
-static bool v9_prerast_reserve_jobs(struct panvk_cmd_buffer *cmdbuf,
-                                    uint32_t jobs);
-
-/* Topologies panlib_chunk_step() cuts by vertex range, as on CSF. */
-static bool
-v9_prerast_chunkable(enum mesa_prim prim)
-{
-   switch (prim) {
-   case MESA_PRIM_POINTS:
-   case MESA_PRIM_LINES:
-   case MESA_PRIM_TRIANGLES:
-   case MESA_PRIM_LINES_ADJACENCY:
-   case MESA_PRIM_TRIANGLES_ADJACENCY:
-   case MESA_PRIM_LINE_STRIP:
-   case MESA_PRIM_LINE_STRIP_ADJACENCY:
-   case MESA_PRIM_TRIANGLE_STRIP:
-   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
-      return true;
-   default:
-      return false;
-   }
-}
-
-/* Indirect draws, the JM form of CSF gpu_prerast_chunk_loop(). JM has no
- * loop: V9_PRERAST_INDIRECT_CHUNKS iterations are unrolled into the job
- * chain, each a panlib_chunk_step() planning the next chunk of the draw (at
- * most max_verts vertices x instances) and the lowering of
- * that chunk as an indirect draw. A draw the arena holds is one chunk. The
- * iterations past the end of the draw get an empty chunk, whose jobs
- * panlib_v9_prerast_indirect() makes NULL jobs. No CPU reads anything back.
- * ponytail: a draw needing more chunks loses the rest, as when it was
- * dropped whole before; a GPU job chain jump back to the step would lift the
- * bound. Without a GS, gl_PrimitiveID restarts at 0 in each chunk (the GPU
- * prim_base only reaches the GS, as on CSF).
- */
-#define V9_PRERAST_INDIRECT_CHUNKS 8
-/* Bound of the GPU chunks of one direct draw (strips with restart), so that a
- * draw cannot blow up the command buffer. */
-#define V9_PRERAST_DIRECT_CHUNKS 1024
-
-static void
-v9_prerast_chunked(struct panvk_cmd_buffer *cmdbuf,
-                   const struct panvk_draw_info *draw, uint32_t max_verts,
-                   uint32_t chunks)
-{
-   const bool indexed = draw->index.index_size != 0;
-   struct pan_ptr cd =
-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(struct panlib_chunk_draw), 16);
-   if (!cd.gpu) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   /* A direct draw gets its draw command written here. */
-   uint64_t src = draw->indirect.buffer_dev_addr;
-   if (!src) {
-      struct pan_ptr rec =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, 5 * sizeof(uint32_t), 4);
-      if (!rec.gpu) {
-         vk_command_buffer_set_error(&cmdbuf->vk,
-                                     VK_ERROR_OUT_OF_DEVICE_MEMORY);
-         return;
-      }
-
-      uint32_t *r = rec.cpu;
-      r[0] = draw->vertex.count;
-      r[1] = draw->instance.count;
-      if (indexed) {
-         /* JM draw infos carry the index offset in bytes. */
-         r[2] = draw->index.offset / draw->index.index_size;
-         r[3] = draw->vertex.base;
-         r[4] = draw->instance.base;
-      } else {
-         r[2] = draw->vertex.base;
-         r[3] = draw->instance.base;
-         r[4] = 0;
-      }
-      src = rec.gpu;
-   }
-
-#define CD(f) (cd.gpu + offsetof(struct panlib_chunk_draw, f))
-   struct panlib_chunk_draw *c = cd.cpu;
-   memset(c, 0, sizeof(*c));
-   c->index_buffer = draw->index.buffer_dev_addr;
-   /* v9_count_draw_queries() counted the primitives generated. */
-   c->prims_generated = 0;
-   c->indexed = indexed;
-   c->max_verts = max_verts;
-   c->prim = draw->prim;
-   c->restart = indexed && draw->index.restart_enable;
-   c->index_size = draw->index.index_size;
-   c->index_count_el =
-      indexed ? draw->index.buffer_size / draw->index.index_size : 0;
-   c->view_count = 1;
-   c->max_insts = UINT32_MAX;
-   /* ponytail: a mid-strip cut of a triangle strip with adjacency changes
-    * the winding parity and end adjacency, as the cuts without restart do. */
-   c->cut_tail = draw->prim != MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
-
-   /* What the lowering sees: an indirect draw that is one chunk of the API
-    * draw. The chunk start is added to the VS invocation IDs, so the base
-    * vertex and base instance stay the API ones. */
-   struct panvk_draw_info chunk = *draw;
-   chunk.index.offset = 0;
-   chunk.vertex.base = 0;
-   chunk.vertex.count = 1;
-   chunk.instance.base = 0;
-   chunk.instance.count = 1;
-   chunk.indirect.buffer_dev_addr = CD(draw);
-   chunk.indirect.count_buffer_dev_addr = 0;
-   chunk.indirect.draw_count = 1;
-   chunk.indirect.stride = 5 * sizeof(uint32_t);
-   chunk.pstats_counted = true;
-   chunk.prims_generated_counted = true;
-   chunk.gpu_prerast_prim_base = 0;
-   if (cmdbuf->state.gfx.gs.shader)
-      chunk.gpu_prerast_prim_base_addr = CD(prim_base);
-
-   if (!v9_prerast_reserve_jobs(cmdbuf, 2))
-      return;
-
-   /* The cut happens on the GPU, the CPU cannot tell when: say it once. */
-   if (draw->indirect.buffer_dev_addr)
-      mesa_logw_once("panvk: v9 indirect gpu_prerast draws (GS, transform "
-                     "feedback, polygon mode, viewport select, VS stores) are "
-                     "drawn in at most %u chunks of %u vertices; the rest of "
-                     "a larger draw is dropped",
-                     chunks, max_verts);
-
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_chunk_setup(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, cd.gpu,
-                      src, draw->indirect.count_buffer_dev_addr,
-                      draw->indirect.draw_index);
-
-   for (uint32_t i = 0; i < chunks; i++) {
-      if (!v9_prerast_reserve_jobs(cmdbuf, 2))
-         return;
-
-      ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-      panlib_chunk_step(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, cd.gpu);
-      v9_prerast_draw_one(cmdbuf, &chunk, CD(chunk_vertex));
-   }
-#undef CD
-}
-
-/* Direct draws the arena does not hold are split on the CPU, the CPU half of
- * CSF gpu_prerast_split(); indirect ones on the GPU, see
- * v9_prerast_chunked(). Direct strips with primitive restart over the arena
- * are not lowered.
- */
-static void
-v9_prerast_draw(struct panvk_cmd_buffer *cmdbuf,
-                const struct panvk_draw_info *draw)
-{
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   uint32_t max_verts =
-      panvk_gpu_prerast_record_capacity(vs->gpu_prerast.io.record_stride);
-   if (gs)
-      max_verts = MIN2(max_verts,
-                       panvk_gpu_prerast_gs_cap_slots(&gs->gpu_prerast.gs) /
-                          gs->gpu_prerast.gs.invocations);
-
-   uint32_t align, overlap, prim_div;
-   panlib_chunk_topology(draw->prim, &align, &overlap, &prim_div);
-
-   /* v9_draw_indirect_unrolled() hands over one draw at a time. */
-   if (draw->indirect.buffer_dev_addr) {
-      if (!draw->fits_arena && v9_prerast_chunkable(draw->prim) &&
-          max_verts >= overlap + align)
-         v9_prerast_chunked(cmdbuf, draw, max_verts,
-                            V9_PRERAST_INDIRECT_CHUNKS);
-      else
-         v9_prerast_draw_one(cmdbuf, draw, 0);
-      return;
-   }
-
-   if ((uint64_t)draw->vertex.count * draw->instance.count <= max_verts) {
-      v9_prerast_draw_one(cmdbuf, draw, 0);
-      return;
-   }
-
-   struct panvk_draw_info chunk = *draw;
-   if (draw->vertex.count <= max_verts) {
-      const uint32_t step = max_verts / draw->vertex.count;
-      for (uint32_t i = 0; i < draw->instance.count; i += step) {
-         chunk.instance.count = MIN2(step, draw->instance.count - i);
-         v9_prerast_draw_split(cmdbuf, &chunk, i);
-      }
-      return;
-   }
-
-   if (draw->prim == MESA_PRIM_TRIANGLE_FAN &&
-       !(draw->index.index_size && draw->index.restart_enable) &&
-       max_verts >= 3) {
-      v9_prerast_split_fan(cmdbuf, draw, max_verts);
-      return;
-   }
-
-   const uint32_t step =
-      max_verts > overlap ? (max_verts - overlap) / align * align : 0;
-   if (!step || draw->prim == MESA_PRIM_TRIANGLE_FAN ||
-       draw->prim == MESA_PRIM_PATCHES) {
-      v9_prerast_unhandled("vertex count over the arena capacity");
-      return;
-   }
-
-   /* Restart indices cut the strips where the index buffer says: chunked on
-    * the GPU like an indirect draw. With cut_tail every chunk but the last
-    * two of an instance moves on by at least step / 2 vertices. */
-   if (overlap && draw->index.index_size && draw->index.restart_enable) {
-      if (draw->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY) {
-         v9_prerast_unhandled("vertex count over the arena capacity");
-         return;
-      }
-      const uint64_t chunks =
-         (DIV_ROUND_UP((uint64_t)draw->vertex.count, MAX2(step / 2, 1)) + 2) *
-         draw->instance.count;
-      if (chunks > V9_PRERAST_DIRECT_CHUNKS) {
-         v9_prerast_unhandled("restart strip with too many chunks");
-         return;
-      }
-      v9_prerast_chunked(cmdbuf, draw, max_verts, chunks);
-      return;
-   }
-
-   chunk.instance.count = 1;
-   for (uint32_t inst = 0; inst < draw->instance.count; inst++) {
-      for (uint32_t i = 0; i + overlap < draw->vertex.count; i += step) {
-         chunk.vertex.count = MIN2(step + overlap, draw->vertex.count - i);
-         if (draw->index.index_size)
-            chunk.index.offset = draw->index.offset + i * draw->index.index_size;
-         else
-            chunk.vertex.base = draw->vertex.base + i;
-         chunk.gpu_prerast_prim_base = i / prim_div;
-         v9_prerast_draw_split(cmdbuf, &chunk, inst);
-      }
-   }
-}
-
-/* Room for the next jobs in the 16-bit job index space of the batch, and a
- * TLS descriptor for them. */
-static bool
-v9_prerast_reserve_jobs(struct panvk_cmd_buffer *cmdbuf, uint32_t jobs)
-{
-   if (!cmdbuf->cur_batch)
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-
-   if (cmdbuf->cur_batch->vtc_jc.job_index + jobs >= UINT16_MAX) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-
-   return panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true) == VK_SUCCESS;
-}
-
-/* Tessellation on v9 JM. CSF gpu_prerast_tess() runs the chunks of a draw
- * as a command stream loop until the kernels clear "more". JM has no loop:
- * the iterations are unrolled into the job chain, each one the jobs of a CSF
- * iteration, every job a barrier. An iteration past the end of the draw finds
- * nothing left: panlib_tess_step() zeroes the VS and TCS grids, whose patch
- * jobs then make them NULL jobs, the tessellator kernels return at once and
- * panlib_tess_draw() writes an empty draw that the draw patch makes a NULL
- * job. No CPU reads anything back.
- *
- * Chunks are sized on the GPU from the real tessellation levels: a chunk
- * plans up to V9_TESS_CHUNK_PATCHES patches, and panlib_tess_draw() keeps the
- * longest run of them whose indices fit the index budget of the arena
- * (idx_limit), handing the rest to the next chunk. Low levels thus take few
- * iterations, the worst case (every patch at level 64) still fits.
- *
- * Direct draws get the iterations of that worst case, at most
- * V9_TESS_MAX_ITERATIONS; indirect draws V9_TESS_INDIRECT_ITERATIONS. A
- * draw whose real output needs more loses the rest.
- * ponytail: fixed bounds, JM has no job chain loop.
- *
- * When the TES output goes through gpu_prerast again (GS, transform
- * feedback, viewport select, TES stores), an iteration lowers at most one
- * arena of tessellator indices (range), a chunk over it takes several
- * iterations. After Noysz/panvk-g99-jm 0062/0065 (libpoly kernels in the
- * vertex/tiler chain), on the shared chunked kernels of csf-v11.
- */
-#define V9_TESS_CHUNK_PATCHES 4096
-#define V9_TESS_INDIRECT_ITERATIONS 32
-#define V9_TESS_MAX_ITERATIONS 1024
-/* Jobs of one iteration, including a nested GS lowering and its draw. */
-#define V9_TESS_ITERATION_JOBS 32
-
-/* jm-v7 0142: PANVK_V9_TESS_EXACT=0 = old (direct tess draws plan
- * iterations for chunk cuts that cannot happen, and run the VS, TCS and
- * tessellator jobs, empty, in every iteration). */
-static bool
-v9_tess_exact_on(void)
-{
-   static int v = -1;
-   if (v < 0) {
-      const char *e = getenv("PANVK_V9_TESS_EXACT");
-      v = !(e && !strcmp(e, "0"));
-   }
-   return v;
-}
-
-/* The v9 tess arena: per-patch TCS outputs, counts and point allocations for
- * the patches of a chunk, then an index budget shared by the chunk and the
- * domain points of those indices. A patch has no more domain points than
- * indices, so the heap holds the points of any run of patches that fits the
- * index budget. Returns the patches per chunk, 0 if the arena is too small.
- */
-static uint32_t
-v9_tess_layout(uint64_t arena, uint32_t tcs_stride_B, uint32_t vs_record_stride,
-               uint32_t patch_size, struct panvk_gpu_prerast_tess_layout *l)
-{
-   const uint64_t data = PANVK_GPU_PRERAST_TESS_ARENA_SIZE -
-                         PANVK_GPU_PRERAST_TESS_DATA_OFFSET - 4 * 16;
-   const uint64_t per_patch =
-      tcs_stride_B + 2 * sizeof(uint32_t) + 16 /* point alloc alignment */;
-   const uint32_t patches = MIN3(
-      panvk_gpu_prerast_record_capacity(vs_record_stride) / patch_size,
-      V9_TESS_CHUNK_PATCHES, data / 2 / per_patch);
-   uint64_t off = arena + PANVK_GPU_PRERAST_TESS_DATA_OFFSET;
-
-   if (!patches)
-      return 0;
-
-   l->tcs = off;
-   off += ALIGN_POT((uint64_t)patches * tcs_stride_B, 16);
-   l->counts = off;
-   off += ALIGN_POT((uint64_t)patches * sizeof(uint32_t), 16);
-   l->coord_allocs = off;
-   off += ALIGN_POT((uint64_t)patches * sizeof(uint32_t), 16);
-
-   const uint64_t left =
-      arena + PANVK_GPU_PRERAST_TESS_ARENA_SIZE - off - patches * 16 - 64;
-   const uint64_t indices =
-      left / (sizeof(uint32_t) + sizeof(struct poly_tess_point));
-   if (indices < PANVK_GPU_PRERAST_TESS_MAX_INDICES)
-      return 0;
-
-   l->heap = off;
-   l->heap_size =
-      indices * sizeof(struct poly_tess_point) + patches * 16 + 16;
-   off += ALIGN_POT((uint64_t)l->heap_size, 16);
-   l->index = off;
-   l->index_size = indices * sizeof(uint32_t);
-   assert(off + l->index_size <= arena + PANVK_GPU_PRERAST_TESS_ARENA_SIZE);
-   return patches;
-}
-
-static void
-v9_tess_draw(struct panvk_cmd_buffer *cmdbuf,
-             const struct panvk_draw_info *draw)
-{
-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   const struct vk_dynamic_graphics_state *dyns =
-      &cmdbuf->vk.dynamic_graphics_state;
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *tcs = cmdbuf->state.gfx.tcs.shader;
-   const struct panvk_shader *tes = cmdbuf->state.gfx.tes.shader;
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-   const uint64_t arena = panvk_priv_mem_dev_addr(
-      panvk_per_arch(device_gpu_prerast_arena)(dev, true));
-
-   if (!vs || !tcs || !tes || !tcs->gpu_prerast.tess.compiled ||
-       !vs->gpu_prerast.lowered_vs_compiled || !arena) {
-      v9_prerast_unhandled("tessellation shaders missing");
-      return;
-   }
-
-   const struct panvk_gpu_prerast_tess_info *tc = &tcs->gpu_prerast.tess;
-   const struct panvk_gpu_prerast_tess_info *te = &tes->gpu_prerast.tess;
-   const uint32_t domain =
-      te->domain != PANVK_GPU_PRERAST_TESS_UNSET ? te->domain : tc->domain;
-   const uint32_t spacing =
-      te->spacing != PANVK_GPU_PRERAST_TESS_UNSET ? te->spacing : tc->spacing;
-   const bool points = te->point_mode || tc->point_mode;
-   const bool ccw =
-      (te->ccw || tc->ccw) !=
-      (dyns->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT);
-   const uint32_t ps = MAX2(dyns->ts.patch_control_points, 1);
-   struct panvk_gpu_prerast_tess_layout l;
-   const uint32_t max_patches = v9_tess_layout(
-      arena, tc->stride_el * 4, vs->gpu_prerast.io.record_stride, ps, &l);
-
-   if (domain == PANVK_GPU_PRERAST_TESS_UNSET ||
-       spacing == PANVK_GPU_PRERAST_TESS_UNSET || !max_patches) {
-      v9_prerast_unhandled("tessellation state");
-      return;
-   }
-
-   const bool indirect = draw->indirect.buffer_dev_addr != 0;
-   const bool indexed = draw->index.index_size != 0;
-   if (!indirect && (draw->vertex.count < ps || !draw->instance.count))
-      return;
-
-   /* The draw of the tessellator output, one index range per iteration. */
-   struct panvk_draw_info out = *draw;
-   out.prim = points        ? MESA_PRIM_POINTS
-              : domain == 2 ? MESA_PRIM_LINES
-                            : MESA_PRIM_TRIANGLES;
-   out.index.index_size = 4;
-   out.index.offset = 0;
-   out.index.restart_enable = false;
-   out.vertex.base = 0;
-   out.vertex.count = 1;
-   out.instance.base = 0;
-   out.instance.count = 1;
-   out.indirect.count_buffer_dev_addr = 0;
-   out.indirect.draw_count = 1;
-   out.indirect.draw_index = 0;
-   out.pstats_counted = true;
-   out.prims_generated_counted = true;
-   out.gpu_prerast_prim_base = 0;
-   out.gpu_prerast_prim_base_addr = 0;
-   /* An index range is at most range indices, see below. */
-   out.fits_arena = true;
-
-   const uint32_t vpp = mesa_vertices_per_prim(out.prim);
-
-   /* What v9_cmd_draw_layer() does with the TES output. */
-   cmdbuf->state.gfx.vs.shader = tes;
-   const bool nested = v9_prerast_needed(cmdbuf, &out) ||
-                       v9_prerast_side_effects(cmdbuf, &out);
-   cmdbuf->state.gfx.vs.shader = vs;
-
-   uint32_t range = 0;
-   if (nested) {
-      /* Same vertex budget as v9_prerast_draw(). */
-      uint32_t verts =
-         panvk_gpu_prerast_record_capacity(tes->gpu_prerast.io.record_stride);
-      if (gs)
-         verts = MIN2(verts, panvk_gpu_prerast_gs_cap_slots(&gs->gpu_prerast.gs) /
-                                MAX2(gs->gpu_prerast.gs.invocations, 1));
-      range = verts / vpp * vpp;
-      if (!range) {
-         v9_prerast_unhandled("tessellation output range");
-         return;
-      }
-   }
-
-   /* Worst case of the GPU chunk plan: every patch at the maximum level, so
-    * a chunk keeps min_keep patches. A chunk cut inside an instance costs one
-    * more for the rest of that instance, and a chunk over the range one more
-    * iteration per range of indices. */
-   const uint32_t idx_limit = l.index_size / sizeof(uint32_t);
-   const uint32_t min_keep = MAX2(
-      MIN2(max_patches, idx_limit / PANVK_GPU_PRERAST_TESS_MAX_INDICES), 1);
-   uint64_t iters = V9_TESS_INDIRECT_ITERATIONS;
-   /* jm-v7 0142: a direct draw whose patches fit one chunk, at any level. */
-   bool one_chunk = false;
-   if (!indirect) {
-      const uint32_t ppi = draw->vertex.count / ps;
-      const uint64_t patches = (uint64_t)ppi * draw->instance.count;
-      const uint64_t planned =
-         ppi <= max_patches
-            ? DIV_ROUND_UP((uint64_t)draw->instance.count,
-                           MIN2(max_patches / ppi, PANLIB_CHUNK_MAX_INSTANCES))
-            : (uint64_t)draw->instance.count *
-                 DIV_ROUND_UP((uint64_t)ppi, max_patches);
-
-      /* jm-v7 0142: panlib_tess_draw() cuts a chunk at idx_limit only when
-       * its patches can pass it at the maximum level. When no chunk can
-       * (chunks hold at most max_patches), the GPU runs exactly the planned
-       * chunks, and each needs one iteration plus one per further range, so
-       * the 2 x patches / min_keep iterations for cuts would run empty.
-       * PANVK_V9_TESS_EXACT=0 = old. */
-      const bool cuts = (uint64_t)MIN2(max_patches, patches) *
-                           PANVK_GPU_PRERAST_TESS_MAX_INDICES > idx_limit;
-      const bool exact = v9_tess_exact_on();
-      one_chunk = exact && !cuts && planned == 1;
-      iters = planned + (!exact || cuts ? 2 * DIV_ROUND_UP(patches, min_keep) : 0);
-      if (range)
-         iters += DIV_ROUND_UP(patches * PANVK_GPU_PRERAST_TESS_MAX_INDICES,
-                               range);
-      if (iters > V9_TESS_MAX_ITERATIONS) {
-         mesa_logw_once("panvk: v9 tessellated draws get at most %u "
-                        "iterations of up to %u patches; the output past "
-                        "them is dropped",
-                        V9_TESS_MAX_ITERATIONS, max_patches);
-         iters = V9_TESS_MAX_ITERATIONS;
-      }
-   } else {
-      mesa_logw_once("panvk: v9 indirect tessellated draws get at most %u "
-                     "iterations of up to %u patches; the output past them "
-                     "is dropped",
-                     V9_TESS_INDIRECT_ITERATIONS, max_patches);
-   }
-
-   struct pan_ptr td = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct panlib_tess_draw), 16);
-   /* Direct draws have no app buffer to read the counts from. */
-   struct pan_ptr direct_draw = {0};
-   if (!indirect)
-      direct_draw =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, 5 * sizeof(uint32_t), 4);
-   if (!td.gpu || (!indirect && !direct_draw.gpu)) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-#define TD(f) (td.gpu + offsetof(struct panlib_tess_draw, f))
-   const struct panvk_pstats_query_state *pstats =
-      &cmdbuf->state.gfx.pstats_query;
-   struct panlib_tess_draw *t = td.cpu;
-
-   /* ponytail: the TES invocation count is a 32-bit add from the
-    * tessellator, it wraps past 4G domain points per query.
-    */
-   memset(t, 0, sizeof(*t));
-   t->p = (struct poly_tess_params){
-      .heap = TD(heap),
-      .patch_coord_buffer = l.heap,
-      .coord_allocs = l.coord_allocs,
-      .tcs_buffer = l.tcs,
-      .counts = l.counts,
-      .index_buffer = l.index,
-      .statistic = panvk_pstats_counter_addr(
-         pstats,
-         VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT,
-         true),
-      .tcs_per_vertex_outputs = tc->per_vertex_outputs,
-      .input_patch_size = ps,
-      .output_patch_size = tc->out_patch_size,
-      .tcs_patch_constants = tc->patch_constants,
-      .tcs_stride_el = tc->stride_el,
-      .partitioning = spacing,
-      .points_mode = points,
-      .isolines = domain == 2,
-      .ccw = ccw,
-   };
-   t->heap.base = l.heap;
-   t->heap.size = l.heap_size;
-   t->input_patch_size = ps;
-   t->max_patches = max_patches;
-   t->indexed = indexed;
-   t->range = range;
-   t->verts_per_prim = vpp;
-   t->idx_limit = idx_limit;
-
-   uint64_t src = draw->indirect.buffer_dev_addr;
-   if (!indirect) {
-      uint32_t *rec = direct_draw.cpu;
-
-      rec[0] = draw->vertex.count;
-      rec[1] = draw->instance.count;
-      if (indexed) {
-         /* JM draw infos carry the index offset in bytes. */
-         rec[2] = draw->index.offset / draw->index.index_size;
-         rec[3] = draw->vertex.base;
-         rec[4] = draw->instance.base;
-      } else {
-         rec[2] = draw->vertex.base;
-         rec[3] = draw->instance.base;
-         rec[4] = 0;
-      }
-      src = direct_draw.gpu;
-   }
-
-   if (!v9_prerast_reserve_jobs(cmdbuf, V9_TESS_ITERATION_JOBS))
-      return;
-
-   /* TCS descriptors, shared by every iteration. */
-   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-   struct panvk_shader_desc_state *tcs_desc = &cmdbuf->state.gfx.tcs.desc;
-   const struct panvk_shader_variant *tcs_v = panvk_shader_only_variant(tcs);
-   if (panvk_per_arch(cmd_prepare_push_descs)(
-          cmdbuf, desc_state, tcs->desc_info.used_set_mask) != VK_SUCCESS ||
-       v9_prepare_stage_driver_set(cmdbuf, tcs, tcs_desc) != VK_SUCCESS ||
-       panvk_per_arch(cmd_prepare_shader_res_table)(
-          cmdbuf, desc_state, &tcs->desc_info, tcs_desc, 1) != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-
-   cmdbuf->state.gfx.sysvals.gpu_prerast_tess = TD(p);
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_tess_setup(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, td.gpu,
-                     src, draw->indirect.count_buffer_dev_addr,
-                     indirect ? draw->indirect.draw_index : 0);
-
-   /* The part of the API draw the VS runs over, see panlib_tess_step(). */
-   struct panvk_draw_info vs_src = *draw;
-   vs_src.indirect.buffer_dev_addr = TD(vs_draw);
-   vs_src.indirect.count_buffer_dev_addr = 0;
-   vs_src.indirect.draw_count = 1;
-   vs_src.instance.base = 0;
-
-   out.index.buffer_dev_addr = l.index;
-   out.index.buffer_size = l.index_size;
-   out.indirect.buffer_dev_addr = TD(draw);
-   /* The GS primitive ID continues over the iterations of a chunk. */
-   if (gs)
-      out.gpu_prerast_prim_base_addr = TD(gs_prim_base);
-
-   const enum panlib_barrier patch_barrier =
-      (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
-                            PANLIB_BARRIER_JM_SUPPRESS_PREFETCH);
-   const struct panlib_precomp_grid tess_grid =
-      panlib_1d(DIV_ROUND_UP(max_patches, 64));
-   const uint64_t prims_generated =
-      gs ? 0 : cmdbuf->state.gfx.prims_generated_query.ptr;
-   const uint64_t c_invs =
-      gs ? 0
-         : panvk_pstats_counter_addr(
-              pstats, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT,
-              true);
-   const uint64_t c_prims =
-      gs ? 0
-         : panvk_pstats_counter_addr(
-              pstats, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
-              true);
-   const uint64_t tcs_stat = panvk_pstats_counter_addr(
-      pstats, VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT,
-      true);
-   t->tcs_stat = tcs_stat;
-
-   bool ok = true;
-   for (uint32_t it = 0; ok && it < iters; it++) {
-      ok = v9_prerast_reserve_jobs(cmdbuf, V9_TESS_ITERATION_JOBS);
-      if (!ok)
-         break;
-
-      panlib_tess_step(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, td.gpu,
-                       tcs_stat);
-
-      /* jm-v7 0142: past the first iteration of a one-chunk draw, the step
-       * starts no chunk (vs_draw, tcs_grid and nr_patches are 0), so the VS,
-       * TCS and tessellator jobs would run empty: only the next index range
-       * is drawn. */
-      const bool next_range = one_chunk && it;
-
-      if (!next_range) {
-         /* VS over the chunk, sized by its patch job. */
-         struct v9_prerast_vs_job vsj;
-         ok = v9_prerast_vs(cmdbuf, &vs_src, arena, &vsj) &&
-              v9_prerast_indirect(cmdbuf, &vs_src, &vsj, NULL,
-                                  TD(chunk_vertex), 0);
-         if (!ok)
-            break;
-         v9_prerast_add_job(cmdbuf, &vsj.job);
-
-         /* TCS, one workgroup per patch of the chunk. */
-         struct pan_ptr push;
-         ok = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
-                 cmdbuf, tcs_v, &push, 1) == VK_SUCCESS;
-         if (!ok)
-            break;
-         if (shader_uses_sysval(tcs_v, graphics, gpu_prerast_params))
-            *(uint64_t *)((uint8_t *)push.cpu +
-                          shader_remapped_sysval_offset(
-                             tcs_v,
-                             sysval_offset(graphics, gpu_prerast_params))) =
-               vsj.params;
-         if (shader_uses_sysval(tcs_v, graphics, gpu_prerast_tess))
-            *(uint64_t *)((uint8_t *)push.cpu +
-                          shader_remapped_sysval_offset(
-                             tcs_v,
-                             sysval_offset(graphics, gpu_prerast_tess))) =
-               TD(p);
-         struct pan_ptr tcs_job =
-            v9_prerast_job(cmdbuf, tcs_v, tcs_desc->res_table, push.gpu,
-                           max_patches, 1, 1, true);
-         ok = tcs_job.gpu != 0;
-         if (!ok)
-            break;
-         panlib_v9_compute_job_grid(&ctx, panlib_1d(1), patch_barrier,
-                                    tcs_job.gpu, TD(tcs_grid));
-         v9_prerast_add_job(cmdbuf, &tcs_job);
-
-         panlib_tessellate(&ctx, tess_grid, PANLIB_BARRIER_JM_BARRIER, TD(p),
-                           domain, POLY_TESS_MODE_COUNT);
-      }
-      panlib_tess_draw(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, td.gpu,
-                       c_invs, c_prims, prims_generated);
-      if (!next_range)
-         panlib_tessellate(&ctx, tess_grid, PANLIB_BARRIER_JM_BARRIER, TD(p),
-                           domain, POLY_TESS_MODE_WITH_COUNTS);
-
-      /* This iteration's index range with the TES as the VS: a MALLOC_VERTEX
-       * draw, or another gpu_prerast lowering when nested. */
-      struct panvk_draw_info raster = out;
-      cmdbuf->state.gfx.vs.shader = tes;
-      gfx_state_set_dirty(cmdbuf, VS);
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-      v9_cmd_draw_layer(cmdbuf, &raster);
-      cmdbuf->state.gfx.vs.shader = vs;
-      gfx_state_set_dirty(cmdbuf, VS);
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   }
-#undef TD
-
-   if (!ok)
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-}
-
-static void
-v9_cmd_draw_layer(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info *info)
-{
-   /* C1 (115): lowered or unlowered FS for this draw. */
-   panvk_per_arch(cmd_select_db_alt_fs)(cmdbuf);
-
-   /* The tess and gpu_prerast paths call get_fs() too. */
-   cmdbuf->state.gfx.fs.required =
-      fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
-
-   if (info->prim == MESA_PRIM_PATCHES) {
-      v9_tess_draw(cmdbuf, info);
-      return;
-   }
-
-   if (v9_prerast_needed(cmdbuf, info) ||
-       v9_prerast_side_effects(cmdbuf, info)) {
-      v9_prerast_draw(cmdbuf, info);
-      return;
-   }
-
-   const struct panvk_shader_variant *vs =
-      v9_raster_vs_variant(cmdbuf, info->gpu_prerast_generated);
-   if (!vs || !panvk_priv_mem_check_alloc(vs->spds.pos_triangles))
-      return;
-
-
-   const struct panvk_shader_variant *fs = panvk_shader_only_variant(get_fs(cmdbuf));
-
-   if (!cmdbuf->cur_batch)
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-
-   /* There are only 16 bits in the job header for the job index, and a draw
-    * takes up to two jobs (indirect patch + MALLOC_VERTEX). */
-   if (cmdbuf->cur_batch->vtc_jc.job_index + 4 >= UINT16_MAX) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-
-   if (cmdbuf->state.gfx.render.first_provoking_vertex == U_TRISTATE_UNSET) {
-      cmdbuf->state.gfx.render.first_provoking_vertex = u_tristate_make(
-         cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
-         VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT);
-      if (cmdbuf->state.gfx.render.first_provoking_vertex == U_TRISTATE_UNSET)
-         cmdbuf->state.gfx.render.first_provoking_vertex = U_TRISTATE_YES;
-   }
-
-   const struct vk_rasterization_state *rs = &cmdbuf->vk.dynamic_graphics_state.rs;
-   VkResult result;
-   if (!rs->rasterizer_discard_enable) {
-      result = panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
-      if (result != VK_SUCCESS)
-         return;
-   }
-   panvk_per_arch(cmd_select_tile_size)(cmdbuf);
-   result = panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true);
-   if (result != VK_SUCCESS)
-      return;
-   result = panvk_per_arch(cmd_prepare_tiler_context)(cmdbuf, info->layer_id);
-   if (result != VK_SUCCESS)
-      return;
-
-   struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
-   const struct panvk_shader_desc_info *vs_info = &cmdbuf->state.gfx.vs.shader->desc_info;
-   uint32_t used = vs_info->used_set_mask;
-   if (fs)
-      used |= cmdbuf->state.gfx.fs.shader->desc_info.used_set_mask;
-   result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state, used);
-   if (result != VK_SUCCESS)
-      return;
-   result = v9_prepare_vs_driver_set(cmdbuf, info->instance.base, false);
-   if (result != VK_SUCCESS)
-      return;
-   result = panvk_per_arch(cmd_prepare_shader_res_table)(
-      cmdbuf, desc_state, vs_info, &cmdbuf->state.gfx.vs.desc, 1);
-   if (result != VK_SUCCESS)
-      return;
-   if (fs) {
-      result = v9_prepare_fs_driver_set(cmdbuf);
-      if (result != VK_SUCCESS)
-         return;
-      result = panvk_per_arch(cmd_prepare_shader_res_table)(
-         cmdbuf, desc_state, &cmdbuf->state.gfx.fs.shader->desc_info,
-         &cmdbuf->state.gfx.fs.desc, 1);
-      if (result != VK_SUCCESS)
-         return;
-   }
-
-   /*
-    * blend_emit_descs() updates fs.blend_descs[], which are copied into
-    * fragment push uniforms by cmd_prepare_draw_sysvals().  Prepare blend
-    * descriptors before serializing push uniforms.
-    */
-   uint64_t blend_gpu = 0, zsd_gpu = 0;
-   result = v9_prepare_blend_zsd(cmdbuf, fs, &blend_gpu, &zsd_gpu);
-   if (result != VK_SUCCESS)
-      return;
-
-   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, info, fs);
-
-   struct pan_ptr vs_push;
-   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, vs, &vs_push, 1);
-   if (result != VK_SUCCESS)
-      return;
-   cmdbuf->state.gfx.vs.push_uniforms = vs_push.gpu;
-
-   if (fs) {
-      struct pan_ptr fs_push;
-      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, fs, &fs_push, 1);
-      if (result != VK_SUCCESS)
-         return;
-      cmdbuf->state.gfx.fs.push_uniforms = fs_push.gpu;
-   }
-   (void)0;
-   result = v9_emit_malloc_vertex_job(cmdbuf, info, vs, fs, blend_gpu, zsd_gpu);
-   if (result != VK_SUCCESS)
-      return;
-   clear_dirty_after_draw(cmdbuf);
-   if (info->indirect.buffer_dev_addr)
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-}
-
-/* Pipeline statistics and primitives generated queries of one API draw. JM
- * has no command stream to add with, so a panlib_update_pstats_draw()
- * workgroup counts every draw on the GPU, direct ones from a
- * VkDrawIndexedIndirectCommand made here. Same counters as CSF
- * cmd_pstats_draw(): the GS and tessellation kernels count their own output
- * (clipping and primitives generated).
- */
-/* jm-v7 119: PANVK_V9_FAN_CLAMP=0 = old (an indirect fan over the arena is
- * dropped whole). */
-static bool
-v9_fan_clamp_on(void)
-{
-   static int v = -1;
-   if (v < 0) {
-      const char *e = getenv("PANVK_V9_FAN_CLAMP");
-      v = !(e && !strcmp(e, "0"));
-   }
-   return v;
-}
-
-/* An indirect triangle fan lowered through gpu_prerast, the v9 JM form of
- * csf-v11 195. Fans are not in the GPU chunk loop (v9_prerast_chunkable()),
- * so the draw is lowered in one pass, and panlib_v9_prerast_indirect() made
- * one over the record capacity NULL jobs: nothing was captured or drawn,
- * while v9_count_draw_queries() counted every primitive (large_draw
- * fan_indirect: written=0, generated=149999). The draw now reads a copy of
- * its command with vertices x instances clamped to the capacity, as CSF
- * does: the first triangles are drawn right, the rest is dropped, and the
- * queries count what is drawn. Draws that fit are copied unchanged.
- */
-static void
-v9_prerast_clamp_fan_cmd(struct panvk_cmd_buffer *cmdbuf,
-                         struct panvk_draw_info *draw)
-{
-   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
-   const struct panvk_shader *gs = cmdbuf->state.gfx.gs.shader;
-
-   if (!vs || !v9_fan_clamp_on())
-      return;
-
-   /* The bound of panlib_v9_prerast_indirect() (v9_prerast_indirect()). */
-   uint32_t cap =
-      panvk_gpu_prerast_record_capacity(vs->gpu_prerast.io.record_stride);
-   if (gs)
-      cap = MIN2(cap, panvk_gpu_prerast_gs_cap_slots(&gs->gpu_prerast.gs) /
-                         gs->gpu_prerast.gs.invocations);
-   if (!cap)
-      return;
-
-   struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-   if (!cmd.gpu) {
-      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-   /* A NULLed copy job (conditional rendering) leaves an empty draw. */
-   memset(cmd.cpu, 0, sizeof(VkDrawIndexedIndirectCommand));
-
-   if (!v9_prerast_reserve_jobs(cmdbuf, 1))
-      return;
-
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_v9_fan_clamp_cmd(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-                           cmd.gpu, draw->indirect.buffer_dev_addr,
-                           draw->index.index_size ? 5 : 4, cap);
-   draw->indirect.buffer_dev_addr = cmd.gpu;
-}
-
-static void
-v9_count_draw_queries(struct panvk_cmd_buffer *cmdbuf,
-                      const struct panvk_draw_info *draw)
-{
-#define PSTAT(name) VK_QUERY_PIPELINE_STATISTIC_##name##_BIT
-   const struct panvk_pstats_query_state *q = &cmdbuf->state.gfx.pstats_query;
-   const bool kernels_count = cmdbuf->state.gfx.gs.shader ||
-                              cmdbuf->state.gfx.tes.shader;
-   uint64_t prims_generated =
-      kernels_count ? 0 : cmdbuf->state.gfx.prims_generated_query.ptr;
-   uint32_t counted = 0;
-
-   /* Item 21: a direct draw without primitive restart has a CPU-known
-    * primitive count. It is summed in the command buffer and added by one
-    * job at the query end (CmdEndQueryIndexedEXT) instead of a job per draw.
-    * The sum stays within 32 bits, a draw that would overflow it counts on
-    * the GPU. */
-   if (prims_generated && !draw->indirect.buffer_dev_addr &&
-       !(draw->index.index_size && draw->index.restart_enable)) {
-      const uint32_t vm = cmdbuf->state.gfx.render.view_mask;
-      const uint64_t n =
-         (uint64_t)u_decomposed_prims_for_vertices(draw->prim,
-                                                   draw->vertex.count) *
-         draw->instance.count * (vm ? util_bitcount(vm) : 1);
-      uint64_t *sum = &cmdbuf->state.gfx.prims_generated_query.cpu_count;
-      if (n <= UINT32_MAX - *sum) {
-         *sum += n;
-         prims_generated = 0;
-      }
-   }
-
-   if (q->report) {
-      counted = q->mask & (PSTAT(INPUT_ASSEMBLY_VERTICES) |
-                           PSTAT(INPUT_ASSEMBLY_PRIMITIVES) |
-                           PSTAT(VERTEX_SHADER_INVOCATIONS));
-      if (!kernels_count)
-         counted |= q->mask & (PSTAT(CLIPPING_INVOCATIONS) |
-                               PSTAT(CLIPPING_PRIMITIVES));
-   }
-
-   if (!counted && !prims_generated)
-      return;
-
-   if (!v9_prerast_reserve_jobs(cmdbuf, 4))
-      return;
-
-   const uint32_t index_size = draw->index.index_size;
-   uint64_t cmd = draw->indirect.buffer_dev_addr;
-   uint32_t cmd_stride = draw->indirect.stride;
-   uint32_t draw_count = draw->indirect.draw_count;
-
-   if (!cmd) {
-      struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
-      if (!ptr.gpu)
-         return;
-
-      /* JM index offsets are in bytes. */
-      *(VkDrawIndexedIndirectCommand *)ptr.cpu = (VkDrawIndexedIndirectCommand){
-         .indexCount = draw->vertex.count,
-         .instanceCount = draw->instance.count,
-         .firstIndex = index_size ? draw->index.offset / index_size : 0,
-         .vertexOffset = draw->vertex.base,
-         .firstInstance = draw->instance.base,
-      };
-      cmd = ptr.gpu;
-      cmd_stride = 0;
-      draw_count = 1;
-   }
-
-   const uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
-   struct panlib_update_pstats_draw_args args = {
-      .cmd = cmd,
-      .cmd_stride = cmd_stride,
-      .count_buffer = draw->indirect.count_buffer_dev_addr,
-      .draw_index = draw->indirect.draw_index,
-      .index_buffer = cmdbuf->state.gfx.ib.dev_addr,
-      .index_buffer_size_el =
-         index_size ? cmdbuf->state.gfx.ib.size / index_size : 0,
-      .index_size_B = index_size,
-      .restart = index_size && draw->index.restart_enable,
-      .prim = draw->prim,
-      .view_count = view_mask ? util_bitcount(view_mask) : 1,
-      .patch_size = cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points,
-   };
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-
-   if (counted) {
-      static const uint32_t order[] = {
-         PSTAT(INPUT_ASSEMBLY_VERTICES), PSTAT(INPUT_ASSEMBLY_PRIMITIVES),
-         PSTAT(VERTEX_SHADER_INVOCATIONS), PSTAT(CLIPPING_INVOCATIONS),
-         PSTAT(CLIPPING_PRIMITIVES),
-      };
-
-      args.stats = q->report + util_bitcount(q->mask) * sizeof(uint64_t);
-      args.slots = 0;
-      for (uint32_t i = 0; i < ARRAY_SIZE(order); i++) {
-         uint32_t slot = (counted & order[i])
-                            ? util_bitcount(q->mask & (order[i] - 1))
-                            : 0xf;
-         args.slots |= slot << (i * 4);
-      }
-      panlib_update_pstats_draw_struct(&ctx, panlib_1d(draw_count),
-                                       PANLIB_BARRIER_JM_BARRIER, args);
-   }
-
-   /* The primitives generated query is the IA primitives counter alone. */
-   if (prims_generated) {
-      args.stats = prims_generated;
-      args.slots = 0xfff0f;
-      panlib_update_pstats_draw_struct(&ctx, panlib_1d(draw_count),
-                                       PANLIB_BARRIER_JM_BARRIER, args);
-   }
-#undef PSTAT
-}
-
-/* Multiview and layered rendering, same scheme as the Bifrost path: the draw
- * is recorded once per view (or per framebuffer layer when the VS writes
- * gl_Layer), each copy with its own tiler context and the view or layer in
- * the layer_id sysval. The fragment jobs are emitted per layer when the
- * batch is closed. */
-/* variableMultisampleRate: an attachment-less pass takes the sample count of
- * its draws. The FBD and tiler context of a batch have one, so a draw with
- * another count closes the batch (its fragment job keeps the old count) and
- * the next one is laid out with the new count. Secondaries are replayed into
- * the primary on JM, so this covers them too. The JM form of csf-v11
- * 074/095/114. */
-static void
-v9_attachmentless_samples(struct panvk_cmd_buffer *cmdbuf)
-{
-   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
-   const struct vk_dynamic_graphics_state *dyns =
-      &cmdbuf->vk.dynamic_graphics_state;
-   const uint32_t samples = MAX2(dyns->ms.rasterization_samples, 1);
-
-   if (render->bound_attachments || dyns->rs.rasterizer_discard_enable ||
-       samples == render->fb.nr_samples)
-      return;
-
-   if (cmdbuf->cur_batch && cmdbuf->cur_batch->fb.desc.gpu) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-   render->fb.nr_samples = samples;
-   /* cmd_select_tile_size() picks the tile size for the new count. */
-   render->fb.layout.sample_count = 0;
-}
-
-static void
-v9_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info *info)
-{
-   /* Item 8 on v9 JM, as panvk_cmd_draw() on CSF: a pass-through GS
-    * (pt_skip) is skipped and the VS draws on the hardware, unless a
-    * pipeline statistics query needs the GS counters. */
-   const struct panvk_shader *bound_gs = cmdbuf->state.gfx.gs.shader;
-   const struct panvk_shader *eff_gs = bound_gs;
-
-   if (!info->gpu_prerast_generated && bound_gs &&
-       bound_gs->gpu_prerast.gs.pt_skip &&
-       !cmdbuf->state.gfx.pstats_query.report)
-      eff_gs = NULL;
-   if (eff_gs != cmdbuf->state.gfx.gs_pt_last) {
-      gfx_state_set_dirty(cmdbuf, VS);
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-      gfx_state_set_dirty(cmdbuf, FS);
-      cmdbuf->state.gfx.gs_pt_last = eff_gs;
-   }
-   cmdbuf->state.gfx.gs.shader = eff_gs;
-
-   struct panvk_cond_render_mark cond;
-   panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
-
-   v9_attachmentless_samples(cmdbuf);
-
-   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
-   uint32_t layer_count = view_mask ? util_bitcount(view_mask)
-                                    : cmdbuf->state.gfx.render.layer_count;
-   /* The last pre-rasterization stage writes gl_Layer. */
-   const struct panvk_shader *vs = cmdbuf->state.gfx.gs.shader
-                                      ? cmdbuf->state.gfx.gs.shader
-                                   : info->prim == MESA_PRIM_PATCHES
-                                      ? cmdbuf->state.gfx.tes.shader
-                                      : cmdbuf->state.gfx.vs.shader;
-
-   /* Without a gl_Layer write, primitives go to layer 0 only. */
-   if (!view_mask && (!vs || !vs->writes_layer))
-      layer_count = 1;
-
-   /* jm-v7 119: an indirect fan through gpu_prerast draws (and counts)
-    * what fits the arena. v9_draw_indirect_unrolled() hands over one draw
-    * at a time. */
-   if (info->indirect.buffer_dev_addr && info->prim == MESA_PRIM_TRIANGLE_FAN &&
-       !info->pstats_counted &&
-       (v9_prerast_needed(cmdbuf, info) ||
-        v9_prerast_side_effects(cmdbuf, info)))
-      v9_prerast_clamp_fan_cmd(cmdbuf, info);
-
-   /* Counted once per API draw, not per layer. */
-   if (!info->pstats_counted)
-      v9_count_draw_queries(cmdbuf, info);
-
-   /* A layered draw re-runs the GS and tessellation kernels per layer: only
-    * the first run counts into the queries. Views count, as on CSF. */
-   const bool layered = !view_mask && layer_count > 1;
-   const struct panvk_pstats_query_state pstats =
-      cmdbuf->state.gfx.pstats_query;
-   const uint64_t prims_generated =
-      cmdbuf->state.gfx.prims_generated_query.ptr;
-
-   for (uint32_t i = 0; i < MAX2(layer_count, 1); i++) {
-      info->layer_id = view_mask ? u_bit_scan(&view_mask) : i;
-      if (layered && i == 1) {
-         cmdbuf->state.gfx.pstats_query.report = 0;
-         cmdbuf->state.gfx.prims_generated_query.ptr = 0;
-      }
-      v9_cmd_draw_layer(cmdbuf, info);
-   }
-
-   cmdbuf->state.gfx.pstats_query = pstats;
-   cmdbuf->state.gfx.prims_generated_query.ptr = prims_generated;
-
-   panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
-   cmdbuf->state.gfx.gs.shader = bound_gs;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
-                        uint32_t instanceCount, uint32_t firstVertex,
-                        uint32_t firstInstance)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   if (instanceCount == 0 || vertexCount == 0)
-      return;
-   struct panvk_draw_info info = {
-      .vertex.base = firstVertex,
-      .vertex.count = vertexCount,
-      .instance.base = firstInstance,
-      .instance.count = instanceCount,
-      .prim = panvk_get_client_prim(cmdbuf),
-   };
-   v9_cmd_draw(cmdbuf, &info);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
-                               uint32_t indexCount, uint32_t instanceCount,
-                               uint32_t firstIndex, int32_t vertexOffset,
-                               uint32_t firstInstance)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   if (instanceCount == 0 || indexCount == 0)
-      return;
-
-   uint32_t index_size = cmdbuf->state.gfx.ib.index_size;
-   if (index_size == 0 || cmdbuf->state.gfx.ib.size == 0) {
-      (void)0;
-      return;
-   }
-
-   struct panvk_draw_info info = {
-      .index = panvk_draw_info_index(cmdbuf, firstIndex * index_size),
-      .vertex.base = vertexOffset,
-      .vertex.count = indexCount,
-      .instance.base = firstInstance,
-      .instance.count = instanceCount,
-      .prim = panvk_get_client_prim(cmdbuf),
-   };
-   v9_cmd_draw(cmdbuf, &info);
-}
-
-/* JM has no multi-draw descriptor: drawCount (or maxDrawCount) is unrolled
- * into one indirect patch + MALLOC_VERTEX pair per draw, each with its own
- * push-uniform block (the patch writes sysvals in it) and gl_DrawID. For the
- * *Count variants the patch turns draws at or past the GPU-side count into
- * NULL jobs. */
-static void
-v9_draw_indirect_unrolled(struct panvk_cmd_buffer *cmdbuf,
-                          struct panvk_buffer *buffer, VkDeviceSize offset,
-                          uint32_t draw_count, uint32_t stride, bool indexed,
-                          uint64_t count_buffer_dev_addr)
-{
-   if (indexed &&
-       (cmdbuf->state.gfx.ib.index_size == 0 || cmdbuf->state.gfx.ib.size == 0))
-      return;
-
-   for (uint32_t i = 0; i < draw_count; i++) {
-      struct panvk_draw_info info = {
-         .vertex.count = 1,
-         .instance.count = 1,
-         .indirect.buffer_dev_addr =
-            panvk_buffer_gpu_ptr(buffer, offset + (uint64_t)i * stride),
-         .indirect.count_buffer_dev_addr = count_buffer_dev_addr,
-         .indirect.draw_count = 1,
-         .indirect.draw_index = i,
-         .prim = panvk_get_client_prim(cmdbuf),
-      };
-      if (indexed)
-         info.index = (__typeof__(info.index))panvk_draw_info_index(cmdbuf, 0);
-
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-      v9_cmd_draw(cmdbuf, &info);
-      gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   }
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
-                                VkDeviceSize offset, uint32_t drawCount,
-                                uint32_t stride)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
-
-   v9_draw_indirect_unrolled(cmdbuf, buffer, offset, drawCount, stride, false,
-                             0);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
-                                       VkBuffer _buffer, VkDeviceSize offset,
-                                       uint32_t drawCount, uint32_t stride)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
-
-   v9_draw_indirect_unrolled(cmdbuf, buffer, offset, drawCount, stride, true,
-                             0);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
-                                     VkBuffer _buffer, VkDeviceSize offset,
-                                     VkBuffer countBuffer,
-                                     VkDeviceSize countBufferOffset,
-                                     uint32_t maxDrawCount, uint32_t stride)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
-   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
-
-   v9_draw_indirect_unrolled(
-      cmdbuf, buffer, offset, maxDrawCount, stride, false,
-      panvk_buffer_gpu_ptr(count_buffer, countBufferOffset));
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
-                                            VkBuffer _buffer,
-                                            VkDeviceSize offset,
-                                            VkBuffer countBuffer,
-                                            VkDeviceSize countBufferOffset,
-                                            uint32_t maxDrawCount,
-                                            uint32_t stride)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
-   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
-
-   v9_draw_indirect_unrolled(
-      cmdbuf, buffer, offset, maxDrawCount, stride, true,
-      panvk_buffer_gpu_ptr(count_buffer, countBufferOffset));
-}
-
-/* VK_EXT_transform_feedback on v9 JM: CSF's entrypoints with the counter
- * loads and stores done by one-thread jobs instead of cs loads/stores.
- * After Noysz/panvk-g99-jm 0060/0064. */
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdBindTransformFeedbackBuffersEXT)(
-   VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
-   const VkBuffer *pBuffers, const VkDeviceSize *pOffsets,
-   const VkDeviceSize *pSizes)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   for (uint32_t i = 0; i < bindingCount; i++) {
-      VK_FROM_HANDLE(panvk_buffer, buffer, pBuffers[i]);
-      uint64_t size = vk_buffer_range(&buffer->vk, pOffsets[i],
-                                      pSizes ? pSizes[i] : VK_WHOLE_SIZE);
-
-      cmdbuf->state.gfx.xfb.buffers[firstBinding + i].addr =
-         panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
-      cmdbuf->state.gfx.xfb.buffers[firstBinding + i].size =
-         MIN2(size, UINT32_MAX);
-   }
-}
-
-/* Counter addresses of buffers 0..3, 0 when not given; returns the mask of
- * the given ones. */
-static uint32_t
-v9_xfb_counters(uint32_t first, uint32_t count, const VkBuffer *buffers,
-                const VkDeviceSize *offsets,
-                uint64_t addr[PANLIB_XFB_MAX_BUFFERS])
-{
-   uint32_t mask = 0;
-
-   for (uint32_t i = 0; i < PANLIB_XFB_MAX_BUFFERS; i++) {
-      addr[i] = 0;
-      if (!buffers || i < first || i - first >= count)
-         continue;
-
-      VK_FROM_HANDLE(panvk_buffer, buffer, buffers[i - first]);
-      if (!buffer)
-         continue;
-
-      addr[i] = panvk_buffer_gpu_ptr(buffer, offsets ? offsets[i - first] : 0);
-      mask |= BITFIELD_BIT(i);
-   }
-   return mask;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdBeginTransformFeedbackEXT)(
-   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-   uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-   const VkDeviceSize *pCounterBufferOffsets)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   uint64_t c[PANLIB_XFB_MAX_BUFFERS];
-   uint32_t mask = v9_xfb_counters(firstCounterBuffer, counterBufferCount,
-                                   pCounterBuffers, pCounterBufferOffsets, c);
-   struct pan_ptr offsets = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, PANLIB_XFB_MAX_BUFFERS * sizeof(uint32_t), 16);
-
-   if (!offsets.gpu)
-      return;
-
-   /* Always a job, also with no counter buffer: the captures advance the
-    * offsets, a resubmitted command buffer must start from 0 again. */
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_v9_xfb_begin(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-                       offsets.gpu, mask, c[0], c[1], c[2], c[3]);
-
-   cmdbuf->state.gfx.xfb.offsets = offsets.gpu;
-   cmdbuf->state.gfx.xfb.active = true;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdEndTransformFeedbackEXT)(
-   VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
-   uint32_t counterBufferCount, const VkBuffer *pCounterBuffers,
-   const VkDeviceSize *pCounterBufferOffsets)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   const uint64_t offsets = cmdbuf->state.gfx.xfb.offsets;
-   uint64_t c[PANLIB_XFB_MAX_BUFFERS];
-   uint32_t mask = v9_xfb_counters(firstCounterBuffer, counterBufferCount,
-                                   pCounterBuffers, pCounterBufferOffsets, c);
-
-   cmdbuf->state.gfx.xfb.active = false;
-   cmdbuf->state.gfx.xfb.offsets = 0;
-   if (!offsets || !mask)
-      return;
-
-   /* A barrier job: it runs after every capture of the batch. */
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_v9_xfb_end(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER, offsets,
-                     mask, c[0], c[1], c[2], c[3]);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdDrawIndirectByteCountEXT)(
-   VkCommandBuffer commandBuffer, uint32_t instanceCount,
-   uint32_t firstInstance, VkBuffer counterBuffer,
-   VkDeviceSize counterBufferOffset, uint32_t counterOffset,
-   uint32_t vertexStride)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-   VK_FROM_HANDLE(panvk_buffer, counter, counterBuffer);
-
-   if (!instanceCount)
-      return;
-
-   struct pan_ptr draw = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(VkDrawIndirectCommand), 16);
-   if (!draw.gpu)
-      return;
-
-   /* The indirect patch job of the draw is a barrier, it waits for this. */
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_xfb_byte_count_draw(
-      &ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
-      panvk_buffer_gpu_ptr(counter, counterBufferOffset), counterOffset,
-      vertexStride, instanceCount, firstInstance, draw.gpu);
-
-   struct panvk_draw_info info = {
-      .vertex.count = 1,
-      .instance.count = 1,
-      .indirect.buffer_dev_addr = draw.gpu,
-      .indirect.draw_count = 1,
-      .prim = panvk_get_client_prim(cmdbuf),
-   };
-
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-   v9_cmd_draw(cmdbuf, &info);
-   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
-}
-
-#endif /* PAN_ARCH != 9 */
-
-/* VK_EXT_conditional_rendering on JM. A job chain has no predication, so a
- * draw or dispatch recorded in a conditional rendering block is preceded by
- * a panlib_v9_cond_render job that reads the predicate and gives each job of
- * the draw its recorded type (passes) or NULL (fails). The jobs are only
- * known after the draw is recorded: cmd_cond_render_end() walks the
- * vertex/tiler chains from the predicate job, makes the jobs of its batch
- * depend on it (the predicate job also suppresses prefetch, as the indirect
- * patch jobs do), and hands it the list. Jobs in batches the draw opened run
- * in later atoms. Pipeline state is emitted per draw on JM, so a skipped
- * draw consumes nothing later draws need. */
-void
-panvk_per_arch(cmd_cond_render_begin)(struct panvk_cmd_buffer *cmdbuf,
-                                      struct panvk_cond_render_mark *m)
-{
-   *m = (struct panvk_cond_render_mark){0};
-   cmdbuf->state.cond_render.keep_count = 0;
-   if (!cmdbuf->state.cond_render.enabled)
-      return;
-
-   struct pan_ptr list_ptr =
-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(uint64_t), 8);
-   if (!list_ptr.gpu)
-      return;
-   *(uint64_t *)list_ptr.cpu = 0;
-
-   if (cmdbuf->cur_batch &&
-       cmdbuf->cur_batch->vtc_jc.job_index + 2 >= UINT16_MAX) {
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-      panvk_per_arch(cmd_open_batch)(cmdbuf);
-   }
-
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-   panlib_v9_cond_render(&ctx, panlib_1d(1),
-                         PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
-                         cmdbuf->state.cond_render.addr,
-                         cmdbuf->state.cond_render.inverted, list_ptr.gpu);
-
-   m->batch = cmdbuf->cur_batch;
-   m->job = m->batch->vtc_jc.prev_job;
-   m->index = m->batch->vtc_jc.job_index;
-   m->list = list_ptr.cpu;
-}
-
-/* Job descriptors all come from desc_pool. */
-static struct mali_job_header_packed *
-jm_job_cpu(struct panvk_cmd_buffer *cmdbuf, uint64_t gpu)
-{
-   struct list_head *lists[] = {&cmdbuf->desc_pool.bos,
-                                &cmdbuf->desc_pool.big_bos};
-
-   for (unsigned l = 0; l < ARRAY_SIZE(lists); l++) {
-      list_for_each_entry(struct panvk_priv_bo, bo, lists[l], node) {
-         if (gpu >= bo->addr.dev &&
-             gpu < bo->addr.dev + pan_kmod_bo_size(bo->bo))
-            return (void *)((uint8_t *)bo->addr.host + (gpu - bo->addr.dev));
-      }
-   }
-
-   return NULL;
-}
-
-/* Appends (address, type) of the chain jobs from next on. pred_index != 0:
- * same chain as the predicate job, add a dependency on it. */
-static void
-jm_cond_render_collect(struct panvk_cmd_buffer *cmdbuf,
-                       struct util_dynarray *jobs, uint64_t next,
-                       unsigned pred_index)
-{
-   while (next) {
-      struct mali_job_header_packed *hdr = jm_job_cpu(cmdbuf, next);
-      assert(hdr);
-      if (!hdr)
-         return;
-
-      pan_unpack(hdr, JOB_HEADER, h);
-      bool keep = false;
-      for (uint32_t k = 0; k < cmdbuf->state.cond_render.keep_count; k++)
-         keep |= cmdbuf->state.cond_render.keep[k] == hdr;
-      if (!keep) {
-         util_dynarray_append(jobs, next);
-         util_dynarray_append(jobs, (uint64_t)h.type);
-      }
-
-      if (pred_index) {
-         if (!h.dependency_1)
-            h.dependency_1 = pred_index;
-         else if (!h.dependency_2)
-            h.dependency_2 = pred_index;
-         else if (h.dependency_1 < pred_index && h.dependency_2 < pred_index)
-            h.barrier = true;
-
-         pan_pack(hdr, JOB_HEADER, cfg) {
-            cfg = h;
-         }
-      }
-
-      next = h.next;
-   }
-}
-
-void
-panvk_per_arch(cmd_cond_render_end)(struct panvk_cmd_buffer *cmdbuf,
-                                    struct panvk_cond_render_mark *m)
-{
-   if (!m->batch)
-      return;
-
-   struct util_dynarray jobs = UTIL_DYNARRAY_INIT;
-   pan_unpack(m->job, JOB_HEADER, pred);
-   jm_cond_render_collect(cmdbuf, &jobs, pred.next, m->index);
-
-   /* The draw closed the predicate job's batch: add the batches after it. */
-   if (m->batch != cmdbuf->cur_batch) {
-      for (struct list_head *n = m->batch->node.next; n != &cmdbuf->batches;
-           n = n->next) {
-         struct panvk_batch *b = list_entry(n, struct panvk_batch, node);
-         jm_cond_render_collect(cmdbuf, &jobs, b->vtc_jc.first_job, 0);
-      }
-      if (cmdbuf->cur_batch)
-         jm_cond_render_collect(cmdbuf, &jobs,
-                                cmdbuf->cur_batch->vtc_jc.first_job, 0);
-   }
-
-   const uint32_t n = util_dynarray_num_elements(&jobs, uint64_t);
-   struct pan_ptr list =
-      panvk_cmd_alloc_dev_mem(cmdbuf, desc, (1 + n) * sizeof(uint64_t), 8);
-   if (list.gpu) {
-      uint64_t *l = list.cpu;
-      l[0] = n / 2;
-      if (n)
-         memcpy(&l[1], jobs.data, n * sizeof(uint64_t));
-      *m->list = list.gpu;
-   }
-
-   util_dynarray_fini(&jobs);
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdBeginConditionalRendering2EXT)(
-   VkCommandBuffer commandBuffer,
-   const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   cmdbuf->state.cond_render.enabled = true;
-   cmdbuf->state.cond_render.addr =
-      pConditionalRenderingBegin->addressRange.address;
-   cmdbuf->state.cond_render.inverted =
-      pConditionalRenderingBegin->flags &
-      VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_per_arch(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
-{
-   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
-
-   cmdbuf->state.cond_render.enabled = false;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -7591,6 +1944,3228 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
        *
        * XXX: Rewrite events to not close and open batch and add an assert here.
        */
+      if (cmdbuf->cur_batch)
+         panvk_per_arch(cmd_close_batch)(cmdbuf);
+
+      panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
+      cmdbuf->state.gfx.render.fb.needs_load = !resuming;
+   }
+
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdEndRendering2KHR)(
+   VkCommandBuffer commandBuffer,
+   UNUSED const VkRenderingEndInfoKHR *pRenderingEndInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (!(cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT)) {
+      const struct pan_fb_load *fb_load = &cmdbuf->state.gfx.render.fb.load;
+      bool always_load = fb_load->z.always || fb_load->s.always;
+      for (unsigned rt = 0; rt < PAN_MAX_RTS; rt++) {
+         if (fb_load->rts[rt].always)
+            always_load = true;
+      }
+
+      if (always_load)
+         panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
+
+      cmdbuf->state.gfx.render.fb.needs_store = true;
+
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      cmdbuf->cur_batch = NULL;
+      panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
+   }
+}
+
+#else /* PAN_ARCH >= 9 -- lihat catatan PATCH di awal file */
+
+#include "pan_encoder.h" /* PATCH: aslinya cuma ke-include dalam blok <9 */
+
+/* PATCH v9 -- BAGIAN 1: disalin verbatim dari csf/panvk_vX_cmd_draw.c
+ * (v10+, production-tested). Dikonfirmasi 100% CPU-only, nol dependensi
+ * cs_* (command-stream builder CSF-only) -- portable ke JM/v9 tanpa
+ * modifikasi struktural. Belum dipanggil dari mana pun (CmdDraw masih
+ * stub di bawah) -- ini baru memvalidasi bagian ini compile bersih
+ * berdiri sendiri, sebelum disambung ke job encoding draw yang sebenarnya. */
+
+static void
+emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf,
+               uint32_t attrib_idx, uint32_t vb_desc_offset,
+               struct mali_attribute_packed *desc)
+{
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyns->vi;
+   const struct vk_vertex_attribute_state *attrib_info =
+      &vi->attributes[attrib_idx];
+   const struct vk_vertex_binding_state *buf_info =
+      &vi->bindings[attrib_info->binding];
+   const uint32_t stride = dyns->vi_binding_strides[attrib_info->binding];
+   bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
+   enum pipe_format f = vk_format_to_pipe_format(attrib_info->format);
+   unsigned buf_idx = vb_desc_offset + attrib_info->binding;
+
+   pan_pack(desc, ATTRIBUTE, cfg) {
+      cfg.offset = attrib_info->offset;
+
+      if (per_instance)
+         cfg.offset += cmdbuf->state.gfx.vi.base_instance * stride;
+
+      cfg.format = GENX(pan_format_from_pipe_format)(f)->hw;
+      cfg.table = 0;
+      cfg.buffer_index = buf_idx;
+      cfg.stride = stride;
+      if (!per_instance) {
+         /* Per-vertex */
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
+         cfg.offset_enable = true;
+      } else if (buf_info->divisor == 1) {
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
+      } else if (buf_info->divisor == 0) {
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
+         /* HW doesn't support a zero divisor, but we can achieve the same by
+          * not using a divisor and setting the stride to zero */
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
+         cfg.stride = 0;
+      } else if (util_is_power_of_two_or_zero(buf_info->divisor)) {
+         /* Per-instance, POT divisor */
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_POT_DIVISOR;
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
+         cfg.divisor_r = __builtin_ctz(buf_info->divisor);
+      } else {
+         /* Per-instance, NPOT divisor */
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D_NPOT_DIVISOR;
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_INSTANCE;
+         cfg.divisor_d = pan_compute_npot_divisor(
+            buf_info->divisor, &cfg.divisor_r, &cfg.divisor_e);
+      }
+   }
+}
+
+static VkResult
+prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_shader *shader,
+                      struct panvk_shader_desc_state *shader_desc_state,
+                      uint32_t repeat_count)
+{
+   const struct panvk_shader_desc_info *vs_desc_info =
+      &shader->desc_info;
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyns->vi;
+
+   uint32_t vb_count = 0;
+   u_foreach_bit(i, vi->attributes_valid)
+      vb_count = MAX2(vi->attributes[i].binding + 1, vb_count);
+
+   uint32_t vb_offset = vs_desc_info->dyn_bufs.count + MAX_VS_ATTRIBS + 1;
+   uint32_t desc_count = vb_offset + vb_count;
+
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, repeat_count * desc_count * PANVK_DESCRIPTOR_SIZE,
+      PANVK_DESCRIPTOR_SIZE);
+   struct panvk_opaque_desc *descs = driver_set.cpu;
+
+   if (!driver_set.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   for (uint32_t r = 0; r < repeat_count; r++) {
+      for (uint32_t i = 0; i < MAX_VS_ATTRIBS; i++) {
+         if (vi->attributes_valid & BITFIELD_BIT(i)) {
+            emit_vs_attrib(cmdbuf, i, vb_offset,
+                           (struct mali_attribute_packed *)(&descs[i]));
+         } else {
+            /* Write a NullDescriptor and rely on OOB behavior */
+            pan_cast_and_pack(&descs[i], NULL_DESCRIPTOR, cfg)
+               ;
+         }
+      }
+
+      /* Dummy sampler always comes right after the vertex attribs. */
+      pan_cast_and_pack(&descs[MAX_VS_ATTRIBS], SAMPLER, cfg) {
+         cfg.clamp_integer_array_indices = false;
+      }
+
+      panvk_per_arch(cmd_fill_dyn_bufs)(
+         desc_state, vs_desc_info,
+         (struct mali_buffer_packed *)(&descs[MAX_VS_ATTRIBS + 1]));
+
+      for (uint32_t i = 0; i < vb_count; i++) {
+         const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[i];
+         const bool nulldesc = (vb->address == 0 && vb->size == 0);
+
+         if ((vi->bindings_valid & BITFIELD_BIT(i)) && !nulldesc) {
+            pan_cast_and_pack(&descs[vb_offset + i], BUFFER, cfg) {
+               cfg.address = vb->address;
+               cfg.size = vb->size;
+            }
+         } else {
+            /* Write a NullDescriptor and rely on OOB behavior */
+            pan_cast_and_pack(&descs[vb_offset + i], NULL_DESCRIPTOR, cfg)
+               ;
+         }
+      }
+
+      descs += desc_count;
+   }
+
+   shader_desc_state->driver_set.dev_addr = driver_set.gpu;
+   shader_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   return VK_SUCCESS;
+}
+
+/* PATCH v9 -- BAGIAN 1b: sisi fragment dari driver set, plus pengisi
+ * res_table.
+ *
+ * prepare_vs_driver_set() di atas hanya mengisi driver_set.{dev_addr,size}.
+ * Yang dibaca job adalah res_table (lihat cfg.resources /
+ * cfg.shader.resources di BAGIAN 2), dan res_table HANYA diisi oleh
+ * panvk_per_arch(cmd_prepare_shader_res_table)(). Tanpa pemanggil itu,
+ * res_table tetap 0 dan GPU membaca resource table dari alamat nol.
+ *
+ * emit_varying_descs() dan prepare_fs_driver_set() disalin verbatim dari
+ * csf/panvk_vX_cmd_draw.c (v10+), sama seperti BAGIAN 1. Keduanya CPU-only,
+ * nol dependensi cs_*. Layout driver set fragment dipaksa oleh
+ * panvk_vX_nir_lower_descriptors.c (create_copy_table(): untuk stage
+ * fragment dummy_sampler_idx = num_varying_attr_descs, lalu
+ * dyn_bufs_start = dummy_sampler_idx + 1), jadi urutan
+ * varyings -> dummy sampler -> dynamic buffers bukan pilihan bebas. */
+
+static void
+emit_varying_descs(const struct panvk_cmd_buffer *cmdbuf,
+                   struct mali_attribute_packed *descs)
+{
+   const struct panvk_shader_variant *vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+
+   const struct pan_varying_layout *vs_layout = &vs->info.varyings.formats;
+   const struct pan_varying_layout *fs_format = &fs->info.varyings.formats;
+   pan_varying_layout_require_layout(vs_layout);
+   pan_varying_layout_require_format(fs_format);
+
+   for (uint32_t i = 0; i < fs_format->count; i++) {
+      const struct pan_varying_slot *fs_slot =
+         pan_varying_layout_slot_at(fs_format, i);
+
+      /* Skip empty slots and special varyings. */
+      if (!fs_slot || fs_slot->section != PAN_VARYING_SECTION_GENERIC)
+         continue;
+
+      unsigned offset = 0;
+      enum pipe_format format = PIPE_FORMAT_NONE;
+
+      const struct pan_varying_slot *vs_slot =
+         pan_varying_layout_find_slot(vs_layout, fs_slot->location);
+      if (vs_slot) {
+         nir_alu_type base_type = nir_alu_type_get_base_type(fs_slot->alu_type);
+         nir_alu_type bit_size = nir_alu_type_get_type_size(vs_slot->alu_type);
+
+         offset = vs_slot->offset;
+         format = pan_varying_format(base_type | bit_size, vs_slot->ncomps);
+      }
+
+      pan_pack(&descs[i], ATTRIBUTE, cfg) {
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_VERTEX_PACKET;
+         cfg.offset_enable = false;
+         cfg.format = GENX(pan_format_from_pipe_format)(format)->hw;
+         cfg.table = 61;
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
+         cfg.offset = 1024 + offset;
+         /* v9 has no hardware-controlled varying buffer index (that is v12+),
+          * so the buffer index stays 0 here. */
+         cfg.buffer_index = 0;
+         cfg.attribute_stride = vs_layout->generic_size_B;
+         cfg.packet_stride = vs_layout->generic_size_B + 16;
+      }
+   }
+}
+
+static VkResult
+prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader_desc_info *fs_desc_info =
+      &get_fs(cmdbuf)->desc_info;
+   struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+   /* If the shader is using LD_VAR_BUF[_IMM], we do not have to set up
+    * Attribute Descriptors for varying loads. */
+   const uint32_t desc_count = fs_desc_info->fs_varying_attr_desc_count +
+                               fs_desc_info->dyn_bufs.count + 1;
+   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
+   struct panvk_opaque_desc *descs = driver_set.cpu;
+
+   if (desc_count && !driver_set.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   if (fs_desc_info->fs_varying_attr_desc_count > 0)
+      emit_varying_descs(cmdbuf, (struct mali_attribute_packed *)(&descs[0]));
+
+   /* Dummy sampler always comes right after the varyings. */
+   const uint32_t sampler_idx = fs_desc_info->fs_varying_attr_desc_count;
+   pan_cast_and_pack(&descs[sampler_idx], SAMPLER, cfg) {
+      cfg.clamp_integer_array_indices = false;
+   }
+
+   panvk_per_arch(cmd_fill_dyn_bufs)(
+      desc_state, fs_desc_info,
+      (struct mali_buffer_packed *)(&descs[sampler_idx + 1]));
+
+   fs_desc_state->driver_set.dev_addr = driver_set.gpu;
+   fs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   return VK_SUCCESS;
+}
+
+/*
+ * Builds the driver set AND the resource table for both stages.
+ *
+ * repeat_count is 1 for the vertex stage: CSF keeps the base instance in a
+ * command stream register and re-emits the descriptor when it changes, but JM
+ * has no such register and cannot patch a job after it has been recorded, so
+ * emit_vs_attrib() folds the base instance into the descriptor offset and the
+ * driver set is rebuilt per draw instead of repeated.
+ */
+static VkResult
+prepare_gfx_desc(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   const struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.gfx.desc_state;
+   struct panvk_shader_desc_state *vs_desc_state = &cmdbuf->state.gfx.vs.desc;
+   struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+   VkResult result;
+
+   result = prepare_vs_driver_set(cmdbuf, vs, vs_desc_state, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Must come after the driver set: this is what fills res_table[0]. */
+   result = panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, desc_state, &vs->desc_info, vs_desc_state, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (fs == NULL) {
+      /* No fragment shader means no fragment resources to point at. Zero it
+       * so a stale res_table from an earlier draw is not reused. */
+      memset(fs_desc_state, 0, sizeof(*fs_desc_state));
+      return VK_SUCCESS;
+   }
+
+   result = prepare_fs_driver_set(cmdbuf);
+   if (result != VK_SUCCESS)
+      return result;
+
+   return panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, desc_state, &get_fs(cmdbuf)->desc_info,
+      fs_desc_state, 1);
+}
+
+/* PATCH v9 -- BAGIAN 2: isi state vertex (POSITION, Shader Environment) dan
+ * fragment (DRAW, struct Draw pendek v9) untuk Malloc Vertex Job.
+ * ADAPTASI dari panvk_emit_vertex_dcd/panvk_emit_tiler_dcd Bifrost --
+ * nama field genxml v9 dari riset kita sendiri (compute + genxml grep),
+ * BELUM tervalidasi compile. Belum dipanggil dari mana pun. */
+
+static void
+panvk_emit_vs_position_v9(struct panvk_cmd_buffer *cmdbuf,
+                          const struct panvk_draw_data *draw,
+                          struct mali_shader_environment_packed *position_section)
+{
+   const struct panvk_shader_variant *vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_desc_state *vs_desc_state =
+      &cmdbuf->state.gfx.vs.desc;
+
+   pan_pack(position_section, SHADER_ENVIRONMENT, cfg) {
+      cfg.resources = vs_desc_state->res_table;
+   /* PATCH v9: vs->spd itu alias union ke vs->spds.pos_points (field
+    * pertama union), BUKAN alamat generic yang aman dipakai selalu.
+    * Harus pilih variant SPD sesuai topology, sama seperti csf/ (baris
+    * ~1958): titik pakai pos_points, selain itu (termasuk segitiga)
+    * pakai pos_triangles. Sebelum patch ini, draw non-titik salah baca
+    * SPD dari pos_points yang kemungkinan besar tidak pernah
+    * dialokasikan -> silent wrong render, bukan crash. */
+   cfg.shader = draw->info.prim == MESA_PRIM_POINTS
+                   ? panvk_priv_mem_dev_addr(vs->spds.pos_points)
+                   : panvk_priv_mem_dev_addr(vs->spds.pos_triangles);
+      cfg.thread_storage = draw->tls;
+      cfg.fau = cmdbuf->state.gfx.vs.push_uniforms;
+      cfg.fau_count = vs->fau.total_count;
+   }
+}
+
+static enum mali_draw_mode
+translate_prim(enum mesa_prim prim)
+{
+   switch (prim) {
+   case MESA_PRIM_POINTS:
+      return MALI_DRAW_MODE_POINTS;
+   case MESA_PRIM_LINES:
+      return MALI_DRAW_MODE_LINES;
+   case MESA_PRIM_LINE_STRIP:
+      return MALI_DRAW_MODE_LINE_STRIP;
+   case MESA_PRIM_TRIANGLES:
+      return MALI_DRAW_MODE_TRIANGLES;
+   case MESA_PRIM_TRIANGLE_STRIP:
+      return MALI_DRAW_MODE_TRIANGLE_STRIP;
+   case MESA_PRIM_TRIANGLE_FAN:
+      return MALI_DRAW_MODE_TRIANGLE_FAN;
+   case MESA_PRIM_LINES_ADJACENCY:
+      return MALI_DRAW_MODE_LINES_ADJACENCY;
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+      return MALI_DRAW_MODE_LINE_STRIP_ADJACENCY;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:
+      return MALI_DRAW_MODE_TRIANGLES_ADJACENCY;
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+      return MALI_DRAW_MODE_TRIANGLE_STRIP_ADJACENCY;
+   default:
+      UNREACHABLE("Invalid primitive type");
+   }
+}
+
+/* PATCH v9: duplikat standalone dari versi Bifrost (has_depth_att dkk,
+ * jm/panvk_vX_cmd_draw.c baris ~104-180 di dalam blok #if PAN_ARCH<9).
+ * Isinya murni logic VK-state, nol dependency hardware struct, aman
+ * dipakai v9 apa adanya -- BUKAN ditulis ulang dari nol. */
+static bool
+has_depth_att_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   return (cmdbuf->state.gfx.render.bound_attachments &
+           MESA_VK_RP_ATTACHMENT_DEPTH_BIT) != 0;
+}
+
+static bool
+has_stencil_att_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   return (cmdbuf->state.gfx.render.bound_attachments &
+           MESA_VK_RP_ATTACHMENT_STENCIL_BIT) != 0;
+}
+
+static bool
+writes_depth_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct vk_depth_stencil_state *ds =
+      &cmdbuf->vk.dynamic_graphics_state.ds;
+
+   return has_depth_att_v9(cmdbuf) && ds->depth.test_enable &&
+          ds->depth.write_enable && ds->depth.compare_op != VK_COMPARE_OP_NEVER;
+}
+
+/* Copies of the Bifrost writes_stencil() / ds_test_always_passes() above,
+ * needed by the v9 early-ZS selection in panvk_emit_fs_draw_v9(). */
+static bool
+writes_stencil_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct vk_depth_stencil_state *ds =
+      &cmdbuf->vk.dynamic_graphics_state.ds;
+
+   return has_stencil_att_v9(cmdbuf) && ds->stencil.test_enable &&
+          ((ds->stencil.front.write_mask &&
+            (ds->stencil.front.op.fail != VK_STENCIL_OP_KEEP ||
+             ds->stencil.front.op.pass != VK_STENCIL_OP_KEEP ||
+             ds->stencil.front.op.depth_fail != VK_STENCIL_OP_KEEP)) ||
+           (ds->stencil.back.write_mask &&
+            (ds->stencil.back.op.fail != VK_STENCIL_OP_KEEP ||
+             ds->stencil.back.op.pass != VK_STENCIL_OP_KEEP ||
+             ds->stencil.back.op.depth_fail != VK_STENCIL_OP_KEEP)));
+}
+
+static bool
+ds_test_always_passes_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct vk_depth_stencil_state *ds =
+      &cmdbuf->vk.dynamic_graphics_state.ds;
+
+   if (!has_depth_att_v9(cmdbuf))
+      return true;
+
+   if (ds->depth.test_enable && ds->depth.compare_op != VK_COMPARE_OP_ALWAYS)
+      return false;
+
+   if (ds->stencil.test_enable &&
+       (ds->stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+        ds->stencil.back.op.compare != VK_COMPARE_OP_ALWAYS))
+      return false;
+
+   return true;
+}
+
+static inline enum mali_func
+translate_compare_func_v9(VkCompareOp comp)
+{
+   return (enum mali_func)comp;
+}
+
+static enum mali_stencil_op
+translate_stencil_op_v9(VkStencilOp in)
+{
+   switch (in) {
+   case VK_STENCIL_OP_KEEP:
+      return MALI_STENCIL_OP_KEEP;
+   case VK_STENCIL_OP_ZERO:
+      return MALI_STENCIL_OP_ZERO;
+   case VK_STENCIL_OP_REPLACE:
+      return MALI_STENCIL_OP_REPLACE;
+   case VK_STENCIL_OP_INCREMENT_AND_CLAMP:
+      return MALI_STENCIL_OP_INCR_SAT;
+   case VK_STENCIL_OP_DECREMENT_AND_CLAMP:
+      return MALI_STENCIL_OP_DECR_SAT;
+   case VK_STENCIL_OP_INCREMENT_AND_WRAP:
+      return MALI_STENCIL_OP_INCR_WRAP;
+   case VK_STENCIL_OP_DECREMENT_AND_WRAP:
+      return MALI_STENCIL_OP_DECR_WRAP;
+   case VK_STENCIL_OP_INVERT:
+      return MALI_STENCIL_OP_INVERT;
+   default:
+      UNREACHABLE("Invalid stencil op");
+   }
+}
+
+static VkResult
+panvk_emit_fs_draw_v9(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_draw_data *draw,
+                      struct mali_draw_packed *dcd)
+{
+   struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
+   /* NULL when no fragment shader is needed (get_fs() / fs_required()). */
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   const struct vk_rasterization_state *rs =
+      &cmdbuf->vk.dynamic_graphics_state.rs;
+   const struct vk_depth_stencil_state *ds =
+      &cmdbuf->vk.dynamic_graphics_state.ds;
+   enum mesa_prim reduced_prim = u_reduced_prim(draw->info.prim);
+   const bool non_polygon = reduced_prim != MESA_PRIM_TRIANGLES;
+   /* PATCH v9: blend_ptr/bd_count SEKARANG udah disiapkan lebih awal di
+    * prepare_draw_v9 (sebelum push-uniforms) - tinggal pakai, JANGAN
+    * alokasi+isi ulang di sini (itu penyebab bug clear-only-nya). */
+   uint32_t bd_count = draw->bd_count;
+   struct pan_ptr blend_ptr = draw->blend_ptr;
+   bool test_s = has_stencil_att_v9(cmdbuf) && ds->stencil.test_enable;
+   bool test_z = has_depth_att_v9(cmdbuf) && ds->depth.test_enable;
+   bool writes_z = writes_depth_v9(cmdbuf);
+
+   struct pan_ptr ds_ptr = panvk_cmd_alloc_desc(cmdbuf, DEPTH_STENCIL);
+   if (!ds_ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   float minz, maxz;
+   panvk_depth_range(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state.vp,
+                     &minz, &maxz);
+
+   /* PATCH v9 Draw.depth_stencil: mapping field 1:1 dari referensi
+    * panvk_draw_prepare_fs_rsd() (Bifrost RENDERER_STATE). 3 field
+    * (depth_cull_enable, depth_clamp_mode, depth_source) TIDAK ADA
+    * padanan eksplisit di kode Bifrost yang jadi referensi -- dibiarkan
+    * default genxml (true / [0,1] / Fixed function), BUKAN tebakan. */
+   pan_cast_and_pack(ds_ptr.cpu, DEPTH_STENCIL, cfg) {
+      /* PATCH v9: depth source, stencil-from-shader, depth clip and clamp
+       * were left at the genxml defaults (fixed-function depth, no shader
+       * stencil, clip on, no clamp). With per-sample shading the
+       * shader-written gl_FragDepth was then lost (CTS
+       * depth_stencil_resolve.*, multisample.misc.*.ds_resolve_*), and
+       * depthClamp / depthClipEnable were ignored. Same fields as CSF
+       * prepare_ds(). PANVK_V9_ZSD_OLD=1 restores the old descriptor
+       * (negative control). */
+      static int zsd_old = -1;
+      if (zsd_old < 0)
+         zsd_old = pan_env_flag("PANVK_V9_ZSD_OLD") != NULL;
+      if (!zsd_old) {
+         cfg.stencil_from_shader = fs ? fs->info.fs.writes_stencil : 0;
+         cfg.depth_cull_enable = vk_rasterization_state_depth_clip_enable(rs);
+         if (rs->depth_clamp_enable)
+            cfg.depth_clamp_mode = MALI_DEPTH_CLAMP_MODE_BOUNDS;
+         if (fs)
+            cfg.depth_source = pan_depth_source(&fs->info);
+         if (fs && fs->fs.early_zs_probe)
+            cfg.depth_source = MALI_DEPTH_SOURCE_FIXED_FUNCTION;
+      }
+
+      cfg.stencil_test_enable = test_s;
+      cfg.depth_write_enable = writes_z;
+      cfg.depth_bias_enable = rs->depth_bias.enable;
+      cfg.depth_function =
+         test_z ? translate_compare_func_v9(ds->depth.compare_op)
+                : MALI_FUNC_ALWAYS;
+
+      cfg.depth_units = rs->depth_bias.constant_factor;
+      cfg.depth_factor = rs->depth_bias.slope_factor;
+      cfg.depth_bias_clamp = rs->depth_bias.clamp;
+
+      cfg.front_write_mask = ds->stencil.front.write_mask;
+      cfg.back_write_mask = ds->stencil.back.write_mask;
+      cfg.front_value_mask = ds->stencil.front.compare_mask;
+      cfg.back_value_mask = ds->stencil.back.compare_mask;
+      cfg.front_reference_value = ds->stencil.front.reference;
+      cfg.back_reference_value = ds->stencil.back.reference;
+
+      if (test_s) {
+         cfg.front_compare_function =
+            translate_compare_func_v9(ds->stencil.front.op.compare);
+         cfg.front_stencil_fail =
+            translate_stencil_op_v9(ds->stencil.front.op.fail);
+         cfg.front_depth_fail =
+            translate_stencil_op_v9(ds->stencil.front.op.depth_fail);
+         cfg.front_depth_pass =
+            translate_stencil_op_v9(ds->stencil.front.op.pass);
+         cfg.back_compare_function =
+            translate_compare_func_v9(ds->stencil.back.op.compare);
+         cfg.back_stencil_fail =
+            translate_stencil_op_v9(ds->stencil.back.op.fail);
+         cfg.back_depth_fail =
+            translate_stencil_op_v9(ds->stencil.back.op.depth_fail);
+         cfg.back_depth_pass =
+            translate_stencil_op_v9(ds->stencil.back.op.pass);
+      }
+   }
+
+   pan_pack(dcd, DRAW, cfg) {
+      if (rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM)
+         cfg.flags_0.aligned_line_ends = true;
+
+      cfg.flags_0.multisample_enable =
+         cmdbuf->vk.dynamic_graphics_state.ms.rasterization_samples > 1 &&
+         !(reduced_prim == MESA_PRIM_LINES &&
+           rs->line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM);
+
+      cfg.flags_0.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
+      cfg.flags_0.scissor_to_bounding_box = true;
+
+      cfg.flags_0.front_face_ccw = rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+
+      /* The tessellator always emits triangles in the same order, the TES
+       * winding (and a lower-left domain origin) is applied by flipping the
+       * front face, like Honeykrisp does. Not valid once a GS sits between
+       * TES and the rasterizer. */
+      const struct panvk_cmd_graphics_state *tgfx = &cmdbuf->state.gfx;
+      if (tgfx->tess.tcs && tgfx->tess.tes && !tgfx->gs.shader &&
+          !pan_env_flag("PANVK_V9_TESS_NO_WINDING")) {
+         struct panvk_tess_info tinfo = panvk_tess_info_merge(
+            tgfx->tess.tcs->tess.info, tgfx->tess.tes->tess.info);
+         cfg.flags_0.front_face_ccw ^= tinfo.ccw;
+         cfg.flags_0.front_face_ccw ^=
+            cmdbuf->vk.dynamic_graphics_state.ts.domain_origin ==
+            VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+      }
+      cfg.flags_0.cull_front_face =
+         !non_polygon && (rs->cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
+      cfg.flags_0.cull_back_face =
+         !non_polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
+
+      cfg.occlusion = cmdbuf->state.gfx.occlusion_query.ptr;
+
+      /* PATCH v9 Draw.flags_0 early-ZS: these were never set on v9, so the
+       * hardware ran every draw as FORCE_EARLY (enum value 0): depth/stencil
+       * update and occlusion counting happened before the fragment shader,
+       * so samples killed by `discard` were still counted (CTS
+       * occlusion_query.*precise*discard). Same selection as CSF
+       * build_dcd_flags() and gallium jm_emit_draw(). FPK: see below.
+       * PANVK_V9_DCD_NO_EARLYZS=1 restores the old flags
+       * (negative control). */
+      if (fs) {
+         static int no_earlyzs = -1;
+         if (no_earlyzs < 0)
+            no_earlyzs = pan_env_flag("PANVK_V9_DCD_NO_EARLYZS") != NULL;
+
+         const struct vk_dynamic_graphics_state *dyns =
+            &cmdbuf->vk.dynamic_graphics_state;
+         bool alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
+
+         /* The clip/cull distance discard of the FS only runs when the
+          * last pre-rasterization stage has distances. */
+         const struct panvk_shader *last_vtx = cmdbuf->state.gfx.vs.shader;
+         const bool clip_discard =
+            fs->fs.clip_cull && last_vtx &&
+            (last_vtx->clip_size || last_vtx->cull_size);
+
+         if (!no_earlyzs) {
+            enum pan_earlyzs_zs_tilebuf_read zs_read =
+               (z_attachment_read(fs, &dyns->ial) ||
+                s_attachment_read(fs, &dyns->ial))
+                  ? PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT
+                  : PAN_EARLYZS_ZS_TILEBUF_NOT_READ;
+            bool oq = cmdbuf->state.gfx.occlusion_query.mode !=
+                      MALI_OCCLUSION_MODE_DISABLED;
+            struct pan_earlyzs_state earlyzs = pan_earlyzs_get(
+               clip_discard ? fs->fs.earlyzs_lut_clip : fs->fs.earlyzs_lut,
+               writes_z || writes_stencil_v9(cmdbuf) || oq, alpha_to_coverage,
+               ds_test_always_passes_v9(cmdbuf), zs_read);
+
+            cfg.flags_0.pixel_kill_operation = (enum mali_pixel_kill)earlyzs.kill;
+            cfg.flags_0.zs_update_operation =
+               (enum mali_pixel_kill)earlyzs.update;
+            cfg.flags_0.shader_modifies_coverage =
+               fs->info.fs.writes_coverage || fs->info.fs.can_discard ||
+               clip_discard || alpha_to_coverage;
+         }
+
+         if (fs->fs.early_zs_probe || fs->fs.depth_bounds) {
+            cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_LATE;
+            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
+            cfg.flags_0.shader_modifies_coverage = true;
+         }
+
+         /* Forward pixel kill: a later opaque fragment may kill earlier ones
+          * still in flight at the same pixel. Same rule as CSF
+          * build_dcd_flags() and the v6/v7 RENDERER_STATE path above: only
+          * when the shader can be killed safely (can_fpk), writes every bound
+          * colour target, reads none of them back, nothing reads the
+          * destination (blending), no alpha-to-coverage, no rasterization
+          * order access. PANVK_V9_NO_FPK=1 keeps both bits off (the old,
+          * conservative behaviour; A/B control). */
+         static int no_fpk = -1;
+         if (no_fpk < 0)
+            no_fpk = getenv("PANVK_V9_NO_FPK") != NULL;
+         if (!no_earlyzs && !no_fpk) {
+            uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
+                              MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+            uint8_t rt_written = color_attachment_written_mask(fs, &dyns->cal);
+            uint8_t rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
+            bool roa_color =
+               dyns->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT;
+
+            /* A target the shader writes but whose write mask is zero (or
+             * whose colour writes are disabled) keeps its old contents, so
+             * it is not "written": FPK would kill those contents. Partial
+             * masks are already caught by any_dest_read
+             * (pan_blend_reads_dest), a zero mask is not -- the CSF and
+             * v6/v7 rules share that gap; gallium masks with the blend's
+             * enabled_mask. Found by mrt_alias_test (RT1 write mask 0). */
+            for (unsigned i = 0; i < MAX_RTS; i++) {
+               if (!dyns->cb.attachments[i].write_mask ||
+                   !(dyns->cb.color_write_enables & BITFIELD_BIT(i)))
+                  rt_written &= ~BITFIELD_BIT(i);
+            }
+
+            cfg.flags_0.allow_forward_pixel_to_kill =
+               fs->info.fs.can_fpk && !fs->fs.depth_bounds &&
+               !clip_discard && !(rt_mask & ~rt_written) &&
+               !(rt_read & rt_written) && !alpha_to_coverage &&
+               !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
+            cfg.flags_0.allow_forward_pixel_to_be_killed =
+               !fs->info.writes_global && !fs->fs.depth_bounds;
+         }
+
+         /* PATCH v9: per-sample shading was never requested on v9, so the
+          * FS ran once per pixel even with sampleShadingEnable or a shader
+          * that reads gl_SampleID / gl_SamplePosition / interpolateAtSample
+          * (CTS multisample_shader_builtin.*, multisample_interpolation.*).
+          * Same rule as CSF build_dcd_flags(): also when a blend shader runs
+          * with MSAA (it writes one sample at a time).
+          * PANVK_V9_NO_PER_SAMPLE=1 restores the old behaviour (control). */
+         static int no_per_sample = -1;
+         if (no_per_sample < 0)
+            no_per_sample = pan_env_flag("PANVK_V9_NO_PER_SAMPLE") != NULL;
+         if (!no_per_sample)
+            cfg.flags_0.evaluate_per_sample =
+               (fs->info.fs.sample_shading ||
+                cmdbuf->state.gfx.cb.info.needs_shader) &&
+               dyns->ms.rasterization_samples > 1;
+
+         /* PATCH v9: alpha-to-coverage was never enabled in the DCD, so
+          * alpha did not reduce coverage (CTS multisample.alpha_to_coverage.*
+          * alpha_invisible / alpha_translucent). CSF sets the same bit.
+          * Covered by the same control. */
+         if (!no_per_sample)
+            cfg.flags_0.alpha_to_coverage =
+               alpha_to_coverage && !fs->fs.early_zs_probe;
+      } else {
+         /* PATCH v9: no fragment shader (no colour attachment written and no
+          * other FS side effect, e.g. depth-only passes). Same as gallium
+          * jm_emit_draw() and CSF build_dcd_flags(). */
+         cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
+         cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
+         cfg.flags_0.allow_forward_pixel_to_kill = true;
+         cfg.flags_0.allow_forward_pixel_to_be_killed = true;
+         cfg.flags_0.overdraw_alpha0 = true;
+         cfg.flags_0.overdraw_alpha1 = true;
+      }
+
+      /* PATCH v9 Draw.flags_1: TIDAK ADA referensi Bifrost/GL langsung
+       * (field ini spesifik Valhall, nol pemakaian di tree Mesa manapun).
+       * Nilai dipetakan by-analogy dari konsep yang sama yang dipakai
+       * Bifrost RENDERER_STATE (sample_mask dari dynamic state MSAA,
+       * render_target_mask dari bound color attachments) -- BUKAN reuse
+       * kode existing, karena strukturnya beda total. Paling perlu
+       * dicurigai duluan kalau ada hasil aneh di rendering nanti. */
+      cfg.flags_1.sample_mask = cmdbuf->vk.dynamic_graphics_state.ms.sample_mask;
+      cfg.flags_1.render_target_mask =
+         cmdbuf->state.gfx.render.bound_attachments &
+         MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+      PAN_V9_TRACE( "[PANVK_DEBUG_FLAGS1] sample_mask=0x%x render_target_mask=0x%x bound_attachments=0x%x\n",
+              cfg.flags_1.sample_mask, cfg.flags_1.render_target_mask,
+              cmdbuf->state.gfx.render.bound_attachments);
+
+      /* PATCH v9 Draw.vertex_array: genxml comment eksplisit bilang
+       * Pointer/stride "Written by hardware in MallocVertexShader job
+       * mode" -- CPU cuma perlu set packet=true, sisanya diisi hardware
+       * otomatis. Belum ada 1 pun kode Mesa lain yang pernah nyentuh
+       * field ini buat dijadiin referensi silang. */
+      cfg.vertex_array.packet = true;
+
+      cfg.minimum_z = minz;
+      cfg.maximum_z = maxz;
+
+      cfg.depth_stencil = ds_ptr.gpu;
+      {
+         PAN_V9_TRACE( "[PANVK_DEBUG_DS] 32 byte Depth/stencil desc:");
+         uint8_t *dsb = (uint8_t *)ds_ptr.cpu;
+         for (int i = 0; i < 32; i++) PAN_V9_TRACE( " %02x", dsb[i]);
+         PAN_V9_TRACE( "\n");
+         if (bd_count > 0) {
+            PAN_V9_TRACE( "[PANVK_DEBUG_BLENDRAW] %u byte Blend desc(s):", bd_count * 16);
+            uint8_t *bb = (uint8_t *)blend_ptr.cpu;
+            for (uint32_t i = 0; i < bd_count * 16; i++) PAN_V9_TRACE( " %02x", bb[i]);
+            PAN_V9_TRACE( "\n");
+         }
+      }
+
+      cfg.blend_count = bd_count;
+      cfg.blend = blend_ptr.gpu;
+
+      /* PATCH v9: without a fragment shader there is no shader to point at
+       * (get_fs() returned NULL and this dereferenced it: SIGSEGV in CTS
+       * occlusion_query.no_attachments* / *no_color_attachments). Like
+       * gallium jm_emit_draw(): no shader, no blend, no colour target. */
+      if (fs) {
+         cfg.shader.resources = fs_desc_state->res_table;
+         cfg.shader.shader = panvk_priv_mem_dev_addr(fs->spd);
+         cfg.shader.thread_storage = draw->tls;
+         cfg.shader.fau = cmdbuf->state.gfx.fs.push_uniforms;
+         cfg.shader.fau_count = fs->fau.total_count;
+      } else {
+         cfg.blend_count = 0;
+         cfg.blend = 0;
+         cfg.flags_1.render_target_mask = 0;
+      }
+   }
+
+   return VK_SUCCESS;
+}
+
+/* PATCH v9 -- BAGIAN 3: job encoder + pemanggil.
+ *
+ * Menyambung BAGIAN 1/1b/2 ke MALLOC_VERTEX_JOB. Sebelum ini semua fungsi di
+ * atas compile tapi nol pemanggil (dead code) dan CmdDraw* cuma stub kosong.
+ *
+ * v9 WAJIB pakai MALLOC_VERTEX_JOB, bukan COMPUTE_JOB+TILER_JOB (Bifrost) dan
+ * bukan INDEXED_VERTEX_JOB. Dasarnya jm_launch_draw() di
+ * src/gallium/drivers/panfrost/pan_jm.c:
+ *
+ *     #if PAN_ARCH == 9
+ *        assert(idvs && "Memory allocated IDVS required on Valhall");
+ *
+ * yaitu satu-satunya jalur Valhall+JM yang ada in-tree. Layout section diambil
+ * dari aggregate "Malloc Vertex Job" di genxml/v9.xml (size 384, 11 section).
+ *
+ * Yang BELUM ditangani di sini, sengaja, supaya unit ini tetap bisa
+ * di-review/di-rollback sendiri:
+ *  - indirect draw (CmdDrawIndirect* masih stub di bawah);
+ *  - multi-layer/multiview: hanya layer 0 yang di-encode;
+ *  - transform feedback dan tessellation.
+ */
+
+/* Same mapping as panfrost_translate_index_size() in
+ * src/gallium/drivers/panfrost/pan_cmdstream.h. Duplicated rather than
+ * included because that header pulls in the whole Gallium driver context. */
+static enum mali_index_type
+translate_index_size(unsigned size)
+{
+   STATIC_ASSERT(MALI_INDEX_TYPE_NONE == 0);
+   STATIC_ASSERT(MALI_INDEX_TYPE_UINT8 == 1);
+   STATIC_ASSERT(MALI_INDEX_TYPE_UINT16 == 2);
+
+   return (size == 4) ? MALI_INDEX_TYPE_UINT32 : size;
+}
+
+/* set_provoking_vertex_mode() lives in the PAN_ARCH < 9 block, so it is not
+ * visible from here. Same logic, kept separate so the Bifrost copy stays
+ * untouched. */
+static void
+set_provoking_vertex_mode_v9(struct panvk_cmd_buffer *cmdbuf,
+                             enum u_tristate first_provoking_vertex)
+{
+   struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
+
+   if (first_provoking_vertex != U_TRISTATE_UNSET) {
+      assert(state->render.first_provoking_vertex == U_TRISTATE_UNSET ||
+             state->render.first_provoking_vertex == first_provoking_vertex);
+      state->render.first_provoking_vertex = first_provoking_vertex;
+   }
+
+   /* Once the first FBDs/TDs are emitted we have to commit to a mode.
+    * PROVOKING_VERTEX_MODE_FIRST is the Vulkan default, so it is right more
+    * often. Same TODO as the Bifrost path: this deserves better handling. */
+   if (state->render.first_provoking_vertex == U_TRISTATE_UNSET)
+      state->render.first_provoking_vertex = U_TRISTATE_YES;
+}
+
+static VkResult
+panvk_draw_prepare_malloc_vertex_job(struct panvk_cmd_buffer *cmdbuf,
+                                     struct panvk_draw_data *draw)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   const struct panvk_shader_variant *vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   const struct vk_input_assembly_state *ia =
+      &cmdbuf->vk.dynamic_graphics_state.ia;
+   const struct vk_rasterization_state *rs =
+      &cmdbuf->vk.dynamic_graphics_state.rs;
+   enum mesa_prim reduced_prim = u_reduced_prim(draw->info.prim);
+
+   /* The varying ("secondary") shader only feeds the fragment shader, so it is
+    * pointless without one. Mirrors jm_emit_malloc_vertex_job(). */
+   const bool secondary_shader =
+      fs != NULL && panvk_priv_mem_check_alloc(vs->spds.var);
+
+   struct pan_ptr ptr = panvk_cmd_alloc_desc(cmdbuf, MALLOC_VERTEX_JOB);
+   if (!ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   /* The descriptor pool hands back recycled memory, and not every byte of
+    * the job is written below. Measured in CTS (asm_triangle then transfer
+    * in one process): bytes +64..+111 and +320..+383 of this job still held
+    * the previous user's clear colour (0xffbf4020), and the job ended with
+    * DATA_INVALID_FAULT (0x58). Run alone, the same test got zeroed memory
+    * and passed. Which descriptor fields those bytes belong to was not
+    * established. Zero the whole job first. PANVK_MVJ_NO_ZERO=1 is the
+    * control. */
+   if (!pan_env_flag("PANVK_MVJ_NO_ZERO"))
+      memset(ptr.cpu, 0, pan_size(MALLOC_VERTEX_JOB));
+
+   util_dynarray_append(&batch->jobs, ptr.cpu);
+
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, PRIMITIVE, cfg) {
+      cfg.draw_mode = translate_prim(draw->info.prim);
+      cfg.index_count = draw->info.vertex.count;
+
+      /* EXPERIMENT: base_vertex_offset was hardcoded to 0 for non-indexed
+       * draws, which made vkCmdDraw ignore firstVertex entirely. Feeding
+       * vertex.base in both cases is the hypothesis under test. */
+      cfg.base_vertex_offset = draw->info.vertex.base;
+
+      if (draw->info.index.index_size) {
+         cfg.index_type = translate_index_size(draw->info.index.index_size);
+         cfg.base_vertex_offset = draw->info.vertex.base;
+      }
+
+      if (vs->info.vs.writes_point_size &&
+          ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
+         cfg.point_size_array_format = MALI_POINT_SIZE_ARRAY_FORMAT_FP16;
+
+      cfg.primitive_restart = ia->primitive_restart_enable;
+      /* PATCH v9: the depth cull bits were left at their default (on), so
+       * with depthClamp (or depthClipEnable = false) the tiler still dropped
+       * primitives outside [0, 1] (CTS draw.renderpass.depth_clamp.*_input_*).
+       * Same as the Bifrost tiler descriptor. PANVK_V9_DEPTH_CULL_ALWAYS=1
+       * keeps them on (control). */
+      if (!pan_env_flag("PANVK_V9_DEPTH_CULL_ALWAYS"))
+         cfg.low_depth_cull = cfg.high_depth_cull =
+            vk_rasterization_state_depth_clip_enable(rs);
+      /* PATCH v9: gl_PrimitiveID in the fragment shader. The primitive
+       * index was never enabled, so the FS read 0, and the value a geometry
+       * shader writes was ignored (CTS geometry.builtin_variable.*primitive_id*).
+       * Same rule as CSF: enable when the FS reads it, override with the
+       * value of the last pre-rasterization stage when that stage writes it.
+       * PANVK_V9_NO_PRIM_ID=1 restores the old fields (control). */
+      if (fs && fs->info.fs.reads_primitive_id &&
+          !pan_env_flag("PANVK_V9_NO_PRIM_ID")) {
+         cfg.primitive_index_enable = true;
+         cfg.primitive_index_override =
+            (vs->info.outputs_written & VARYING_BIT_PRIMITIVE_ID) != 0;
+      }
+      cfg.secondary_shader = secondary_shader;
+   }
+
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, INSTANCE_COUNT, cfg) {
+      cfg.count = draw->info.instance.count;
+   }
+
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, ALLOCATION, cfg) {
+      if (secondary_shader) {
+         unsigned sz = vs->info.varyings.formats.generic_size_B;
+         cfg.vertex_packet_stride = sz + 16;
+         cfg.vertex_attribute_stride = sz;
+      } else {
+         /* Hardware requirement for "no varyings" */
+         cfg.vertex_packet_stride = 16;
+         cfg.vertex_attribute_stride = 0;
+      }
+   }
+
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, TILER, cfg) {
+      cfg.address = draw->tiler_ctx->valhall.desc;
+   }
+
+   /* The scissor is already folded into the viewport descriptor the Bifrost
+    * path emits, but v9 carries it in the job itself. Reuse the same clamping
+    * as panvk_emit_viewport() so both paths agree. */
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, SCISSOR, cfg) {
+      const struct vk_viewport_state *vp =
+         &cmdbuf->vk.dynamic_graphics_state.vp;
+
+      if (vp->scissor_count > 0) {
+         /* multiViewport: scissor of the viewport this copy draws. */
+         const VkRect2D *s =
+            &vp->scissors[MIN2(draw->info.viewport_id, vp->scissor_count - 1)];
+         uint32_t minx = s->offset.x;
+         uint32_t miny = s->offset.y;
+         uint32_t maxx = s->offset.x + s->extent.width;
+         uint32_t maxy = s->offset.y + s->extent.height;
+
+         /* Maximum is inclusive. */
+         maxx = maxx > minx ? maxx - 1 : maxx;
+         maxy = maxy > miny ? maxy - 1 : maxy;
+
+         cfg.scissor_minimum_x = MIN2(minx, UINT16_MAX);
+         cfg.scissor_minimum_y = MIN2(miny, UINT16_MAX);
+         cfg.scissor_maximum_x = MIN2(maxx, UINT16_MAX);
+         cfg.scissor_maximum_y = MIN2(maxy, UINT16_MAX);
+      } else {
+         cfg.scissor_maximum_x = MAX_FRAMEBUFFER_DIMENSION - 1;
+         cfg.scissor_maximum_y = MAX_FRAMEBUFFER_DIMENSION - 1;
+      }
+   }
+
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, PRIMITIVE_SIZE, cfg) {
+      if (vs->info.vs.writes_point_size &&
+          ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
+         cfg.size_array = draw->psiz;
+      else if (reduced_prim == MESA_PRIM_LINES)
+         cfg.fixed_sized = rs->line.width;
+      else
+         cfg.fixed_sized = 1.0f;
+   }
+
+   pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, INDICES, cfg) {
+      /* The hardware starts fetching at this address, so firstIndex has to be
+       * folded in here. Passing the buffer base alone made vkCmdDrawIndexed
+       * ignore firstIndex entirely. info.index.offset is in index units, not
+       * bytes, so it is scaled by the index size. */
+      cfg.address = draw->info.index.buffer_dev_addr +
+                    (uint64_t)draw->info.index.offset *
+                       draw->info.index.index_size;
+   }
+
+   VkResult result = panvk_emit_fs_draw_v9(
+      cmdbuf, draw, pan_section_ptr(ptr.cpu, MALLOC_VERTEX_JOB, DRAW));
+   if (result != VK_SUCCESS)
+      return result;
+
+   panvk_emit_vs_position_v9(
+      cmdbuf, draw, pan_section_ptr(ptr.cpu, MALLOC_VERTEX_JOB, POSITION));
+
+   /* VARYING is left zeroed when there is no secondary shader. Gallium does
+    * the same (`if (!secondary_shader) continue;`) and points the varying
+    * environment at the same state as the position one otherwise. */
+   if (secondary_shader) {
+      pan_section_pack(ptr.cpu, MALLOC_VERTEX_JOB, VARYING, cfg) {
+         const struct panvk_shader_desc_state *vs_desc_state =
+            &cmdbuf->state.gfx.vs.desc;
+
+         cfg.resources = vs_desc_state->res_table;
+         cfg.shader = panvk_priv_mem_dev_addr(vs->spds.var);
+         cfg.thread_storage = draw->tls;
+         cfg.fau = cmdbuf->state.gfx.vs.push_uniforms;
+         /* The FAU count was missing here while the POSITION environment sets
+          * it, so the varying shader ran with a valid FAU pointer and a count
+          * of zero. Gallium sets the count for both environments (pan_jm.c,
+          * jm_emit_shader_env). Measured effect without it: every vertex
+          * shader whose FAU block was 4 words or more produced a fully black
+          * image, while the 3-word single-varying shaders used earlier in
+          * Phase 4 were unaffected. Exactly which FAU word the varying shader
+          * needs was not established. The varying shader shares the position
+          * shader's push-uniform block, so the count is the same.
+          * PANVK_VARYING_NO_FAU_COUNT reproduces the old behaviour. */
+         if (!pan_env_flag("PANVK_VARYING_NO_FAU_COUNT"))
+            cfg.fau_count = vs->fau.total_count;
+      }
+   }
+
+   util_dynarray_append(&batch->vertex_jobs, ptr.cpu);
+   draw->jobs.idvs = ptr;
+   return VK_SUCCESS;
+}
+
+/* PATCH DEBUG v9 (sementara) -- dump mentah Malloc Vertex Job, biar dicocokin
+ * manual ke layout genxml. HAPUS setelah bug ketemu.
+ *
+ * WAJIB dipanggil SESUDAH pan_jc_add_job(): bytes +000..+031 itu Job Header,
+ * dan yang menulisnya adalah pan_jc_add_job(), bukan
+ * panvk_draw_prepare_malloc_vertex_job(). Dump sebelum itu selalu memberi
+ * header nol -- yang berarti Type=0 (Not started), bukan 11 (Malloc vertex) --
+ * dan itu artefak waktu pengambilan dump, bukan bug.
+ *
+ * Field yang paling penting dicek di sini (v9.xml "Job Header"):
+ *   Type            word 4, bit 1..7    -> harus 11 (Malloc vertex)
+ *   Index           word 4, bit 16..31  -> nomor job, bukan 0
+ *   Dependency 1/2  word 5
+ *   Next            word 6..7           -> 0 kalau job terakhir di chain
+ */
+static void
+panvk_debug_dump_malloc_vertex_job(const struct pan_ptr *job, const char *label)
+{
+   if (!pan_v9_trace_enabled())
+      return;
+
+   const uint8_t *bytes = (const uint8_t *)job->cpu;
+   FILE *out = stderr;
+   uint32_t word4, word5;
+
+   memcpy(&word4, bytes + 16, sizeof(word4));
+   memcpy(&word5, bytes + 20, sizeof(word5));
+
+   uint32_t type = (word4 >> 1) & BITFIELD_MASK(7);
+   uint32_t index = word4 >> 16;
+
+   fprintf(out,
+           "[PANVK_DEBUG_MVJ] %s gpu=0x%" PRIx64
+           " header: type=%u (%s) index=%u dep1=%u dep2=%u\n",
+           label, job->gpu, type,
+           type == MALI_JOB_TYPE_MALLOC_VERTEX ? "MALLOC_VERTEX == BENAR"
+                                               : "BUKAN MALLOC_VERTEX",
+           index, word5 & BITFIELD_MASK(16), word5 >> 16);
+
+   fprintf(out, "[PANVK_DEBUG_MVJ] dump 384 byte job descriptor:\n");
+   for (int row = 0; row < 384; row += 16) {
+      fprintf(out, "[PANVK_DEBUG_MVJ] +%03d:", row);
+      for (int col = 0; col < 16; col++)
+         fprintf(out, " %02x", bytes[row + col]);
+      fprintf(out, "\n");
+   }
+}
+
+static VkResult
+prepare_draw_v9(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   const struct panvk_shader_variant *vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   const struct vk_rasterization_state *rs =
+      &cmdbuf->vk.dynamic_graphics_state.rs;
+   VkResult result;
+
+   /* Same job-index guard as the Bifrost path, minus the copy-descriptor
+    * pilot job: v9 has none, and one draw is a single MALLOC_VERTEX job.
+    * PANVK_V9_SPLIT_AT=<n> lowers the limit (test knob: forces batch splits
+    * inside a render pass, so the spill/reload path can be checked with
+    * small tests). */
+   static int split_at = -1;
+   if (split_at < 0)
+      split_at = getenv("PANVK_V9_SPLIT_AT") ? atoi(getenv("PANVK_V9_SPLIT_AT")) : UINT16_MAX;
+   if (batch->vtc_jc.job_index + cmdbuf->state.gfx.render.layer_count >=
+       (unsigned)split_at) {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+   }
+
+   /* PATCH v9: variableMultisampleRate. Without attachments the sample
+    * count of the frame comes from the first draw; a draw with another
+    * rasterizationSamples starts a new batch (nothing to load or store, so
+    * the split is invisible). PANVK_V9_NO_VMSR=1 hides the feature
+    * (control). */
+   if (!rs->rasterizer_discard_enable &&
+       !cmdbuf->state.gfx.render.bound_attachments && batch->fb.desc.gpu &&
+       cmdbuf->vk.dynamic_graphics_state.ms.rasterization_samples !=
+          cmdbuf->state.gfx.render.fb.nr_samples) {
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+      batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
+      /* The tile size depends on the sample count: pick it again
+       * (cmd_select_tile_size). */
+      cmdbuf->state.gfx.render.fb.layout.sample_count = 0;
+   }
+
+   if (cmdbuf->state.gfx.vk_meta) {
+      /* vk_meta doesn't care about the provoking vertex mode, we should use
+       * the same mode that the application uses. */
+      set_provoking_vertex_mode_v9(cmdbuf, U_TRISTATE_UNSET);
+   } else {
+      set_provoking_vertex_mode_v9(
+         cmdbuf, u_tristate_make(rs->provoking_vertex ==
+                                 VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT));
+   }
+
+   if (!rs->rasterizer_discard_enable) {
+      uint32_t *nr_samples = &cmdbuf->state.gfx.render.fb.nr_samples;
+      uint32_t rasterization_samples =
+         cmdbuf->vk.dynamic_graphics_state.ms.rasterization_samples;
+
+      if (!batch->fb.desc.gpu && !cmdbuf->state.gfx.render.bound_attachments) {
+         assert(rasterization_samples > 0);
+         *nr_samples = rasterization_samples;
+      } else {
+         assert(rasterization_samples == *nr_samples);
+      }
+
+      result = panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   panvk_per_arch(cmd_select_tile_size)(cmdbuf);
+
+   result = panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true);
+   if (result != VK_SUCCESS)
+      return result;
+
+   draw->tls = batch->tls.gpu;
+   draw->fb = batch->fb.desc.gpu;
+
+   const struct panvk_shader_desc_info *vs_desc_info =
+      &cmdbuf->state.gfx.vs.shader->desc_info;
+   const struct panvk_shader_desc_info *fs_desc_info =
+      fs ? &get_fs(cmdbuf)->desc_info : NULL;
+   uint32_t used_set_mask =
+      vs_desc_info->used_set_mask | (fs ? fs_desc_info->used_set_mask : 0);
+
+   result = panvk_per_arch(cmd_prepare_push_descs)(
+      cmdbuf, &cmdbuf->state.gfx.desc_state, used_set_mask);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Driver sets + resource tables for both stages. */
+   /* emit_vs_attrib() folds vi.base_instance * stride into every
+    * instance-rate attribute offset, but nothing on the v9 path ever assigned
+    * vi.base_instance, so firstInstance was ignored for instance-rate vertex
+    * attributes even on direct draws. The CSF path sets it per draw
+    * (csf/panvk_vX_cmd_draw.c). For indirect draws this is the placeholder 0
+    * and the helper kernel adds the real firstInstance on the GPU. The VS
+    * driver set is rebuilt on every v9 draw, so no dirty tracking is needed. */
+   cmdbuf->state.gfx.vi.base_instance = draw->info.instance.base;
+
+   result = prepare_gfx_desc(cmdbuf);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* PATCH v9: siapin blend descriptor SEBELUM sysvals/push-uniforms,
+    * biar cmdbuf->state.gfx.fs.blend_descs[] yang dibaca set_gfx_sysval()
+    * di bawah ini udah final buat draw ini, bukan nilai draw sebelumnya. */
+   if (fs) {
+      draw->bd_count = cmdbuf->state.gfx.render.fb.layout.rt_count;
+      if (draw->bd_count > 0) {
+         draw->blend_ptr =
+            panvk_cmd_alloc_desc_array(cmdbuf, draw->bd_count, BLEND);
+         if (!draw->blend_ptr.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+         result =
+            panvk_per_arch(blend_emit_descs)(cmdbuf, draw->blend_ptr.cpu);
+         if (result != VK_SUCCESS)
+            return result;
+
+         PAN_V9_TRACE( "[PANVK_DEBUG_BLENDFIX] blend_ptr.gpu=0x%lx bd_count=%u state.blend_descs[0]=0x%lx\n",
+                 (unsigned long)draw->blend_ptr.gpu, draw->bd_count,
+                 (unsigned long)cmdbuf->state.gfx.fs.blend_descs[0]);
+      }
+   }
+
+   batch->tlsinfo.tls.size = MAX3(vs->info.tls_size, fs ? fs->info.tls_size : 0,
+                                  batch->tlsinfo.tls.size);
+
+   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw->info, fs);
+
+   struct pan_ptr vs_push_uniforms;
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, vs,
+                                                          &vs_push_uniforms, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   cmdbuf->state.gfx.vs.push_uniforms = vs_push_uniforms.gpu;
+
+   PAN_V9_TRACE( "[PANVK_DEBUG_VSFAU] gpu=0x%llx count=%u bytes=%u:",
+           (unsigned long long)vs_push_uniforms.gpu,
+           vs->fau.total_count, vs->fau.total_count * 8);
+   for (uint32_t i = 0; i < vs->fau.total_count * 8; i++)
+      PAN_V9_TRACE( " %02x", ((uint8_t *)vs_push_uniforms.cpu)[i]);
+   PAN_V9_TRACE( "\n");
+
+   if (fs) {
+      struct pan_ptr fs_push_uniforms;
+      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+         cmdbuf, fs, &fs_push_uniforms, 1);
+      if (result != VK_SUCCESS)
+         return result;
+      cmdbuf->state.gfx.fs.push_uniforms = fs_push_uniforms.gpu;
+
+      PAN_V9_TRACE( "[PANVK_DEBUG_FSFAU] gpu=0x%llx count=%u bytes=%u:",
+              (unsigned long long)fs_push_uniforms.gpu,
+              fs->fau.total_count, fs->fau.total_count * 8);
+      for (uint32_t i = 0; i < fs->fau.total_count * 8; i++)
+         PAN_V9_TRACE( " %02x", ((uint8_t *)fs_push_uniforms.cpu)[i]);
+      PAN_V9_TRACE( "\n");
+   }
+
+   /* One tiler context per layer; panvk_cmd_draw_v9() calls this once per
+    * layer (or view) with draw->info.layer_id set. */
+   result = panvk_per_arch(cmd_prepare_tiler_context)(cmdbuf,
+                                                      draw->info.layer_id);
+   if (result != VK_SUCCESS)
+      return result;
+
+   draw->tiler_ctx = &batch->tiler.ctx;
+
+   return panvk_draw_prepare_malloc_vertex_job(cmdbuf, draw);
+}
+
+static void panvk_cmd_draw_v9_layer(struct panvk_cmd_buffer *cmdbuf,
+                                    struct panvk_draw_data *draw);
+
+/* PATCH v9: transform feedback. The XFB variant of the vertex shader (built
+ * with no IDVS, xfb outputs lowered to global stores) runs as one COMPUTE job
+ * per draw in the batch's vertex/tiler chain, one invocation per vertex and
+ * instance, like gallium jm_launch_xfb() on v9 and CSF launch_xfb(). The
+ * job barrier orders it after the previous XFB job, then panlib_xfb_add
+ * advances the per-buffer offsets on the GPU (CSF does that in the command
+ * stream). Same limits as CSF: indirect draws are skipped, indexed draws
+ * capture vertices in linear order. 🧪 EXPERIMENTAL. */
+static VkResult
+launch_xfb_v9(struct panvk_cmd_buffer *cmdbuf,
+              const struct panvk_draw_data *draw)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+
+   /* Only vertex shaders have an XFB variant (not the TES used as the
+    * hardware VS when tessellation is active). */
+   if (!gfx->vs.shader || gfx->vs.shader->vk.stage != MESA_SHADER_VERTEX)
+      return VK_SUCCESS;
+
+   const struct panvk_shader_variant *xfb =
+      panvk_shader_xfb_variant(gfx->vs.shader);
+
+   /* PANVK_V9_XFB_SKIP=1: no capture (negative control). */
+   static int xfb_skip = -1;
+   if (xfb_skip < 0)
+      xfb_skip = pan_env_flag("PANVK_V9_XFB_SKIP") != NULL;
+
+   if (xfb_skip || !gfx->xfb.enabled || !xfb || !gfx->xfb.offsets.gpu)
+      return VK_SUCCESS;
+
+   /* The variant only exists when the VS has xfb outputs. */
+   if (!panvk_priv_mem_check_alloc(xfb->spds.pos_triangles))
+      return VK_SUCCESS;
+
+   if (draw->info.indirect.buffer_dev_addr)
+      return VK_SUCCESS;
+
+   const uint32_t n = draw->info.vertex.count;
+   const uint32_t instance_count = draw->info.instance.count;
+   if (!n || !instance_count)
+      return VK_SUCCESS;
+
+   /* XFB stores independent primitives. Lists only drop an incomplete last
+    * primitive; strips, fans and adjacency topologies are captured linearly
+    * into scratch memory and rewritten by panlib_xfb_expand. Points and
+    * patches stay linear. PANVK_V9_XFB_NO_ADJ=1 keeps adjacency linear
+    * (control). */
+   int topo = -1;
+   uint32_t out_count = n;
+   switch (draw->info.prim) {
+   case MESA_PRIM_LINES:
+      out_count = n / 2 * 2;
+      break;
+   case MESA_PRIM_TRIANGLES:
+      out_count = n / 3 * 3;
+      break;
+   case MESA_PRIM_LINE_STRIP:
+      topo = PANLIB_XFB_LINE_STRIP;
+      out_count = n >= 2 ? 2 * (n - 1) : 0;
+      break;
+   case MESA_PRIM_TRIANGLE_STRIP:
+      topo = PANLIB_XFB_TRIANGLE_STRIP;
+      out_count = n >= 3 ? 3 * (n - 2) : 0;
+      break;
+   case MESA_PRIM_TRIANGLE_FAN:
+      topo = PANLIB_XFB_TRIANGLE_FAN;
+      out_count = n >= 3 ? 3 * (n - 2) : 0;
+      break;
+   case MESA_PRIM_LINES_ADJACENCY:
+      topo = PANLIB_XFB_LINE_LIST_ADJ;
+      out_count = n / 4 * 2;
+      break;
+   case MESA_PRIM_LINE_STRIP_ADJACENCY:
+      topo = PANLIB_XFB_LINE_STRIP_ADJ;
+      out_count = n >= 4 ? 2 * (n - 3) : 0;
+      break;
+   case MESA_PRIM_TRIANGLES_ADJACENCY:
+      topo = PANLIB_XFB_TRIANGLE_LIST_ADJ;
+      out_count = n / 6 * 3;
+      break;
+   case MESA_PRIM_TRIANGLE_STRIP_ADJACENCY:
+      topo = PANLIB_XFB_TRIANGLE_STRIP_ADJ;
+      out_count = n >= 6 ? 3 * ((n - 4) / 2) : 0;
+      break;
+   default:
+      break;
+   }
+   if (topo >= PANLIB_XFB_LINE_LIST_ADJ && pan_env_flag("PANVK_V9_XFB_NO_ADJ")) {
+      topo = -1;
+      out_count = n;
+   }
+   if (!out_count)
+      return VK_SUCCESS;
+
+   /* Vertices shaded per instance by the XFB job. */
+   const uint32_t vertex_count = topo >= 0 ? n : out_count;
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   assert(batch);
+
+   struct pan_ptr expand = {0};
+   if (topo >= 0) {
+      expand = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(struct panlib_xfb_expand_params), 64);
+      if (!expand.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      struct panlib_xfb_expand_params *p = expand.cpu;
+      memset(p, 0, sizeof(*p));
+
+      uint64_t scratch_size = 0;
+      for (uint32_t i = 0; i < PANVK_MAX_XFB_BUFFERS; i++)
+         scratch_size += ALIGN_POT((uint64_t)vertex_count * instance_count *
+                                      xfb->xfb_stride[i], 64);
+
+      struct pan_ptr scratch =
+         panvk_cmd_alloc_dev_mem(cmdbuf, varying, scratch_size, 64);
+      if (!scratch.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      uint64_t addr = scratch.gpu;
+      for (uint32_t i = 0; i < PANVK_MAX_XFB_BUFFERS; i++) {
+         p->src[i] = addr;
+         p->dst[i] = gfx->xfb.buffers[i].address;
+         p->stride[i] = xfb->xfb_stride[i];
+         addr += ALIGN_POT((uint64_t)vertex_count * instance_count *
+                              xfb->xfb_stride[i], 64);
+      }
+      p->offsets = gfx->xfb.offsets.gpu;
+      p->in_vertices = vertex_count;
+      p->out_vertices = out_count;
+      p->instances = instance_count;
+      p->topology = topo;
+      p->verts_per_prim = (topo == PANLIB_XFB_LINE_STRIP ||
+                           topo == PANLIB_XFB_LINE_LIST_ADJ ||
+                           topo == PANLIB_XFB_LINE_STRIP_ADJ)
+                             ? 2
+                             : 3;
+      for (uint32_t i = 0; i < PANVK_MAX_XFB_BUFFERS; i++)
+         p->size[i] = MIN2(gfx->xfb.buffers[i].size, UINT32_MAX);
+   }
+
+   for (uint32_t i = 0; i < PANVK_MAX_XFB_BUFFERS; i++) {
+      if (topo >= 0) {
+         const struct panlib_xfb_expand_params *p = expand.cpu;
+         gfx->sysvals.xfb.base[i] = p->src[i];
+         gfx->sysvals.xfb.offset_ptr[i] =
+            expand.gpu + offsetof(struct panlib_xfb_expand_params, zero) +
+            i * sizeof(uint32_t);
+      } else {
+         gfx->sysvals.xfb.base[i] = gfx->xfb.buffers[i].address;
+         gfx->sysvals.xfb.offset_ptr[i] =
+            gfx->xfb.offsets.gpu + i * sizeof(uint32_t);
+      }
+   }
+   gfx->sysvals.xfb.num_vertices = vertex_count;
+
+   struct pan_ptr xfb_push_uniforms;
+   VkResult result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+      cmdbuf, xfb, &xfb_push_uniforms, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   gfx->xfb.push_uniforms = xfb_push_uniforms.gpu;
+
+   gfx->xfb.desc.driver_set = gfx->vs.desc.driver_set;
+   result = panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, &gfx->desc_state, &gfx->vs.shader->desc_info, &gfx->xfb.desc,
+      1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   batch->tlsinfo.tls.size =
+      MAX2(xfb->info.tls_size, batch->tlsinfo.tls.size);
+
+   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+   if (!job.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+      cfg.workgroup_size_x = 1;
+      cfg.workgroup_size_y = 1;
+      cfg.workgroup_size_z = 1;
+      cfg.workgroup_count_x = vertex_count;
+      cfg.workgroup_count_y = instance_count;
+      cfg.workgroup_count_z = 1;
+      cfg.compute.resources = gfx->xfb.desc.res_table;
+      cfg.compute.shader = panvk_priv_mem_dev_addr(xfb->spds.pos_triangles);
+      cfg.compute.thread_storage = draw->tls;
+      cfg.compute.fau = gfx->xfb.push_uniforms;
+      cfg.compute.fau_count = xfb->fau.total_count;
+      cfg.compute.attribute_offset = draw->info.vertex.base;
+      /* No barriers or shared memory in the XFB variant. */
+      cfg.allow_merging_workgroups = true;
+      cfg.task_increment = 1;
+      cfg.task_axis = MALI_TASK_AXIS_Z;
+   }
+
+   util_dynarray_append(&batch->jobs, job.cpu);
+   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, false, 0, 0,
+                  &job, false);
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+
+   if (topo >= 0)
+      panlib_xfb_expand(&precomp_ctx, panlib_1d(out_count * instance_count),
+                        PANLIB_BARRIER_JM_BARRIER, expand.gpu);
+
+   uint32_t inc[PANVK_MAX_XFB_BUFFERS] = {0};
+   for (uint32_t i = 0; i < PANVK_MAX_XFB_BUFFERS; i++)
+      inc[i] = out_count * instance_count * xfb->xfb_stride[i];
+
+   panlib_xfb_add(&precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
+                  gfx->xfb.offsets.gpu, inc[0], inc[1], inc[2], inc[3]);
+
+   return VK_SUCCESS;
+}
+
+/* PATCH v9: tessellation through libpoly, port of CSF launch_tess(). The
+ * API vertex shader (SW variant) and the TCS run as COMPUTE jobs, then the
+ * libpoly tessellator kernels count, prefix-sum and write the domain points
+ * and a 32-bit index buffer into the poly heap, plus one
+ * VkDrawIndexedIndirectCommand. The draw itself is an indexed indirect draw
+ * with the TES as the hardware vertex shader. Every job carries the JM job
+ * barrier, so each one waits for the previous ones; the draw's jobs come
+ * after them in the same vertex/tiler chain. Like CSF, indirect draws with
+ * tessellation are not supported. 🧪 EXPERIMENTAL. */
+/* Build the COMPUTE job of a graphics-stage compute variant without queueing
+ * it. With indirect, the grid is a placeholder that a helper kernel queued
+ * before the job overwrites (panlib_gs_setup_indirect). job->gpu stays 0 for
+ * an empty shader. */
+static VkResult
+prepare_gfx_cs_job_v9(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_shader_variant *cs,
+                      const struct panvk_shader_desc_state *desc,
+                      uint64_t push_uniforms, uint32_t x, uint32_t y,
+                      uint32_t z, bool indirect, struct pan_ptr *job_out)
+{
+   const struct pan_compute_dim dim = {x, y, z};
+
+   *job_out = (struct pan_ptr){0};
+
+   /* An empty shader (e.g. a vertex shader without outputs feeding the
+    * TCS) has no code and no SPD. It has no side effects, skip it. */
+   if (!cs->bin_size)
+      return VK_SUCCESS;
+
+   if (!panvk_priv_mem_check_alloc(cs->spd))
+      return VK_ERROR_UNKNOWN;
+
+   uint64_t tsd =
+      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, cs, &dim, indirect);
+   if (!tsd)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+   if (!job.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+      cfg.workgroup_size_x = cs->cs.local_size.x;
+      cfg.workgroup_size_y = cs->cs.local_size.y;
+      cfg.workgroup_size_z = cs->cs.local_size.z;
+      cfg.workgroup_count_x = x;
+      cfg.workgroup_count_y = y;
+      cfg.workgroup_count_z = z;
+      cfg.compute.resources = desc->res_table;
+      cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);
+      cfg.compute.thread_storage = tsd;
+      cfg.compute.fau = push_uniforms;
+      cfg.compute.fau_count = cs->fau.total_count;
+   }
+
+   *job_out = job;
+   return VK_SUCCESS;
+}
+
+/* Queue a job built by prepare_gfx_cs_job_v9(), after everything before it
+ * in the chain. An indirect job is parked as NOT_STARTED until its helper
+ * turns it into a COMPUTE (or NULL) job. */
+static void
+queue_gfx_cs_job_v9(struct panvk_cmd_buffer *cmdbuf, struct pan_ptr *job,
+                    bool indirect)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+
+   if (!job->gpu)
+      return;
+
+   util_dynarray_append(&batch->jobs, job->cpu);
+   pan_jc_add_job(&batch->vtc_jc,
+                  indirect ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
+                  true, false, 0, 0, job, false);
+}
+
+static VkResult
+launch_gfx_cs_v9(struct panvk_cmd_buffer *cmdbuf,
+                 const struct panvk_shader_variant *cs,
+                 const struct panvk_shader_desc_state *desc,
+                 uint64_t push_uniforms, uint32_t x, uint32_t y, uint32_t z)
+{
+   struct pan_ptr job;
+   VkResult result = prepare_gfx_cs_job_v9(cmdbuf, cs, desc, push_uniforms, x,
+                                           y, z, false, &job);
+   if (result != VK_SUCCESS)
+      return result;
+
+   queue_gfx_cs_job_v9(cmdbuf, &job, false);
+   return VK_SUCCESS;
+}
+
+/* Reset the bump heap once per command buffer, before its first
+ * tessellated or indirect GS draw (CSF reset_poly_heap_once). */
+static void
+reset_poly_heap_once_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+   if (cmdbuf->state.uses_poly_heap)
+      return;
+
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_fill_scalar(&ctx, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
+                      dev->poly_heap->addr.dev +
+                         offsetof(struct poly_heap, bottom),
+                      0);
+   if (cmdbuf->state.cond_render.active)
+      cmdbuf->cur_batch->cond_render.unconditional_job =
+         cmdbuf->cur_batch->vtc_jc.prev_job;
+   cmdbuf->state.uses_poly_heap = true;
+}
+
+static VkResult
+prepare_tess_descs_v9(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const struct panvk_shader *input_vs = gfx->tess.input_vs;
+   const struct panvk_shader *tcs = gfx->tess.tcs;
+   VkResult result;
+
+   result = panvk_per_arch(cmd_prepare_push_descs)(
+      cmdbuf, &gfx->desc_state,
+      input_vs->desc_info.used_set_mask | tcs->desc_info.used_set_mask);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = prepare_vs_driver_set(cmdbuf, input_vs, &gfx->tess.vs_desc, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, &gfx->desc_state, &input_vs->desc_info, &gfx->tess.vs_desc, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The TCS runs as a compute shader: compute driver set layout (dummy
+    * sampler, then dynamic buffers), as in jm/panvk_vX_cmd_dispatch.c. */
+   const struct panvk_shader_desc_info *desc_info = &tcs->desc_info;
+   const uint32_t desc_count = desc_info->dyn_bufs.count + 1;
+   struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
+   if (!driver_set.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct panvk_opaque_desc *descs = driver_set.cpu;
+   pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
+      cfg.clamp_integer_array_indices = false;
+   }
+   panvk_per_arch(cmd_fill_dyn_bufs)(&gfx->desc_state, desc_info,
+                                     (struct mali_buffer_packed *)&descs[1]);
+   gfx->tess.tcs_desc.driver_set.dev_addr = driver_set.gpu;
+   gfx->tess.tcs_desc.driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
+
+   return panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, &gfx->desc_state, &tcs->desc_info, &gfx->tess.tcs_desc, 1);
+}
+
+static void
+launch_tessellator_v9(struct panvk_cmd_buffer *cmdbuf, uint32_t patch_count,
+                      enum tess_primitive_mode mode, uint64_t params,
+                      enum poly_tess_mode tess_mode)
+{
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   struct panlib_precomp_grid grid = panlib_1d(DIV_ROUND_UP(patch_count, 64));
+
+   switch (mode) {
+   case TESS_PRIMITIVE_ISOLINES:
+      panlib_tess_isoline(&ctx, grid, PANLIB_BARRIER_JM_BARRIER, params,
+                          tess_mode);
+      break;
+   case TESS_PRIMITIVE_TRIANGLES:
+      panlib_tess_tri(&ctx, grid, PANLIB_BARRIER_JM_BARRIER, params,
+                      tess_mode);
+      break;
+   case TESS_PRIMITIVE_QUADS:
+      panlib_tess_quad(&ctx, grid, PANLIB_BARRIER_JM_BARRIER, params,
+                       tess_mode);
+      break;
+   default:
+      UNREACHABLE("invalid tessellation primitive mode");
+   }
+}
+
+/* On success *out is the indexed indirect TES draw; out->info.indirect is 0
+ * when there is nothing to draw. */
+static VkResult
+launch_tess_v9(struct panvk_cmd_buffer *cmdbuf,
+               const struct panvk_draw_data *in_draw,
+               struct panvk_draw_data *out_draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const struct panvk_shader *input_vs = gfx->tess.input_vs;
+   const struct panvk_shader *tcs = gfx->tess.tcs;
+   const struct panvk_shader *tes = gfx->tess.tes;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct panvk_draw_info *in = &in_draw->info;
+
+   memset(out_draw, 0, sizeof(*out_draw));
+
+   if (!input_vs || !tcs || !tes || !dev->poly_heap_data)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   /* Indirect draws: the counts are only known on the GPU,
+    * panlib_tess_setup_indirect fills them in (Honeykrisp
+    * libagx_tess_setup_indirect). PANVK_V9_TESS_NO_INDIRECT=1 skips these
+    * draws again (control). */
+   const bool indirect = in->indirect.buffer_dev_addr != 0;
+   if (indirect && pan_env_flag("PANVK_V9_TESS_NO_INDIRECT"))
+      return VK_SUCCESS;
+
+   const uint32_t input_patch_size = dyn->ts.patch_control_points;
+   if (!input_patch_size || !tcs->tess.tcs_output_patch_size)
+      return VK_ERROR_UNKNOWN;
+
+   const uint32_t patches_per_instance =
+      indirect ? 1 : in->vertex.count / input_patch_size;
+   const uint32_t patch_count =
+      indirect ? 1 : patches_per_instance * in->instance.count;
+   if (!patch_count)
+      return VK_SUCCESS;
+
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+   VkResult result = panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true);
+   if (result != VK_SUCCESS)
+      return result;
+
+   reset_poly_heap_once_v9(cmdbuf);
+
+   const uint32_t vs_wg_size[3] = {1, 1, 1};
+   struct poly_vertex_params vertex_params;
+   poly_vertex_params_init(&vertex_params, input_vs->tess.vs_outputs,
+                           vs_wg_size);
+   if (!indirect)
+      poly_vertex_params_set_draw(&vertex_params, in->vertex.count,
+                                  in->instance.count);
+
+   uint64_t index_base = 0;
+   uint32_t index_range_el = 0;
+   if (in->index.index_size) {
+      const uint64_t index_offs =
+         (uint64_t)in->index.offset * in->index.index_size;
+      index_base = in->index.buffer_dev_addr + index_offs;
+      index_range_el =
+         index_offs < in->index.buffer_size
+            ? (in->index.buffer_size - index_offs) / in->index.index_size
+            : 0;
+      vertex_params.index_buffer = index_base;
+      vertex_params.index_size_B = in->index.index_size;
+      vertex_params.index_buffer_range_el = index_range_el;
+   }
+
+   if (!indirect) {
+      const uint64_t vs_output_size = poly_tcs_in_size(
+         in->vertex.count * in->instance.count, input_vs->tess.vs_outputs);
+      struct pan_ptr vs_output = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, MAX2(vs_output_size, 16), 16);
+      if (!vs_output.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      vertex_params.output_buffer = vs_output.gpu;
+   }
+
+   struct pan_ptr vertex_params_ptr = panvk_cmd_upload_dev_mem(
+      cmdbuf, desc, &vertex_params, sizeof(vertex_params), 8);
+   if (!vertex_params_ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   struct panvk_tess_info info =
+      panvk_tess_info_merge(tcs->tess.info, tes->tess.info);
+   enum poly_tess_partitioning partitioning =
+      info.spacing == TESS_SPACING_EQUAL
+         ? POLY_TESS_PARTITIONING_INTEGER
+      : info.spacing == TESS_SPACING_FRACTIONAL_ODD
+         ? POLY_TESS_PARTITIONING_FRACTIONAL_ODD
+         : POLY_TESS_PARTITIONING_FRACTIONAL_EVEN;
+
+   struct poly_tess_params tess_params = {
+      .heap = dev->poly_heap->addr.dev,
+      .patch_coord_buffer = dev->poly_heap_data->addr.dev,
+      .tcs_stride_el = tcs->tess.tcs_output_stride / 4,
+      .input_patch_size = input_patch_size,
+      .output_patch_size = tcs->tess.tcs_output_patch_size,
+      .tcs_patch_constants = tcs->tess.tcs_nr_patch_outputs,
+      .tcs_per_vertex_outputs = tcs->tess.tcs_per_vertex_outputs,
+      .patches_per_instance = patches_per_instance,
+      .nr_patches = patch_count,
+      .partitioning = partitioning,
+      .points_mode = info.points,
+      .isolines = info.mode == TESS_PRIMITIVE_ISOLINES,
+      /* Pipeline statistics: libpoly counts the domain points (32-bit, the
+       * low half of the 64-bit counter). */
+      .statistic = panvk_v9_stats_counter(cmdbuf, 9),
+   };
+
+   if (!tess_params.points_mode && info.mode != TESS_PRIMITIVE_ISOLINES) {
+      tess_params.ccw = info.ccw;
+      tess_params.ccw ^=
+         dyn->ts.domain_origin == VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+   }
+
+   /* Indirect: only the output draw here, the per-patch buffers come from
+    * the heap (panlib_tess_setup_indirect). */
+   const uint64_t storage_patches = indirect ? 0 : patch_count;
+   uint64_t alloc = 0;
+   const uint64_t tcs_out_offs = alloc;
+   alloc += storage_patches * tess_params.tcs_stride_el * 4;
+   const uint64_t coord_allocs_offs = alloc;
+   alloc += storage_patches * sizeof(uint32_t);
+   const uint64_t counts_offs = alloc;
+   alloc += storage_patches * sizeof(uint32_t);
+   const uint64_t draw_offs = alloc;
+   alloc += sizeof(VkDrawIndexedIndirectCommand);
+
+   struct pan_ptr tess_storage =
+      panvk_cmd_alloc_dev_mem(cmdbuf, desc, alloc, 16);
+   if (!tess_storage.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (indirect)
+      memset(tess_storage.cpu, 0, alloc);
+
+   tess_params.tcs_buffer = tess_storage.gpu + tcs_out_offs;
+   tess_params.coord_allocs = tess_storage.gpu + coord_allocs_offs;
+   tess_params.counts = tess_storage.gpu + counts_offs;
+   tess_params.out_draws = tess_storage.gpu + draw_offs;
+
+   struct pan_ptr tess_params_ptr = panvk_cmd_upload_dev_mem(
+      cmdbuf, desc, &tess_params, sizeof(tess_params), 8);
+   if (!tess_params_ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   gfx->sysvals.common.vertex_param_buffer_poly = vertex_params_ptr.gpu;
+   gfx->sysvals.common.tess_param_buffer_poly = tess_params_ptr.gpu;
+   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, in, NULL);
+
+   result = prepare_tess_descs_v9(cmdbuf);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pan_ptr push;
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+      cmdbuf, panvk_shader_sw_variant(input_vs), &push, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   gfx->tess.vs_push_uniforms = push.gpu;
+
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+      cmdbuf, panvk_shader_only_variant(tcs), &push, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   gfx->tess.tcs_push_uniforms = push.gpu;
+
+   struct pan_ptr jobs[PANLIB_TESS_JOBS];
+   const struct panvk_shader_variant *vs_sw =
+      panvk_shader_sw_variant(input_vs);
+   result = prepare_gfx_cs_job_v9(cmdbuf, vs_sw, &gfx->tess.vs_desc,
+                                  gfx->tess.vs_push_uniforms,
+                                  indirect ? 1 : in->vertex.count,
+                                  indirect ? 1 : in->instance.count, 1,
+                                  indirect, &jobs[PANLIB_TESS_JOB_VS]);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = prepare_gfx_cs_job_v9(cmdbuf, panvk_shader_only_variant(tcs),
+                                  &gfx->tess.tcs_desc,
+                                  gfx->tess.tcs_push_uniforms,
+                                  patches_per_instance,
+                                  indirect ? 1 : in->instance.count, 1,
+                                  indirect, &jobs[PANLIB_TESS_JOB_TCS]);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (indirect) {
+      struct pan_ptr args = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(struct panlib_tess_indirect_params), 16);
+      if (!args.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      struct panlib_tess_indirect_params *a = args.cpu;
+      memset(a, 0, sizeof(*a));
+      a->draw = in->indirect.buffer_dev_addr;
+      a->draw_count = in->indirect.count_buffer_dev_addr;
+      a->draw_index = in->draw_id;
+      a->index_buffer = index_base;
+      a->index_size_B = in->index.index_size;
+      a->index_buffer_range_el = index_range_el;
+      a->tess = tess_params_ptr.gpu;
+      a->vp = vertex_params_ptr.gpu;
+      a->vs_outputs = input_vs->tess.vs_outputs;
+      for (unsigned j = 0; j < PANLIB_TESS_JOBS; j++)
+         a->jobs[j] = jobs[j].gpu;
+
+      /* gl_BaseVertex / gl_BaseInstance of the vertex shader. */
+      if (jobs[PANLIB_TESS_JOB_VS].gpu) {
+         if (shader_uses_sysval(vs_sw, graphics, vs.first_vertex))
+            a->first_vertex_sysval =
+               gfx->tess.vs_push_uniforms +
+               shader_remapped_sysval_offset(
+                  vs_sw, sysval_offset(graphics, vs.first_vertex));
+         if (shader_uses_sysval(vs_sw, graphics, vs.base_instance))
+            a->base_instance_sysval =
+               gfx->tess.vs_push_uniforms +
+               shader_remapped_sysval_offset(
+                  vs_sw, sysval_offset(graphics, vs.base_instance));
+      }
+
+      struct panvk_precomp_ctx precomp_ctx =
+         panvk_per_arch(precomp_cs)(cmdbuf);
+      panlib_tess_setup_indirect(
+         &precomp_ctx, panlib_1d(1),
+         (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                               PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+         args.gpu);
+   }
+
+   queue_gfx_cs_job_v9(cmdbuf, &jobs[PANLIB_TESS_JOB_VS], indirect);
+   queue_gfx_cs_job_v9(cmdbuf, &jobs[PANLIB_TESS_JOB_TCS], indirect);
+
+   /* Indirect: fixed grid, the tessellator kernels loop over the patches
+    * (PANVK_V9_TESS_INDIRECT_WG workgroups of 64, default 16). */
+   uint32_t tess_threads = patch_count;
+   if (indirect) {
+      const char *wg = getenv("PANVK_V9_TESS_INDIRECT_WG");
+      tess_threads = 64 * (wg ? MAX2(atoi(wg), 1) : 16);
+   }
+
+   launch_tessellator_v9(cmdbuf, tess_threads, info.mode, tess_params_ptr.gpu,
+                         POLY_TESS_MODE_COUNT);
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_prefix_sum_tess(&precomp_ctx, panlib_1d(1),
+                          PANLIB_BARRIER_JM_BARRIER, tess_params_ptr.gpu);
+
+   launch_tessellator_v9(cmdbuf, tess_threads, info.mode, tess_params_ptr.gpu,
+                         POLY_TESS_MODE_WITH_COUNTS);
+
+   gfx->tess.info = info;
+   gfx->tess.prim = info.points ? MESA_PRIM_POINTS
+                    : info.mode == TESS_PRIMITIVE_ISOLINES
+                       ? MESA_PRIM_LINES
+                       : MESA_PRIM_TRIANGLES;
+
+   /* The TES push uniforms and descriptors are rebuilt by the draw. */
+   gfx_state_set_dirty(cmdbuf, VS);
+   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+
+   *out_draw = (struct panvk_draw_data){
+      .info = {
+         .index = {
+            .buffer_dev_addr = dev->poly_heap_data->addr.dev,
+            .buffer_size = pan_kmod_bo_size(dev->poly_heap_data->bo),
+            .index_size = 4,
+         },
+         .vertex.count = 1,
+         .instance.count = 1,
+         .indirect = {
+            .buffer_dev_addr = tess_params.out_draws,
+            .draw_count = 1,
+            .stride = sizeof(VkDrawIndexedIndirectCommand),
+         },
+         .prim = gfx->tess.prim,
+         .layer_id = in->layer_id,
+         .draw_id = in->draw_id,
+      },
+      .vertex_range = 1,
+   };
+
+   return VK_SUCCESS;
+}
+
+/* PATCH v9: descriptors of the compute jobs before a GS draw: the API vertex
+ * shader (SW variant, vertex driver set layout) and the GS compute variants
+ * (compute driver set layout: dummy sampler, then dynamic buffers). */
+static VkResult
+prepare_gs_descs_v9(struct panvk_cmd_buffer *cmdbuf,
+                    const struct panvk_shader *input_vs, uint32_t variants)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const struct panvk_shader *gs = gfx->gs.shader;
+   VkResult result;
+
+   uint32_t used_sets = input_vs->desc_info.used_set_mask;
+   u_foreach_bit(v, variants)
+      used_sets |= gs->gs.cs_desc_info[v].used_set_mask;
+
+   result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, &gfx->desc_state,
+                                                   used_sets);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = prepare_vs_driver_set(cmdbuf, input_vs, &gfx->tess.vs_desc, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = panvk_per_arch(cmd_prepare_shader_res_table)(
+      cmdbuf, &gfx->desc_state, &input_vs->desc_info, &gfx->tess.vs_desc, 1);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Each GS compute variant has its own descriptor info: compute driver
+    * set layout (dummy sampler, then its dynamic buffers) and res table. */
+   u_foreach_bit(v, variants) {
+      const struct panvk_shader_desc_info *desc_info =
+         &gs->gs.cs_desc_info[v];
+      struct panvk_shader_desc_state *cs_desc = &gfx->gs.cs_desc[v];
+      const uint32_t desc_count = desc_info->dyn_bufs.count + 1;
+      struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE,
+         PANVK_DESCRIPTOR_SIZE);
+      if (!driver_set.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      struct panvk_opaque_desc *descs = driver_set.cpu;
+      pan_cast_and_pack(&descs[0], SAMPLER, cfg) {
+         cfg.clamp_integer_array_indices = false;
+      }
+      panvk_per_arch(cmd_fill_dyn_bufs)(
+         &gfx->desc_state, desc_info, (struct mali_buffer_packed *)&descs[1]);
+      cs_desc->driver_set.dev_addr = driver_set.gpu;
+      cs_desc->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
+
+      result = panvk_per_arch(cmd_prepare_shader_res_table)(
+         cmdbuf, &gfx->desc_state, desc_info, cs_desc, 1);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
+/* Scratch after struct poly_geometry_params: pipeline-statistics counters
+ * (see load_stat_query_address_poly in panvk_vX_shader.c), then a zeroed
+ * area for the XFB pointers of a GS without transform feedback. */
+#define PANVK_V9_GS_STAT_SINK 128
+#define PANVK_V9_GS_SINK_SIZE 256
+
+/* PATCH v9: pipeline statistics of one draw (panlib_stats_add). api is the
+ * draw as recorded, tess / gsd the draws the tessellator and the GS wrote. */
+static void
+emit_draw_stats_v9(struct panvk_cmd_buffer *cmdbuf,
+                   const struct panvk_draw_data *api,
+                   const struct panvk_draw_data *tess,
+                   const struct panvk_draw_data *gsd)
+{
+   struct pan_ptr args = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct panlib_stats_params), 16);
+   if (!args.gpu)
+      return;
+
+   struct panlib_stats_params *a = args.cpu;
+   memset(a, 0, sizeof(*a));
+   for (unsigned i = 0; i < PANLIB_STATS; i++)
+      a->counter[i] = panvk_v9_stats_counter(cmdbuf, i);
+   /* Fragment shader invocations: occlusion counter. TES: libpoly. */
+   a->counter[7] = 0;
+   a->counter[9] = 0;
+
+   const struct panvk_draw_info *in = &api->info;
+   if (in->indirect.buffer_dev_addr) {
+      a->cmd = in->indirect.buffer_dev_addr;
+      a->draw_count = in->indirect.count_buffer_dev_addr;
+      a->draw_index = in->draw_id;
+   } else {
+      a->vertex_count = in->vertex.count;
+      a->instance_count = in->instance.count;
+   }
+   a->prim = in->prim;
+
+   if (tess) {
+      a->patch_size = cmdbuf->vk.dynamic_graphics_state.ts.patch_control_points;
+      a->tess_draw = tess->info.indirect.buffer_dev_addr;
+      a->tess_verts_per_prim = tess->info.prim == MESA_PRIM_POINTS ? 1
+                               : tess->info.prim == MESA_PRIM_LINES ? 2
+                                                                     : 3;
+   }
+
+   if (gsd) {
+      a->gs_invocations = MAX2(cmdbuf->state.gfx.gs.shader->gs.invocations, 1);
+      if (gsd->info.indirect.buffer_dev_addr) {
+         a->gs_draw = gsd->info.indirect.buffer_dev_addr;
+      } else {
+         a->gs_count = gsd->info.vertex.count;
+         a->gs_instances = gsd->info.instance.count;
+      }
+   }
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_stats_add(&precomp_ctx, panlib_1d(1),
+                    (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                                          PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+                    args.gpu);
+}
+
+/* PATCH v9: an indexed strip (or fan) with primitive restart in front of a
+ * geometry shader is rewritten as a list without restarts by
+ * panlib_unroll_restart (geometry.cl), and the GS reads that indexed
+ * indirect draw. PANVK_V9_GS_NO_UNROLL=1 skips it (control). */
+static bool
+unroll_restart_v9(struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_draw_data *in_draw,
+                  struct panvk_draw_data *out_draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct panvk_draw_info *in = &in_draw->info;
+
+   if (!in->index.index_size || !in->index.restart_enable ||
+       in->prim == u_decomposed_prim(in->prim) || !dev->poly_heap_data ||
+       pan_env_flag("PANVK_V9_GS_NO_UNROLL"))
+      return false;
+
+   const bool indirect = in->indirect.buffer_dev_addr != 0;
+   if (!indirect && (!in->vertex.count || !in->instance.count))
+      return false;
+
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+   reset_poly_heap_once_v9(cmdbuf);
+
+   uint64_t in_cmd = in->indirect.buffer_dev_addr;
+   if (!indirect) {
+      const VkDrawIndexedIndirectCommand cmd = {
+         .indexCount = in->vertex.count,
+         .instanceCount = in->instance.count,
+         .firstIndex = in->index.offset,
+         .vertexOffset = in->vertex.base,
+         .firstInstance = in->instance.base,
+      };
+      struct pan_ptr p =
+         panvk_cmd_upload_dev_mem(cmdbuf, desc, &cmd, sizeof(cmd), 16);
+      if (!p.gpu)
+         return false;
+      in_cmd = p.gpu;
+   }
+
+   struct pan_ptr out_cmd = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(VkDrawIndexedIndirectCommand), 16);
+   struct pan_ptr args = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct panlib_unroll_restart_params), 16);
+   if (!out_cmd.gpu || !args.gpu)
+      return false;
+
+   const uint32_t isz = in->index.index_size;
+   struct panlib_unroll_restart_params *a = args.cpu;
+   memset(a, 0, sizeof(*a));
+   a->heap = dev->poly_heap->addr.dev;
+   a->index_buffer = in->index.buffer_dev_addr;
+   a->index_buffer_range_el = in->index.buffer_size / isz;
+   a->in_draw = in_cmd;
+   a->out_draw = out_cmd.gpu;
+   a->draw_count = indirect ? in->indirect.count_buffer_dev_addr : 0;
+   a->draw_index = in->draw_id;
+   a->index_size_B = isz;
+   a->restart_index = isz == 1 ? 0xff : isz == 2 ? 0xffff : 0xffffffff;
+   a->flatshade_first =
+      cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
+      VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
+   a->prim = in->prim;
+
+   struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   panlib_unroll_restart(
+      &precomp_ctx, panlib_1d(1),
+      (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                            PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+      args.gpu);
+
+   *out_draw = *in_draw;
+   out_draw->info.index.buffer_dev_addr = dev->poly_heap_data->addr.dev;
+   out_draw->info.index.buffer_size = pan_kmod_bo_size(dev->poly_heap_data->bo);
+   out_draw->info.index.offset = 0;
+   out_draw->info.index.restart_enable = false;
+   out_draw->info.vertex.base = 0;
+   out_draw->info.vertex.count = 1;
+   out_draw->info.instance.count = 1;
+   out_draw->info.indirect.buffer_dev_addr = out_cmd.gpu;
+   out_draw->info.indirect.count_buffer_dev_addr = 0;
+   out_draw->info.indirect.draw_count = 1;
+   out_draw->info.indirect.stride = 0;
+   out_draw->info.prim = u_decomposed_prim(in->prim);
+   return true;
+}
+
+/* PATCH v9: geometry shader through libpoly, port of Honeykrisp
+ * hk_launch_gs_prerast() for direct draws: the API vertex shader (SW
+ * variant) writes its outputs to memory, the GS MAIN variant runs once per
+ * input primitive and instance and writes the output index buffer, then the
+ * draw runs the GS RAST variant as the hardware vertex shader. Every job
+ * carries the JM job barrier. Indirect draws, GS after tessellation and XFB
+ * from the GS were added on top of it later.
+ * 🧪 EXPERIMENTAL. On success *out is the rasterization draw;
+ * out->info.vertex.count is 0 when there is nothing to draw. */
+static VkResult
+launch_gs_v9(struct panvk_cmd_buffer *cmdbuf,
+             const struct panvk_draw_data *in_draw,
+             struct panvk_draw_data *out_draw)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+   const struct panvk_shader *gs = gfx->gs.shader;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct panvk_draw_info *in = &in_draw->info;
+
+   memset(out_draw, 0, sizeof(*out_draw));
+
+   /* The stage before the GS runs as compute (its SW variant) and writes the
+    * vertices the GS reads: the API vertex shader, or the TES after
+    * tessellation. In the TES case in_draw is the indexed indirect draw
+    * written by the tessellator. */
+   const struct panvk_shader *tes = gfx->tess.tes;
+   const struct panvk_shader *input_vs = tes ? tes : gfx->tess.input_vs;
+   if (!input_vs || !gs)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+
+   const struct panvk_shader_variant *input_sw =
+      panvk_shader_sw_variant(input_vs);
+
+   /* Vertex and instance counts only known on the GPU:
+    * panlib_gs_setup_indirect fills the parameters and the job grids.
+    * PANVK_V9_GS_NO_INDIRECT=1 skips these draws again (control). */
+   const bool indirect = in->indirect.buffer_dev_addr != 0;
+   if (indirect && (pan_env_flag("PANVK_V9_GS_NO_INDIRECT") || !dev->poly_heap_data))
+      return VK_SUCCESS;
+
+   const struct poly_gs_info *gsi = &gs->gs.info;
+
+   /* Transform feedback from the GS: COUNT (dynamic vertex counts), the
+    * prefix sum, PRE (XFB buffer setup and offsets) and the XFB copy of
+    * RAST run as well. PANVK_V9_GS_NO_XFB=1 skips them (control). */
+   const bool xfb = gsi->xfb && gfx->xfb.enabled && gfx->xfb.offsets.gpu &&
+                    !pan_env_flag("PANVK_V9_GS_NO_XFB");
+   const enum mesa_prim in_prim = in->prim;
+
+   if (in->index.index_size && in->index.restart_enable && !tes &&
+       in_prim != u_decomposed_prim(in_prim))
+      mesa_logw_once("panvk: v9: primitive restart before a geometry shader "
+                     "is not unrolled (PANVK_V9_GS_NO_UNROLL)");
+
+   const uint32_t prims =
+      indirect ? 1 : u_decomposed_prims_for_vertices(in_prim, in->vertex.count);
+   if (!indirect && (!prims || !in->instance.count))
+      return VK_SUCCESS;
+
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+   VkResult result = panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (indirect)
+      reset_poly_heap_once_v9(cmdbuf);
+
+   /* Vertex shader outputs, written by the SW VS, read by MAIN and RAST. */
+   const uint32_t one[3] = {1, 1, 1};
+   struct poly_vertex_params vertex_params;
+   poly_vertex_params_init(&vertex_params, input_vs->tess.vs_outputs, one);
+
+   uint64_t index_base = 0;
+   uint32_t index_range_el = 0;
+   if (in->index.index_size) {
+      const uint64_t index_offs =
+         (uint64_t)in->index.offset * in->index.index_size;
+      index_base = in->index.buffer_dev_addr + index_offs;
+      index_range_el =
+         index_offs < in->index.buffer_size
+            ? (in->index.buffer_size - index_offs) / in->index.index_size
+            : 0;
+      vertex_params.index_buffer = index_base;
+      vertex_params.index_size_B = in->index.index_size;
+      vertex_params.index_buffer_range_el = index_range_el;
+   }
+
+   if (!indirect) {
+      poly_vertex_params_set_draw(&vertex_params, in->vertex.count,
+                                  in->instance.count);
+
+      const uint64_t vs_output_size = poly_tcs_in_size(
+         in->vertex.count * in->instance.count, input_vs->tess.vs_outputs);
+      struct pan_ptr vs_output = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, MAX2(vs_output_size, 16), 16);
+      if (!vs_output.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      vertex_params.output_buffer = vs_output.gpu;
+   }
+
+   struct pan_ptr vertex_params_ptr = panvk_cmd_upload_dev_mem(
+      cmdbuf, desc, &vertex_params, sizeof(vertex_params), 8);
+   if (!vertex_params_ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   /* Geometry parameters plus the scratch sink. */
+   struct pan_ptr gp_ptr = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc,
+      sizeof(struct poly_geometry_params) + PANVK_V9_GS_SINK_SIZE, 16);
+   if (!gp_ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   memset(gp_ptr.cpu, 0,
+          sizeof(struct poly_geometry_params) + PANVK_V9_GS_SINK_SIZE);
+   const uint64_t sink =
+      gp_ptr.gpu + sizeof(struct poly_geometry_params) + PANVK_V9_GS_STAT_SINK;
+
+   struct poly_geometry_params params;
+   poly_geometry_params_init(&params, in_prim, one);
+   params.flat_outputs = 0;
+   for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; ++i) {
+      params.xfb_offs_ptrs[i] = sink;
+      params.xfb_base_original[i] = sink;
+      params.xfb_size[i] = 0;
+   }
+   if (xfb) {
+      for (unsigned i = 0; i < MIN2(POLY_MAX_SO_BUFFERS,
+                                    PANVK_MAX_XFB_BUFFERS); ++i) {
+         params.xfb_offs_ptrs[i] =
+            gfx->xfb.offsets.gpu + i * sizeof(uint32_t);
+         if (gfx->xfb.buffers[i].address) {
+            params.xfb_base_original[i] = gfx->xfb.buffers[i].address;
+            params.xfb_size[i] = gfx->xfb.buffers[i].size;
+         }
+      }
+   }
+   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+      params.xfb_prims_generated_counter[i] = sink + 32;
+      params.prims_generated_counter[i] = sink + 40;
+      params.xfb_overflow[i] = sink + 48;
+   }
+   params.xfb_any_overflow = sink + 56;
+   params.count_buffer_stride = gsi->count_words * 4;
+
+   if (!indirect)
+      poly_geometry_params_set_draw(&params, in_prim, gsi->shape,
+                                    gsi->max_indices, in->vertex.count,
+                                    in->instance.count);
+
+   /* With a prefix sum the indirect setup allocates the count buffer from
+    * the heap. */
+   if (params.count_buffer_stride && !(indirect && gsi->prefix_sum)) {
+      const uint64_t size =
+         gsi->prefix_sum
+            ? (uint64_t)params.input_primitives * params.count_buffer_stride
+            : 16;
+      struct pan_ptr cb = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 16);
+      if (!cb.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      memset(cb.cpu, 0, size);
+      params.count_buffer = cb.gpu;
+   }
+
+   const uint32_t index_count = indirect ? 1 : params.draw.index_count;
+   const uint32_t instance_count = indirect ? 1 : params.draw.instance_count;
+   if (!index_count || !instance_count)
+      return VK_SUCCESS;
+
+   uint64_t ib = 0, ib_size = 0;
+   uint32_t index_size = poly_gs_index_size(gsi->shape);
+   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      if (indirect) {
+         /* Allocated from the heap by the setup, p->draw.first_index is
+          * relative to the heap base. */
+         ib = dev->poly_heap_data->addr.dev;
+         ib_size = pan_kmod_bo_size(dev->poly_heap_data->bo);
+      } else {
+         ib_size = (uint64_t)index_count * 4;
+         struct pan_ptr p = panvk_cmd_alloc_dev_mem(cmdbuf, desc, ib_size, 64);
+         if (!p.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         ib = p.gpu;
+         params.output_index_buffer = ib;
+      }
+   } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED) {
+      ib_size = sizeof(gsi->topology);
+      struct pan_ptr p = panvk_cmd_upload_dev_mem(
+         cmdbuf, desc, gsi->topology, sizeof(gsi->topology), 64);
+      if (!p.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      ib = p.gpu;
+      /* Only read by the XFB variant, MAIN writes no index buffer here. */
+      params.output_index_buffer = ib;
+   }
+
+   memcpy(gp_ptr.cpu, &params, sizeof(params));
+
+   gfx->sysvals.common.vertex_param_buffer_poly = vertex_params_ptr.gpu;
+   gfx->sysvals.common.geometry_param_buffer_poly = gp_ptr.gpu;
+   gfx->sysvals.common.provoking_last_poly =
+      dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   gfx->sysvals.common.rasterization_stream_poly =
+      dyn->rs.rasterization_stream;
+   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, in, NULL);
+
+   uint32_t variants = BITFIELD_BIT(PANVK_GS_VARIANT_MAIN);
+   if (xfb) {
+      variants |= BITFIELD_BIT(PANVK_GS_VARIANT_PRE) |
+                  BITFIELD_BIT(PANVK_GS_VARIANT_XFB);
+      if (gsi->count_words)
+         variants |= BITFIELD_BIT(PANVK_GS_VARIANT_COUNT);
+   }
+   u_foreach_bit(v, variants) {
+      if (!panvk_shader_gs_variant(gs, v)->bin_size)
+         variants &= ~BITFIELD_BIT(v);
+   }
+
+   result = prepare_gs_descs_v9(cmdbuf, input_vs, variants);
+   if (result != VK_SUCCESS)
+      return result;
+
+   struct pan_ptr push;
+   result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(cmdbuf, input_sw,
+                                                         &push, 1);
+   if (result != VK_SUCCESS)
+      return result;
+   gfx->tess.vs_push_uniforms = push.gpu;
+
+   u_foreach_bit(v, variants) {
+      result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
+         cmdbuf, panvk_shader_gs_variant(gs, v), &push, 1);
+      if (result != VK_SUCCESS)
+         return result;
+      gfx->gs.cs_push_uniforms[v] = push.gpu;
+   }
+
+   /* Build the jobs first so an indirect setup can patch their grids, then
+    * queue them in order behind it. */
+   struct pan_ptr jobs[PANLIB_GS_JOBS] = {0};
+   static const enum panvk_gs_variant job_variant[PANLIB_GS_JOBS] = {
+      [PANLIB_GS_JOB_COUNT] = PANVK_GS_VARIANT_COUNT,
+      [PANLIB_GS_JOB_MAIN] = PANVK_GS_VARIANT_MAIN,
+      [PANLIB_GS_JOB_XFB] = PANVK_GS_VARIANT_XFB,
+   };
+
+   result = prepare_gfx_cs_job_v9(cmdbuf, input_sw, &gfx->tess.vs_desc,
+                                  gfx->tess.vs_push_uniforms,
+                                  indirect ? 1 : in->vertex.count,
+                                  indirect ? 1 : in->instance.count, 1,
+                                  indirect, &jobs[PANLIB_GS_JOB_VS]);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (unsigned j = PANLIB_GS_JOB_COUNT; j < PANLIB_GS_JOBS; j++) {
+      const enum panvk_gs_variant v = job_variant[j];
+      if (!(variants & BITFIELD_BIT(v)))
+         continue;
+
+      const uint32_t x = indirect                 ? 1
+                         : j == PANLIB_GS_JOB_XFB ? index_count
+                                                  : prims;
+      const uint32_t y = indirect                 ? 1
+                         : j == PANLIB_GS_JOB_XFB ? instance_count
+                                                  : in->instance.count;
+      result = prepare_gfx_cs_job_v9(cmdbuf, panvk_shader_gs_variant(gs, v),
+                                     &gfx->gs.cs_desc[v],
+                                     gfx->gs.cs_push_uniforms[v], x, y, 1,
+                                     indirect, &jobs[j]);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (indirect) {
+      struct pan_ptr args = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(struct panlib_gs_indirect_params), 16);
+      if (!args.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+      struct panlib_gs_indirect_params *a = args.cpu;
+      memset(a, 0, sizeof(*a));
+      a->draw = in->indirect.buffer_dev_addr;
+      a->draw_count = in->indirect.count_buffer_dev_addr;
+      a->draw_index = in->draw_id;
+      a->index_buffer = index_base;
+      a->index_size_B = in->index.index_size;
+      a->index_buffer_range_el = index_range_el;
+      a->vp = vertex_params_ptr.gpu;
+      a->p = gp_ptr.gpu;
+      a->heap = dev->poly_heap->addr.dev;
+      a->vs_outputs = input_vs->tess.vs_outputs;
+      a->prim = in_prim;
+      a->prefix_sum = xfb && gsi->prefix_sum;
+      a->max_indices = gsi->max_indices;
+      a->shape = gsi->shape;
+      for (unsigned j = 0; j < PANLIB_GS_JOBS; j++)
+         a->jobs[j] = jobs[j].gpu;
+
+      /* gl_BaseVertex / gl_BaseInstance of the API vertex shader. */
+      if (!tes && jobs[PANLIB_GS_JOB_VS].gpu) {
+         if (shader_uses_sysval(input_sw, graphics, vs.first_vertex))
+            a->first_vertex_sysval =
+               gfx->tess.vs_push_uniforms +
+               shader_remapped_sysval_offset(
+                  input_sw, sysval_offset(graphics, vs.first_vertex));
+         if (shader_uses_sysval(input_sw, graphics, vs.base_instance))
+            a->base_instance_sysval =
+               gfx->tess.vs_push_uniforms +
+               shader_remapped_sysval_offset(
+                  input_sw, sysval_offset(graphics, vs.base_instance));
+      }
+
+      struct panvk_precomp_ctx precomp_ctx =
+         panvk_per_arch(precomp_cs)(cmdbuf);
+      panlib_gs_setup_indirect(
+         &precomp_ctx, panlib_1d(1),
+         (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                               PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+         args.gpu);
+   }
+
+   queue_gfx_cs_job_v9(cmdbuf, &jobs[PANLIB_GS_JOB_VS], indirect);
+   queue_gfx_cs_job_v9(cmdbuf, &jobs[PANLIB_GS_JOB_COUNT], indirect);
+
+   if (xfb && gsi->prefix_sum) {
+      struct panvk_precomp_ctx precomp_ctx =
+         panvk_per_arch(precomp_cs)(cmdbuf);
+      panlib_prefix_sum_geom(&precomp_ctx, panlib_1d(1),
+                             PANLIB_BARRIER_JM_BARRIER, gp_ptr.gpu);
+   }
+
+   if (variants & BITFIELD_BIT(PANVK_GS_VARIANT_PRE)) {
+      result = launch_gfx_cs_v9(
+         cmdbuf, panvk_shader_gs_variant(gs, PANVK_GS_VARIANT_PRE),
+         &gfx->gs.cs_desc[PANVK_GS_VARIANT_PRE],
+         gfx->gs.cs_push_uniforms[PANVK_GS_VARIANT_PRE], 1, 1, 1);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   queue_gfx_cs_job_v9(cmdbuf, &jobs[PANLIB_GS_JOB_MAIN], indirect);
+   queue_gfx_cs_job_v9(cmdbuf, &jobs[PANLIB_GS_JOB_XFB], indirect);
+
+   /* The RAST push uniforms and descriptors are rebuilt by the draw. */
+   gfx_state_set_dirty(cmdbuf, VS);
+   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+
+   *out_draw = (struct panvk_draw_data){
+      .info = {
+         .index = {
+            .buffer_dev_addr = ib,
+            .buffer_size = ib_size,
+            .index_size = ib ? index_size : 0,
+            .restart_enable = ib != 0,
+         },
+         .vertex.count = index_count,
+         .instance.count = instance_count,
+         .prim = gsi->mode,
+         .layer_id = in->layer_id,
+         .draw_id = in->draw_id,
+      },
+      .vertex_range = index_count,
+   };
+
+   /* The rasterization draw reads the counts the setup wrote. */
+   if (indirect) {
+      out_draw->info.indirect.buffer_dev_addr =
+         gp_ptr.gpu + offsetof(struct poly_geometry_params, draw);
+      out_draw->info.indirect.draw_count = 1;
+      out_draw->info.indirect.stride = 0;
+   }
+
+   return VK_SUCCESS;
+}
+
+/* PATCH v9: a vertex shader whose only outputs are XFB captures (no
+ * gl_Position, no point size) compiles to an empty hardware variant, so the
+ * draw has nothing to rasterize and is skipped. The capture must still run:
+ * prepare only what the XFB compute job reads (TLS, sysvals, push and VS
+ * descriptors), then launch it. */
+static void
+launch_xfb_only_v9(struct panvk_cmd_buffer *cmdbuf,
+                   struct panvk_draw_data *draw)
+{
+   struct panvk_cmd_graphics_state *gfx = &cmdbuf->state.gfx;
+
+   if (!gfx->xfb.enabled || !gfx->vs.shader ||
+       gfx->vs.shader->vk.stage != MESA_SHADER_VERTEX ||
+       !panvk_shader_xfb_variant(gfx->vs.shader))
+      return;
+
+   if (!cmdbuf->cur_batch)
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   if (panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, true) != VK_SUCCESS)
+      return;
+   draw->tls = batch->tls.gpu;
+
+   panvk_per_arch(cmd_prepare_draw_sysvals)(cmdbuf, &draw->info, NULL);
+
+   if (panvk_per_arch(cmd_prepare_push_descs)(
+          cmdbuf, &gfx->desc_state, gfx->vs.shader->desc_info.used_set_mask) !=
+       VK_SUCCESS)
+      return;
+
+   if (prepare_vs_driver_set(cmdbuf, gfx->vs.shader, &gfx->vs.desc, 1) !=
+       VK_SUCCESS)
+      return;
+
+   /* The next real draw must rebuild its VS descriptors. */
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+
+   launch_xfb_v9(cmdbuf, draw);
+}
+
+/* Layered rendering and multiview on v9 JM, same scheme as the Bifrost path
+ * (prepare_draw_layer): every draw is recorded once per framebuffer layer (or
+ * per view in the view mask) with its own tiler context and layer_id sysval.
+ * The fragment jobs are already emitted per layer when the batch is closed.
+ * Before this only layer 0 was drawn, so for example a single
+ * vkCmdCopyBufferToImage region with layerCount 6 into an AFBC cube (copied
+ * through the graphics path) left layers 1..5 unwritten.
+ * PANVK_V9_LAYER0_ONLY=1 restores the old behaviour as a negative control. */
+static void
+panvk_cmd_draw_v9_impl(struct panvk_cmd_buffer *cmdbuf,
+                  struct panvk_draw_data *draw)
+{
+   /* Test hook: PANVK_V9_FORCE_INDIRECT=1 turns a direct draw that goes
+    * through tessellation or a GS into the equivalent indirect draw, so the
+    * GPU-side setup paths (panlib_tess_setup_indirect,
+    * panlib_gs_setup_indirect) run on every tess/GS test case. */
+   struct panvk_draw_data forced;
+   if (!draw->info.indirect.buffer_dev_addr &&
+       (cmdbuf->state.gfx.tess.tes || cmdbuf->state.gfx.gs.shader) &&
+       pan_env_flag("PANVK_V9_FORCE_INDIRECT")) {
+      const bool indexed = draw->info.index.index_size != 0;
+      struct pan_ptr cmd = panvk_cmd_alloc_dev_mem(cmdbuf, desc, 20, 4);
+      if (!cmd.gpu)
+         return;
+      uint32_t *c = cmd.cpu;
+      c[0] = draw->info.vertex.count;
+      c[1] = draw->info.instance.count;
+      if (indexed) {
+         c[2] = draw->info.index.offset;
+         c[3] = draw->info.vertex.base;
+         c[4] = draw->info.instance.base;
+      } else {
+         c[2] = draw->info.vertex.base;
+         c[3] = draw->info.instance.base;
+         c[4] = 0;
+      }
+      forced = *draw;
+      forced.info.index.offset = 0;
+      forced.info.vertex.base = 0;
+      forced.info.instance.base = 0;
+      forced.info.vertex.count = 1;
+      forced.info.instance.count = 1;
+      forced.info.indirect.buffer_dev_addr = cmd.gpu;
+      forced.info.indirect.draw_count = 1;
+      forced.info.indirect.stride = 0;
+      draw = &forced;
+   }
+   const struct panvk_draw_data *api_draw = draw;
+   const struct panvk_draw_data *stats_tess = NULL, *stats_gs = NULL;
+
+   /* PATCH v9: tessellation prepass, then draw the TES output. */
+   struct panvk_draw_data tess_draw;
+   if (cmdbuf->state.gfx.tess.tes) {
+      if (launch_tess_v9(cmdbuf, draw, &tess_draw) != VK_SUCCESS ||
+          !tess_draw.info.indirect.buffer_dev_addr)
+         return;
+      draw = &tess_draw;
+      stats_tess = &tess_draw;
+   }
+
+   /* PATCH v9: geometry shader prepass, then draw the GS RAST variant. The
+    * rasterized topology is the GS output (point list, line strip or
+    * triangle strip with restart), not the API one, so the input-assembly
+    * dynamic state is swapped for the duration of the draw. */
+   struct panvk_draw_data gs_draw;
+   struct vk_input_assembly_state *ia = &cmdbuf->vk.dynamic_graphics_state.ia;
+   const struct vk_input_assembly_state saved_ia = *ia;
+   const bool gs = cmdbuf->state.gfx.gs.shader != NULL;
+   /* A tessellated draw rasterizes the tessellator output, not patches:
+    * without this, points mode ignored the TES gl_PointSize (1 pixel
+    * points). PANVK_V9_TESS_KEEP_IA=1 keeps the API topology (control). */
+   const bool tess_ia = !gs && cmdbuf->state.gfx.tess.tes &&
+                        !pan_env_flag("PANVK_V9_TESS_KEEP_IA");
+   if (gs || tess_ia) {
+      if (gs) {
+         struct panvk_draw_data unrolled;
+         if (!cmdbuf->state.gfx.tess.tes &&
+             unroll_restart_v9(cmdbuf, draw, &unrolled))
+            draw = &unrolled;
+         if (launch_gs_v9(cmdbuf, draw, &gs_draw) != VK_SUCCESS ||
+             !gs_draw.info.vertex.count)
+            return;
+         draw = &gs_draw;
+         stats_gs = &gs_draw;
+      }
+      ia->primitive_topology =
+         draw->info.prim == MESA_PRIM_POINTS ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+         : draw->info.prim == MESA_PRIM_LINE_STRIP
+            ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP
+         : draw->info.prim == MESA_PRIM_LINES ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+         : draw->info.prim == MESA_PRIM_TRIANGLES
+            ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+            : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+      ia->primitive_restart_enable = draw->info.index.restart_enable;
+      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   }
+
+   /* Pipeline statistics of the draw. PANVK_V9_STATS_NO_DRAW=1 skips it,
+    * the draw counters then stay 0 (control). */
+   if (cmdbuf->state.stats.addr && !pan_env_flag("PANVK_V9_STATS_NO_DRAW"))
+      emit_draw_stats_v9(cmdbuf, api_draw, stats_tess, stats_gs);
+
+   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+   uint32_t layer_count = view_mask ? util_bitcount(view_mask)
+                                    : cmdbuf->state.gfx.render.layer_count;
+
+   /* PATCH v9: without a gl_Layer write the primitives go to layer 0 only
+    * (Vulkan default layer), so do not replicate the draw. Multiview is
+    * unaffected. PANVK_V9_ALL_LAYERS=1 restores the old replication. */
+   const struct panvk_shader *hw_vs = cmdbuf->state.gfx.vs.shader;
+   if (!view_mask && hw_vs && !hw_vs->writes_layer &&
+       !pan_env_flag("PANVK_V9_ALL_LAYERS"))
+      layer_count = 1;
+
+   /* multiViewport: Mali has one viewport per draw. When the last
+    * pre-rasterization stage writes gl_ViewportIndex the draw is recorded
+    * once per viewport and the shader moves the vertices of the other
+    * viewports out of the way (lower_viewport_writes). Otherwise only
+    * viewport 0 is used, as the spec says. */
+   const uint32_t vp_count =
+      hw_vs && hw_vs->writes_viewport
+         ? MAX2(cmdbuf->vk.dynamic_graphics_state.vp.viewport_count, 1)
+         : 1;
+
+   for (uint32_t v = 0; v < vp_count; v++) {
+      draw->info.viewport_id = v;
+      uint32_t mask = view_mask;
+      if (layer_count <= 1 || pan_env_flag("PANVK_V9_LAYER0_ONLY")) {
+         draw->info.layer_id = mask ? u_bit_scan(&mask) : 0;
+         panvk_cmd_draw_v9_layer(cmdbuf, draw);
+      } else {
+         for (uint32_t i = 0; i < layer_count; i++) {
+            draw->info.layer_id = mask ? u_bit_scan(&mask) : i;
+            panvk_cmd_draw_v9_layer(cmdbuf, draw);
+         }
+      }
+   }
+   draw->info.viewport_id = 0;
+
+   if (gs || tess_ia) {
+      *ia = saved_ia;
+      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY);
+      BITSET_SET(cmdbuf->vk.dynamic_graphics_state.dirty,
+                 MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE);
+   }
+}
+
+static void
+panvk_cmd_draw_v9_layer(struct panvk_cmd_buffer *cmdbuf,
+                        struct panvk_draw_data *draw)
+{
+   const struct panvk_shader_variant *vs =
+      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+
+   /* If there's no vertex shader, we can skip the draw. On v9 the vertex
+    * program is an SPD, not an RSD. */
+   /* PATCH v9: sepasang dengan fix di panvk_emit_vs_position_v9 --
+    * cek alokasi harus ikut topology juga, bukan selalu pos_triangles,
+    * kalau tidak draw titik (MESA_PRIM_POINTS) selalu di-skip diam-diam
+    * walau shadernya valid (dialokasikan di slot pos_points, bukan
+    * pos_triangles). */
+   const bool pos_spd_alloc = draw->info.prim == MESA_PRIM_POINTS
+                                 ? panvk_priv_mem_check_alloc(vs->spds.pos_points)
+                                 : panvk_priv_mem_check_alloc(vs->spds.pos_triangles);
+   if (!pos_spd_alloc) {
+      if (draw->info.layer_id == 0)
+         launch_xfb_only_v9(cmdbuf, draw);
+      return;
+   }
+
+   assert(batch);
+
+   /* Needs to be done before get_fs() is called because it depends on
+    * fs.required being initialized. */
+   cmdbuf->state.gfx.fs.required =
+      fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+
+   if (prepare_draw_v9(cmdbuf, draw) != VK_SUCCESS)
+      return;
+
+   /* PATCH v9: prepare_draw_v9() closes the batch and opens a new one when
+    * the 16-bit job index would overflow. The pointer read at the top of this
+    * function is then the closed batch, and the job was chained into its
+    * vertex/tiler chain while using the new batch's tiler context: every
+    * draw after the split got lost (CTS
+    * api.command_buffers.record_many_draws_secondary_2, 65k+ jobs in one
+    * render pass). The Bifrost path reads cur_batch after prepare_draw() for
+    * the same reason. PANVK_V9_STALE_BATCH=1 restores the old behaviour
+    * (negative control). */
+   static int stale_batch = -1;
+   if (stale_batch < 0)
+      stale_batch = pan_env_flag("PANVK_V9_STALE_BATCH") != NULL;
+   if (!stale_batch)
+      batch = cmdbuf->cur_batch;
+
+   /* Transform feedback runs once per draw, not once per layer
+    * (multiview with transform feedback is not allowed). */
+   if (draw->info.layer_id == 0 && launch_xfb_v9(cmdbuf, draw) != VK_SUCCESS)
+      return;
+
+   /* Indirect draws: the counts are not known at record time, so the job is
+    * built with placeholders, parked as NOT_STARTED so the hardware cannot run
+    * it yet, and a helper kernel then overwrites the count fields from the
+    * application's buffer and promotes the job header to MALLOC_VERTEX. Same
+    * shape as the indirect compute dispatch path in panvk_vX_cmd_dispatch.c.
+    *
+    * The helper is queued first so its job index can be used as the dependency
+    * for the draw. */
+   const bool is_indirect = draw->info.indirect.buffer_dev_addr != 0;
+   unsigned indirect_dep = 0;
+
+   /* Addresses of the draw-parameter sysvals inside this draw's freshly
+    * allocated VS push uniform block, or 0 when the shader does not read them.
+    * The indirect helper fills them from the application's buffer, since the
+    * CPU only had placeholders. Same scheme as the Bifrost path above. */
+   uint64_t fv_sysval = 0, bi_sysval = 0;
+   if (is_indirect) {
+      /* Must be the variant prepare_draw_v9 built the push uniforms from,
+       * otherwise the remapped offsets point at the wrong slots. */
+      const struct panvk_shader_variant *ivs =
+         panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);
+      if (shader_uses_sysval(ivs, graphics, vs.first_vertex))
+         fv_sysval = cmdbuf->state.gfx.vs.push_uniforms +
+                     shader_remapped_sysval_offset(
+                        ivs, sysval_offset(graphics, vs.first_vertex));
+      if (shader_uses_sysval(ivs, graphics, vs.base_instance))
+         bi_sysval = cmdbuf->state.gfx.vs.push_uniforms +
+                     shader_remapped_sysval_offset(
+                        ivs, sysval_offset(graphics, vs.base_instance));
+
+      /* Negative control: withhold the pointers, reproducing the behaviour
+       * before the sysvals were patched. */
+      if (pan_env_flag("PANVK_INDIRECT_NO_SYSVAL"))
+         fv_sysval = bi_sysval = 0;
+   }
+
+   /* Instance-rate attributes whose descriptor Offset the helper must bump by
+    * firstInstance * binding stride. Descriptors 0..MAX_VS_ATTRIBS-1 of the VS
+    * driver set are the attributes (prepare_vs_driver_set). */
+   uint64_t vs_attribs = 0, inst_strides = 0;
+   uint32_t inst_mask = 0;
+   if (is_indirect && !pan_env_flag("PANVK_INDIRECT_NO_INSTATTR")) {
+      const struct vk_dynamic_graphics_state *idyns =
+         &cmdbuf->vk.dynamic_graphics_state;
+      const struct vk_vertex_input_state *ivi = idyns->vi;
+      uint32_t strides[MAX_VS_ATTRIBS] = {0};
+      u_foreach_bit(a, ivi->attributes_valid) {
+         const uint32_t b = ivi->attributes[a].binding;
+         if (ivi->bindings[b].input_rate != VK_VERTEX_INPUT_RATE_INSTANCE)
+            continue;
+         inst_mask |= BITFIELD_BIT(a);
+         strides[a] = idyns->vi_binding_strides[b];
+      }
+      if (inst_mask) {
+         struct pan_ptr sp =
+            panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(strides), 4);
+         if (!sp.gpu)
+            return;
+         memcpy(sp.cpu, strides, sizeof(strides));
+         inst_strides = sp.gpu;
+         vs_attribs = cmdbuf->state.gfx.vs.desc.driver_set.dev_addr;
+      }
+   }
+
+   /* T4.5.8 experiment. Removing the dependency entirely (PANVK_INDIRECT_NODEP)
+    * changed nothing observable in 40 runs, which means the ordering could have
+    * been coming from chain-order serialisation rather than from the dependency.
+    * Those two hypotheses are separated by reversing the chain while KEEPING the
+    * dependency: queue the draw first, so it sits earlier in the next-pointer
+    * chain, and point its dependency at the helper that has not been added yet.
+    *
+    * pan_jc_add_job assigns index = ++jc->job_index, so with the draw added
+    * first the helper is deterministically two past the current value. This is a
+    * forward dependency, which is the point: if the hardware honours it the
+    * output stays correct and the dependency is doing real work, and if it does
+    * not the draw reads the CPU placeholder and the output collapses to the
+    * degenerate case.
+    */
+   const bool chain_reverse = is_indirect && pan_env_flag("PANVK_INDIRECT_CHAIN_REVERSE");
+
+   if (chain_reverse) {
+      const unsigned predicted_helper_index = batch->vtc_jc.job_index + 2;
+
+      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_NOT_STARTED,
+                     batch->ubo_gather.hdr != NULL, false, 0,
+                     predicted_helper_index, &draw->jobs.idvs, false);
+
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      if (draw->info.index.index_size) {
+         panlib_draw_indexed_indirect_helper(
+            &precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+            draw->info.indirect.buffer_dev_addr, draw->jobs.idvs.gpu,
+            draw->info.index.buffer_dev_addr, draw->info.index.index_size,
+            fv_sysval, bi_sysval, vs_attribs, inst_mask, inst_strides,
+            draw->info.indirect.count_buffer_dev_addr, draw->info.draw_id);
+      } else {
+         panlib_draw_indirect_helper(&precomp_ctx, panlib_1d(1),
+                                     PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                     draw->info.indirect.buffer_dev_addr,
+                                     draw->jobs.idvs.gpu, fv_sysval, bi_sysval,
+                                     vs_attribs, inst_mask, inst_strides,
+                                     draw->info.indirect.count_buffer_dev_addr,
+                                     draw->info.draw_id);
+      }
+
+      /* Confirm the prediction rather than trusting it. If the helper did not
+       * land on the predicted index the experiment is measuring the wrong thing
+       * and the log has to say so. */
+      if (batch->vtc_jc.job_index != predicted_helper_index) {
+         PAN_V9_TRACE(
+                 "[PANVK_DEBUG_CHAINREV] prediction MISSED: expected helper "
+                 "index %u, got %u\n",
+                 predicted_helper_index, batch->vtc_jc.job_index);
+      } else {
+         PAN_V9_TRACE(
+                 "[PANVK_DEBUG_CHAINREV] draw queued first, forward dep on "
+                 "helper index %u (confirmed)\n",
+                 predicted_helper_index);
+      }
+      goto indirect_chain_done;
+   }
+
+   if (is_indirect) {
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+
+      if (draw->info.index.index_size) {
+         panlib_draw_indexed_indirect_helper(
+            &precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+            draw->info.indirect.buffer_dev_addr, draw->jobs.idvs.gpu,
+            draw->info.index.buffer_dev_addr, draw->info.index.index_size,
+            fv_sysval, bi_sysval, vs_attribs, inst_mask, inst_strides,
+            draw->info.indirect.count_buffer_dev_addr, draw->info.draw_id);
+      } else {
+         panlib_draw_indirect_helper(&precomp_ctx, panlib_1d(1),
+                                     PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                     draw->info.indirect.buffer_dev_addr,
+                                     draw->jobs.idvs.gpu, fv_sysval, bi_sysval,
+                                     vs_attribs, inst_mask, inst_strides,
+                                     draw->info.indirect.count_buffer_dev_addr,
+                                     draw->info.draw_id);
+      }
+
+      indirect_dep = batch->vtc_jc.job_index;
+
+      /* Negative control, T4.4.9. Dropping the dependency leaves the helper and
+       * the draw job unordered. If the correct output still appears, then the
+       * ordering was never coming from this dependency and every indirect
+       * result would be a race that happens to resolve favourably. Env-gated so
+       * the shipped path is untouched. */
+      if (pan_env_flag("PANVK_INDIRECT_NODEP"))
+         indirect_dep = 0;
+   }
+
+   /* PATCH v9: a parked indirect draw is a tiler job too, but pan_jc only
+    * tracks jobs whose type uses tiling, and NOT_STARTED does not. So
+    * first_tiler stayed NULL in a batch holding only indirect draws, and
+    * cmd_close_batch() emitted no fragment job for it unless the render pass
+    * was ending with a store. A batch closed inside a render pass (end of a
+    * query, a job-index split) then dropped all its indirect draws: every
+    * tessellated or GS draw inside a pipeline statistics query rendered
+    * nothing (CTS query_pool.statistics_query.tes_*, clipping_* with
+    * tessellation). The job was also outside the tiler dependency chain, so
+    * it was not ordered against the draws around it. Track it like
+    * pan_jc_add_job() tracks MALLOC_VERTEX: wait on the previous tiler job
+    * (dependency 1, dependency 2 is the helper) and become the new tail.
+    * PANVK_V9_INDIRECT_UNTRACKED=1 restores the old behaviour (control). */
+   static int indirect_untracked = -1;
+   if (indirect_untracked < 0)
+      indirect_untracked = pan_env_flag("PANVK_V9_INDIRECT_UNTRACKED") != NULL;
+   const bool track_parked = is_indirect && !indirect_untracked;
+   const unsigned prev_tiler_dep = batch->vtc_jc.tiler_dep;
+
+   /* PANVK_UBO_PUSH: the draw reads FAU words that the batch's gather job
+    * writes. Dependency 1 is free on direct draws; otherwise use a barrier. */
+   const unsigned ubo_dep = batch->ubo_gather.hdr ? batch->ubo_gather.job_index
+                                                  : 0;
+   const unsigned local_dep = track_parked ? prev_tiler_dep : ubo_dep;
+   const bool ubo_barrier = ubo_dep && local_dep != ubo_dep;
+
+   pan_jc_add_job(&batch->vtc_jc,
+                  is_indirect ? MALI_JOB_TYPE_NOT_STARTED
+                              : MALI_JOB_TYPE_MALLOC_VERTEX,
+                  ubo_barrier, false, local_dep,
+                  indirect_dep, &draw->jobs.idvs, false);
+
+   if (track_parked) {
+      if (!batch->vtc_jc.first_tiler) {
+         batch->vtc_jc.first_tiler = (void *)draw->jobs.idvs.cpu;
+         batch->vtc_jc.first_tiler_dep1 = prev_tiler_dep;
+      }
+      batch->vtc_jc.tiler_dep = batch->vtc_jc.job_index;
+   }
+
+indirect_chain_done:
+
+   /* PATCH DEBUG v9 (sementara): sesudah pan_jc_add_job, jadi Job Header
+    * sudah terisi. Lihat komentar di panvk_debug_dump_malloc_vertex_job(). */
+   panvk_debug_dump_malloc_vertex_job(&draw->jobs.idvs, "sesudah pan_jc_add_job");
+
+   PAN_V9_TRACE(
+           "[PANVK_DEBUG_MVJ] jc state: first_job=0x%" PRIx64
+           " job_index=%u tiler_dep=%u\n",
+           batch->vtc_jc.first_job, batch->vtc_jc.job_index,
+           batch->vtc_jc.tiler_dep);
+
+   clear_dirty_after_draw(cmdbuf);
+}
+
+static void
+panvk_cmd_draw_v9(struct panvk_cmd_buffer *cmdbuf,
+                  struct panvk_draw_data *draw)
+{
+   panvk_per_arch(cmd_cond_render_begin)(cmdbuf);
+   panvk_cmd_draw_v9_impl(cmdbuf, draw);
+   panvk_per_arch(cmd_cond_render_end)(cmdbuf);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDraw)(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+                        uint32_t instanceCount, uint32_t firstVertex,
+                        uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (instanceCount == 0 || vertexCount == 0)
+      return;
+
+   /* gl_BaseVertexARB is a signed integer, and it should expose the value of
+    * firstVertex in a non-indexed draw. */
+   assert(firstVertex < INT32_MAX);
+
+   /* gl_BaseInstance is a signed integer, and it should expose the value of
+    * firstInstance. */
+   assert(firstInstance < INT32_MAX);
+
+   struct panvk_draw_data draw = {
+      .info = {
+         .vertex.base = firstVertex,
+         .vertex.count = vertexCount,
+         .instance.base = firstInstance,
+         .instance.count = instanceCount,
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+      .vertex_range = vertexCount,
+   };
+
+   panvk_cmd_draw_v9(cmdbuf, &draw);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
+                               uint32_t indexCount, uint32_t instanceCount,
+                               uint32_t firstIndex, int32_t vertexOffset,
+                               uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+
+   if (instanceCount == 0 || indexCount == 0)
+      return;
+
+   assert(firstInstance < INT32_MAX);
+
+   struct panvk_draw_data draw = {
+      .info = {
+         .index = panvk_draw_info_index(cmdbuf, firstIndex),
+         .vertex.base = vertexOffset,
+         .vertex.count = indexCount,
+         .instance.base = firstInstance,
+         .instance.count = instanceCount,
+         .prim = panvk_get_client_prim(cmdbuf),
+      },
+      .vertex_range = indexCount,
+   };
+
+   panvk_cmd_draw_v9(cmdbuf, &draw);
+}
+
+/* Job Manager hardware has no indirect-draw descriptor, so each draw becomes a
+ * job plus a helper kernel that patches its counts. There is no multi-draw
+ * descriptor either, so drawCount (or maxDrawCount) is unrolled into that many
+ * pairs, each with its own gl_DrawID. For the *Count variants the helper turns
+ * the draws at or past the GPU-side count into NULL jobs.
+ *
+ * The counts in the draw info are placeholders. The helper overwrites
+ * index_count, base_vertex_offset and the instance count in the descriptor
+ * before the job is allowed to run.
+ *
+ * The indexed variant does NOT run the Bifrost min/max index search: on v9
+ * varyings are hardware-allocated, so nothing is sized from the vertex range. */
+static void
+draw_indirect_unrolled_v9(struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_buffer *buffer, VkDeviceSize offset,
+                          uint32_t draw_count, uint32_t stride, bool indexed,
+                          uint64_t count_buffer_dev_addr)
+{
+   /* Negative controls: PANVK_MDI_NO_DRAWID gives every draw gl_DrawID 0,
+    * PANVK_MDI_NO_COUNT ignores the count buffer (all maxDrawCount draws
+    * run). */
+   const bool no_draw_id = pan_env_flag("PANVK_MDI_NO_DRAWID") != NULL;
+   if (pan_env_flag("PANVK_MDI_NO_COUNT"))
+      count_buffer_dev_addr = 0;
+
+   for (uint32_t i = 0; i < draw_count; i++) {
+      struct panvk_draw_data draw = {
+         .info = {
+            .vertex.base = 0,
+            .vertex.count = 1,
+            .instance.base = 0,
+            .instance.count = 1,
+            .prim = panvk_get_client_prim(cmdbuf),
+            .indirect.buffer_dev_addr =
+               panvk_buffer_gpu_ptr(buffer, offset + (uint64_t)i * stride),
+            .indirect.count_buffer_dev_addr = count_buffer_dev_addr,
+            .indirect.draw_count = 1,
+            .indirect.stride = 0,
+            .draw_id = no_draw_id ? 0 : i,
+         },
+         .vertex_range = 1,
+      };
+      if (indexed)
+         draw.info.index =
+            (__typeof__(draw.info.index))panvk_draw_info_index(cmdbuf, 0);
+
+      panvk_cmd_draw_v9(cmdbuf, &draw);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                                VkDeviceSize offset, uint32_t drawCount,
+                                uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+
+   if (drawCount == 0)
+      return;
+
+   draw_indirect_unrolled_v9(cmdbuf, buffer, offset, drawCount, stride, false,
+                             0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndexedIndirect)(VkCommandBuffer commandBuffer,
+                                       VkBuffer _buffer, VkDeviceSize offset,
+                                       uint32_t drawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+
+   if (drawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+      return;
+
+   draw_indirect_unrolled_v9(cmdbuf, buffer, offset, drawCount, stride, true,
+                             0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndirectCount)(VkCommandBuffer commandBuffer,
+                                     VkBuffer _buffer, VkDeviceSize offset,
+                                     VkBuffer countBuffer,
+                                     VkDeviceSize countBufferOffset,
+                                     uint32_t maxDrawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
+
+   if (maxDrawCount == 0)
+      return;
+
+   draw_indirect_unrolled_v9(cmdbuf, buffer, offset, maxDrawCount, stride,
+                             false,
+                             panvk_buffer_gpu_ptr(count_buffer,
+                                                  countBufferOffset));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer,
+                                            VkBuffer _buffer,
+                                            VkDeviceSize offset,
+                                            VkBuffer countBuffer,
+                                            VkDeviceSize countBufferOffset,
+                                            uint32_t maxDrawCount,
+                                            uint32_t stride)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+   VK_FROM_HANDLE(panvk_buffer, count_buffer, countBuffer);
+
+   if (maxDrawCount == 0 || cmdbuf->state.gfx.ib.size == 0)
+      return;
+
+   draw_indirect_unrolled_v9(cmdbuf, buffer, offset, maxDrawCount, stride,
+                             true,
+                             panvk_buffer_gpu_ptr(count_buffer,
+                                                  countBufferOffset));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
+                                  const VkRenderingInfo *pRenderingInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
+   bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+
+   if (resuming && cmdbuf->cur_batch) {
+      state->render.flags = pRenderingInfo->flags;
+   } else {
       if (cmdbuf->cur_batch)
          panvk_per_arch(cmd_close_batch)(cmdbuf);
 
@@ -7623,9 +5198,8 @@ panvk_per_arch(CmdEndRendering)(VkCommandBuffer commandBuffer)
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       cmdbuf->cur_batch = NULL;
       panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
-#if PAN_ARCH == 9
-      /* Outside the pass, timestamp and occlusion queries take one slot. */
       cmdbuf->state.gfx.render.view_mask = 0;
-#endif
    }
 }
+
+#endif /* PAN_ARCH >= 9 */

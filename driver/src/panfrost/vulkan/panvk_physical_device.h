@@ -6,6 +6,7 @@
 #ifndef PANVK_PHYSICAL_DEVICE_H
 #define PANVK_PHYSICAL_DEVICE_H
 
+#include "util/u_debug.h"
 #include <stdint.h>
 #include <sys/types.h>
 
@@ -72,16 +73,6 @@ struct panvk_physical_device {
 
       uint64_t max_supported_va;
       alignas(8) uint64_t heap_used;
-      alignas(8) uint64_t available;
-      alignas(8) uint64_t available_ns;
-
-      /* PANVK_MEM_BUDGET_PRESSURE (default 1): the budget only counts
-       * MemAvailable beyond budget_reserve, plus 256 MiB more while swap is
-       * running out (swap_* sampled with MemAvailable). */
-      bool budget_pressure;
-      uint64_t budget_reserve;
-      alignas(8) uint64_t swap_total;
-      alignas(8) uint64_t swap_free;
    } memory;
 
    struct vk_sync_type drm_syncobj_type;
@@ -106,6 +97,9 @@ to_panvk_physical_device(struct vk_physical_device *phys_dev)
 float panvk_get_gpu_system_timestamp_period(
    const struct panvk_physical_device *device);
 
+bool panvk_v9_timestamp_queries_enabled(
+   const struct panvk_physical_device *device);
+
 VkResult panvk_physical_device_init(struct panvk_physical_device *device,
                                     struct panvk_instance *instance,
                                     drmDevicePtr drm_device);
@@ -122,16 +116,29 @@ typedef VkResult (*panvk_kbase_sync_wait_func)(
    const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
    uint64_t abs_timeout_ns);
 
+/* Turn a pending payload into a sync_file: *sync_file is a new fd, or -1 if
+ * the work has already completed. */
+typedef VkResult (*panvk_kbase_sync_export_func)(
+   void *data,
+   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+   int *sync_file);
+
 void panvk_kbase_sync_set_pending(
    struct vk_sync *sync, void *data, panvk_kbase_sync_wait_func wait,
-   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
-   const uint64_t target_addrs[PANVK_KBASE_SYNC_TARGET_COUNT]);
+   panvk_kbase_sync_export_func export_fn,
+   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT]);
 
-bool panvk_kbase_sync_peek(struct vk_sync *sync, void **data,
-                           uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT]);
+/* What a submit has to wait for before it may run. */
+enum panvk_kbase_sync_payload {
+   PANVK_KBASE_SYNC_PAYLOAD_NONE,    /* signalled: nothing to wait for */
+   PANVK_KBASE_SYNC_PAYLOAD_GPU,     /* our submitted work: *data, targets */
+   PANVK_KBASE_SYNC_PAYLOAD_FILE,    /* an imported sync_file: *sync_file = dup */
+   PANVK_KBASE_SYNC_PAYLOAD_OTHER,   /* anything else: wait on the CPU */
+};
 
-int panvk_kbase_sync_gpu_wait_targets(
-   struct vk_sync *sync, uint64_t out[PANVK_KBASE_SYNC_TARGET_COUNT]);
+enum panvk_kbase_sync_payload panvk_kbase_sync_get_payload(
+   struct vk_sync *sync, void **data,
+   uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT], int *sync_file);
 #endif
 
 void panvk_physical_device_finish(struct panvk_physical_device *device);
@@ -148,15 +155,6 @@ panvk_get_max_resource_size(const struct panvk_physical_device *device);
 VkDeviceSize
 panvk_get_max_buffer_size(const struct panvk_physical_device *device);
 
-bool panvk_bc_emul_enabled(const struct panvk_physical_device *device);
-
-/* BC lowmem (csf-v11/197): BC1-BC5 images keep an ETC2/EAC shadow instead
- * of an exact decoded one, and BC images that can never be read back drop
- * the raw block plane. panvk_bc_lm_opts() is PANVK_BC_LM_OPTS, the
- * transcoder search flags. */
-bool panvk_bc_lowmem_enabled(const struct panvk_physical_device *device);
-uint32_t panvk_bc_lm_opts(void);
-
 #ifdef PAN_ARCH
 void panvk_per_arch(get_physical_device_extensions)(
    const struct panvk_physical_device *device,
@@ -172,5 +170,18 @@ void panvk_per_arch(get_physical_device_properties)(
    const struct panvk_physical_device *device,
    struct vk_properties *properties);
 #endif
+
+/* EXPERIMENTAL v9: sampler min/max reduction (samplerFilterMinmax) and
+ * cubic filtering (VK_EXT_filter_cubic) are emulated in the shader
+ * (panvk_v9_nir_lower_minmax.h). Off by default: once active, every float
+ * texture sample of every shader carries the emulation code (a one-sample
+ * fragment shader grew from 256 to 7552 bytes). PANVK_V9_EMULATE_SAMPLER=1
+ * exposes the features; the pass then only runs on devices that enable
+ * them. */
+static inline bool
+panvk_v9_sampler_emulation_exposed(unsigned arch)
+{
+   return arch == 9 && debug_get_bool_option("PANVK_V9_EMULATE_SAMPLER", false);
+}
 
 #endif

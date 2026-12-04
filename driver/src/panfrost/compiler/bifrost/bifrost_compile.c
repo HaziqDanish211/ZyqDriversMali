@@ -9,6 +9,7 @@
 #include "panfrost/compiler/pan_compiler.h"
 #include "util/u_hexdump.h"
 #include "util/u_qsort.h"
+#include "util/simple_mtx.h"
 
 #include "bifrost/bi_debug.h"
 #include "bifrost/disassemble.h"
@@ -21,6 +22,7 @@
 #include "bifrost_nir.h"
 #include "pan_nir.h"
 #include "compiler.h"
+#include "panfrost/lib/pan_env.h"
 
 static void pan_stats_verbose(FILE *f, const char *prefix, bi_context *ctx,
                               const struct pan_stats *stats,
@@ -1497,7 +1499,7 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       break;
 
    case nir_intrinsic_load_attr_pan:
-      assert(stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_COMPUTE);
+      assert(stage == MESA_SHADER_VERTEX);
       bi_emit_load_attr(b, instr);
       break;
 
@@ -1985,35 +1987,6 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_ballot:
    case nir_intrinsic_ballot_relaxed: {
       assert(instr->src[0].ssa->bit_size == 32);
-      /* jm-v7 103: WMASK is not a v6 instruction. On the FTL Galaxy S9
-       * (Mali-G72) every compute shader with a WMASK (subgroupAdd's
-       * active-lane mask, the 085 texture waterfall, the nir_lower_shuffle
-       * waterfall) ended with INSTR_INVALID_ENC (event 0x51); the same
-       * CLPER_OLD/CLZ/MUX code without WMASK runs. Like the full CLPER, WMASK
-       * (with its subgroup2/4/8 modifier) came with v7.
-       *
-       * Build the ballot of the 4-wide v6 warp from CLPER_OLD instead, which
-       * reads another lane and returns zero for an inactive one: each lane
-       * contributes (src & (1 << lane_id)), and the OR of the four lanes'
-       * values is the ballot of the active lanes.
-       */
-      if (b->shader->arch == 6) {
-         bi_index src = bi_src_index(&instr->src[0]);
-         bi_index lane = bi_mov_i32(b, bi_fau(BIR_FAU_LANE_ID, false));
-         bi_index bit =
-            bi_lshift_or_i32(b, bi_imm_u32(1), bi_zero(), bi_byte(lane, 0));
-         bi_index mine = bi_lshift_and_i32(b, bit, src, bi_imm_u8(0));
-         bi_index acc = bi_clper_old_i32(b, mine, bi_imm_u8(0));
-         unsigned lanes = pan_subgroup_size(b->shader->arch);
-         for (unsigned i = 1; i < lanes; i++) {
-            bi_index other = bi_clper_old_i32(b, mine, bi_imm_u8(i));
-            if (i + 1 < lanes)
-               acc = bi_lshift_or_i32(b, other, acc, bi_imm_u8(0));
-            else
-               bi_lshift_or_i32_to(b, dst, other, acc, bi_imm_u8(0));
-         }
-         break;
-      }
       enum bi_subgroup subgroup =
          bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
       bi_wmask_to(b, dst, bi_src_index(&instr->src[0]), subgroup, 0);
@@ -2026,16 +1999,6 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       enum bi_lane_op lane_op = BI_LANE_OP_NONE;
       enum bi_subgroup subgroup =
          bi_subgroup_from_cluster_size(pan_subgroup_size(b->shader->arch));
-      /* jm-v7 095: G71/G72/G31 only have the old CLPER encoding (the
-       * packer asserts on CLPER.i32 there). It is fixed to inactive=zero,
-       * subgroup4, no lane op, which is exactly read_invocation for the
-       * 4-wide v6 subgroup.
-       */
-      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
-         bi_clper_old_i32_to(b, dst, bi_src_index(&instr->src[0]),
-                             bi_src_index(&instr->src[1]));
-         break;
-      }
       bi_clper_i32_to(b, dst,
                       bi_src_index(&instr->src[0]),
                       bi_byte(bi_src_index(&instr->src[1]), 0),
@@ -2592,6 +2555,66 @@ bi_nir_is_replicated(nir_alu_src *src)
    return true;
 }
 
+/* 64-bit shifts are lowered by nir_lower_int64, but on Valhall the late
+ * algebraic passes can still produce a 64-bit shift by a constant (for
+ * example the generic pointer -> scratch offset math in OpenCL kernels).
+ * The shift builders have no 64-bit variant and silently pick the per-byte
+ * v4i8 form, which corrupts the address. Split constant 64-bit shifts into
+ * 32-bit operations. Returns false if the shift amount is not constant. */
+static bool
+bi_emit_shift64(bi_builder *b, nir_alu_instr *instr, bi_index dst, bi_index s0)
+{
+   if (!nir_src_is_const(instr->src[1].src) ||
+       instr->def.num_components != 1 || pan_env_flag("PAN_NO_SHIFT64_SPLIT"))
+      return false;
+
+   unsigned c = nir_alu_src_as_uint(instr->src[1]) & 63;
+   bi_index w[4] = {bi_null(), bi_null(), bi_null(), bi_null()};
+   bi_emit_split_i32(b, w, s0, 2);
+   bi_index lo = w[0], hi = w[1], zero = bi_zero();
+   bi_index out[2];
+
+   switch (instr->op) {
+   case nir_op_ishl:
+      if (c == 0) {
+         out[0] = lo;
+         out[1] = hi;
+      } else if (c < 32) {
+         out[0] = bi_lshift_or_i32(b, lo, zero, bi_imm_u8(c));
+         out[1] = bi_lshift_or_i32(
+            b, hi, bi_rshift_or_i32(b, lo, zero, bi_imm_u8(32 - c), false),
+            bi_imm_u8(c));
+      } else {
+         out[0] = bi_mov_i32(b, zero);
+         out[1] = bi_lshift_or_i32(b, lo, zero, bi_imm_u8(c - 32));
+      }
+      break;
+   case nir_op_ushr:
+   case nir_op_ishr: {
+      bool arith = instr->op == nir_op_ishr;
+      if (c == 0) {
+         out[0] = lo;
+         out[1] = hi;
+      } else if (c < 32) {
+         out[0] = bi_rshift_or_i32(
+            b, lo, bi_lshift_or_i32(b, hi, zero, bi_imm_u8(32 - c)),
+            bi_imm_u8(c), false);
+         out[1] = bi_rshift_or_i32(b, hi, zero, bi_imm_u8(c), arith);
+      } else {
+         out[0] = bi_rshift_or_i32(b, hi, zero, bi_imm_u8(c - 32), arith);
+         out[1] = arith ? bi_rshift_or_i32(b, hi, zero, bi_imm_u8(31), true)
+                        : bi_mov_i32(b, zero);
+      }
+      break;
+   }
+   default:
+      UNREACHABLE("not a shift");
+   }
+
+   bi_emit_collect_to(b, dst, out, 2);
+   return true;
+}
+
 static void
 bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
 {
@@ -3020,13 +3043,19 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       break;
 
    case nir_op_ishl:
+      if (sz == 64 && bi_emit_shift64(b, instr, dst, s0))
+         break;
       bi_lshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0));
       break;
    case nir_op_ushr:
+      if (sz == 64 && bi_emit_shift64(b, instr, dst, s0))
+         break;
       bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), false);
       break;
 
    case nir_op_ishr:
+      if (sz == 64 && bi_emit_shift64(b, instr, dst, s0))
+         break;
       if (b->shader->arch >= 9)
          bi_rshift_or_to(b, sz, dst, s0, bi_zero(), bi_byte(s1, 0), true);
       else
@@ -3476,6 +3505,7 @@ bi_emit_tex_valhall(bi_builder *b, nir_tex_instr *tex)
    struct pan_va_tex_flags flags;
    STATIC_ASSERT(sizeof(tex->backend_flags) == sizeof(flags));
    memcpy(&flags, &tex->backend_flags, sizeof(flags));
+   assert(!flags.projection_enable);
 
    bi_index src0 = bi_extract(b, bi_def_index(tex_h), 0);
    bi_index src1 = bi_extract(b, bi_def_index(tex_h), 1);
@@ -4335,6 +4365,43 @@ bi_compile_variant_nir(nir_shader *nir,
       nir_print_shader(nir, stderr);
    }
 
+   /* PAN_NIR_DUMP_UBO=<file>: debug aid, off by default. Appends the final
+    * NIR of the first 24 shaders that have at least 16 load_ubo with a
+    * non-constant offset (to study UBO load vectorisation in games). */
+   const char *ubo_dump = pan_env_flag("PAN_NIR_DUMP_UBO");
+   if (ubo_dump) {
+      static simple_mtx_t dump_lock = SIMPLE_MTX_INITIALIZER;
+      static unsigned dumped;
+      unsigned n_ind = 0;
+
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                   !nir_src_is_const(intr->src[1]))
+                  n_ind++;
+            }
+         }
+      }
+
+      if (n_ind >= 16) {
+         simple_mtx_lock(&dump_lock);
+         if (dumped < 24) {
+            FILE *f = fopen(ubo_dump, "a");
+            if (f) {
+               fprintf(f, "### indirect load_ubo: %u\n", n_ind);
+               nir_print_shader(nir, f);
+               fclose(f);
+               dumped++;
+            }
+         }
+         simple_mtx_unlock(&dump_lock);
+      }
+   }
+
    ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
 
    nir_foreach_function_impl(impl, nir) {
@@ -4725,185 +4792,32 @@ bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
    ralloc_free(dominators);
 }
 
-/*
- * verbose stat printing
- * enable with BIFROST_MESA_DEBUG=statsfull
- */
-static unsigned
-percent_used(unsigned cur, unsigned max)
-{
-   return (unsigned)(0.5 + 100 * cur / (double)max);
-}
-
-static void
-report_regs(FILE *f, unsigned registers_used, unsigned uniforms_used)
-{
-   fprintf(f, "Work registers:    %u ", registers_used);
-   if (registers_used <= 32) {
-      fprintf(f, "(%u%% used at 100%% occupancy)\n",
-              percent_used(registers_used, 32));
-   } else {
-      fprintf(f, "(%u%% used at 50%% occupancy)\n",
-              percent_used(registers_used, 64));
-   }
-   fprintf(f, "Uniform registers: %u (%u%% used)\n",
-           uniforms_used,
-           percent_used(uniforms_used, 128));
-}
-
-/*
- * This function prints the pipe statistics in statval[], with `prefix` as
- * a leading message (e.g. prefix can indicate total stats, max path, etc.).
- * As a special case, if prefix is empty, only the column headings are
- * printed.
- */
-static void
-do_report_pipes(FILE *f, const char *prefix, unsigned n, const char *statname[], float statval[])
-{
-   unsigned limit_idx = 0;
-   float limit_val = statval[0];
-
-   fprintf(f, "%-25s", prefix);
-   if (*prefix == 0) {
-      /* just print column headings, no stats */
-      for (unsigned i = 0; i < n; i++) {
-         fprintf(f, " %6s", statname[i]);
-      }
-      fprintf(f, " %6s\n", "Bound");
-      return;
-   }
-   for (unsigned i = 0; i < n; i++) {
-      fprintf(f, " %6.3f", statval[i]);
-      if (statval[i] > limit_val) {
-         limit_idx = i;
-         limit_val = statval[i];
-      }
-   }
-   /* print the first thing that matches the bound */
-   char bound_str[256];
-   unsigned max_str = sizeof(bound_str) - 1; /* leave room for trailing 0 */
-   strncpy(bound_str, statname[limit_idx], max_str);
-   /* now print any others that match */
-   for (unsigned i = limit_idx + 1; i < n; i++) {
-      if (statval[i] == limit_val) {
-         strncat(bound_str, ", ", max_str);
-         strncat(bound_str, statname[i], max_str);
-      }
-   }
-   fprintf(f, " %6s\n", bound_str);
-}
-static void
-bifrost_stats_verbose(FILE *f, bi_context *ctx, const struct bifrost_stats *stats,
-                      const struct pan_shader_info *info)
-{
-   report_regs(f, stats->registers_used, stats->uniforms_used);
-   fprintf(f, "Code size:         %u bytes\n", stats->code_size);
-   fprintf(f, "Loops:             %u\n", stats->loops);
-   fprintf(f, "Spills/fills:      %u/%u\n", stats->spills, stats->fills);
-   fprintf(f, "Stack size:        %u bytes\n", ctx->info.tls_size);
-
-   /* now print instruction statistics */
-   static const char *statname[] = {
-      "A", "LS", "V", "T"
-   };
-   float statval[] = {
-      stats->arith, stats->ldst, stats->v, stats->t,
-   };
-   unsigned n = ARRAY_SIZE(statname);
-   assert(n == ARRAY_SIZE(statval));
-
-   /* special case, empty prefix prints column headings */
-   do_report_pipes(f, "", n, statname, statval);
-   do_report_pipes(f, "Total instruction cycles:", n, statname, statval);
-   fprintf(f, "\nA = Arithmetic, LS = Load/Store, V = Varying, T = Texture\n");
-}
-
-static void
-valhall_stats_verbose(FILE *f, bi_context *ctx, const struct valhall_stats *stats,
-                      const struct pan_shader_info *info)
-{
-   struct valhall_stats min_stats = { 0 };
-   struct valhall_stats max_stats = { 0 };
-
-   report_regs(f, stats->registers_used, stats->uniforms_used);
-   fprintf(f, "Code size:         %u bytes\n", stats->code_size);
-   fprintf(f, "Loops:             %u\n", stats->loops);
-   fprintf(f, "Spills/fills:      %u/%u\n", stats->spills, stats->fills);
-   fprintf(f, "Stack size:        %u bytes\n", ctx->info.tls_size);
-
-   va_gather_stats(ctx, stats->code_size, &min_stats, GATHER_STATS_MIN);
-   va_gather_stats(ctx, stats->code_size, &max_stats, GATHER_STATS_MAX);
-
-   /* now print instruction statistics */
-   static const char *statname[] = {
-      "A", "FMA", "CVT", "SFU", "LS", "V", "T"
-   };
-   float statval[] = {
-      stats->alu, stats->fma, stats->cvt, stats->sfu, stats->ls, stats->v, stats->t,
-   };
-   float min_statval[] = {
-      min_stats.alu, min_stats.fma, min_stats.cvt, min_stats.sfu,
-      min_stats.ls, min_stats.v, min_stats.t,
-   };
-   float max_statval[] = {
-      max_stats.alu, max_stats.fma, max_stats.cvt, max_stats.sfu,
-      max_stats.ls, max_stats.v, max_stats.t,
-   };
-   unsigned n = ARRAY_SIZE(statval);
-   assert(n == ARRAY_SIZE(statname));
-   do_report_pipes(f, "", n, statname, statval);
-   do_report_pipes(f, "Total instruction cycles:", n, statname, statval);
-   do_report_pipes(f, "Shortest path cycles:", n, statname, min_statval);
-   do_report_pipes(f, "Longest path cycles:", n, statname, max_statval);
-   fprintf(f, "\nA = Arithmetic, FMA = Arith FMA, CVT = Arith CVT, SFU = Arith SFU\n");
-   fprintf(f, "LS = Load/Store, V = Varying, T = Texture\n");
-}
-
-static const char *bool_str(bool x) {
-   return x ? "true" : "false";
-}
-
 static void
 pan_stats_verbose(FILE *f, const char *prefix, bi_context *ctx, const struct pan_stats *stats,
                   const struct pan_shader_info *info)
 {
-   const struct pan_model *model = pan_get_model(ctx->inputs->gpu_id, ctx->inputs->gpu_variant);
-   unsigned arch = (ctx->arch > 14) ? 0 : ctx->arch;
-   const char *archname[] = {
-      "Unknown",              /* 0 must always be "Unknown" */
-      "Lima", "Lima", "Lima", /* 1-3 */
-      "Utgard", "Midgard", "Bifrost", "Bifrost", /* 4-7 */
-      "Valhall", "Valhall", "Valhall", "Valhall", /* 8-11 */
-      "Arm 5th Gen", "Arm 5th Gen", "Arm 5th Gen" /* 12-14 */
-   };
+   pan_stats_verbose_prologue(f, prefix, ctx->inputs->gpu_id,
+                              ctx->inputs->gpu_variant, ctx->arch);
 
-   fprintf(f, "\n");
-   fprintf(f, "Model: %s\n", model->name);
-   fprintf(f, "Shader type: %s\n", prefix);
-      fprintf(f, "Architecture: %s\n", archname[arch]);
    switch (stats->isa) {
-   case PAN_STAT_VALHALL:
-      valhall_stats_verbose(f, ctx, &stats->valhall, info);
+   case PAN_STAT_VALHALL: {
+      unsigned code_size = stats->valhall.code_size;
+      struct valhall_stats min_stats = { 0 };
+      struct valhall_stats max_stats = { 0 };
+      va_gather_stats(ctx, code_size, &min_stats, GATHER_STATS_MIN);
+      va_gather_stats(ctx, code_size, &max_stats, GATHER_STATS_MAX);
+
+      pan_valhall_stats_verbose(f, &stats->valhall, &min_stats, &max_stats,
+                                ctx->info.tls_size);
       break;
+   }
    case PAN_STAT_BIFROST:
-      bifrost_stats_verbose(f, ctx, &stats->bifrost, info);
+      pan_bifrost_stats_verbose(f, &stats->bifrost, ctx->info.tls_size);
       break;
    default:
       pan_stats_fprintf(f, prefix, stats);
       break;
    }
-   fprintf(f, "\n");
-   fprintf(f, "Shader properties\n");
-   fprintf(f, "=================\n");
-   fprintf(f, "Contains barrier: %s\n", bool_str(info->contains_barrier));
-   switch (info->stage) {
-   case MESA_SHADER_FRAGMENT:
-      fprintf(f, "Has side-effects: %s\n", bool_str(info->fs.sidefx));
-      fprintf(f, "Modifies coverage: %s\n", bool_str(info->fs.writes_coverage));
-      fprintf(f, "Reads color buffer: %s\n", bool_str(info->fs.outputs_read != 0));
-      break;
-   default:
-      break;
-   }
-   fprintf(f, "\n");
+
+   pan_stats_verbose_epilogue(f, info);
 }

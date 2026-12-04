@@ -1,16 +1,18 @@
 Ziqu PanVK for Mali-G57 JM
 
-This experimental Android package is based on JimVulkan/Mesa commit
-fb3b49d016544c19d83e558462f2d29470e77c28 (Mesa 26.3.0-devel) and the local
-JimVulkan G57 v9 job-manager port patch. Upstream source copyright notices and
-per-file licenses are retained.
+This experimental Android package is based on Mesa upstream commit
+feeadb5f55f4ba14a5c5ddc84ba20177e419cffb (Mesa 26.3.0-devel) and the
+FourFectVK Test9 patch stack from Noysz/panvk-g99-jm source commit
+7f28e47db6e50215fbe2935cecaf048f23d6dbfb. Upstream source copyright notices
+and per-file licenses are retained.
 
-The project-specific port and packaging changes do not relicense Mesa or
-third-party code. Android platform stub headers are from the Android Open
-Source Project and are Apache-2.0 licensed. Kbase UAPI headers retain their
-GPL-2.0 WITH Linux-syscall-note license. Further notices and license texts are
-included in THIRD_PARTY_NOTICES.md, licenses/, and LICENSES/.
+The project-specific packaging and Android logging changes do not relicense
+Mesa or third-party code. Android platform stub headers are from the Android
+Open Source Project and are Apache-2.0 licensed. Kbase UAPI headers retain
+their GPL-2.0 WITH Linux-syscall-note license. Further notices and license
+texts are included in THIRD_PARTY_NOTICES.md and the Mesa source licenses.
 
-This build has not been tested on a physical Mali-G57 device. No device
-compatibility or stability is implied. The package is not affiliated with or
-endorsed by Arm, MediaTek, Google, Samsung, or the Mesa project.
+This migrated source has not been built or tested on a physical Mali-G57
+device. No device compatibility or stability is implied. The package is not
+affiliated with or endorsed by Arm, MediaTek, Google, Samsung, or the Mesa
+project.

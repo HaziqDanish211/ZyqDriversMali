@@ -9,14 +9,16 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "../../lib/pan_trace_gate.h"
 #include "genxml/gen_macros.h"
 
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
-#include "panvk_v7_knobs.h"
-#include "util/log.h"
+#if PAN_ARCH == 9
+#include "libpan_copy.h"
+#include "draw_helper.h"
+#include "panvk_cmd_precomp.h"
+#endif
 #include "panvk_cmd_desc_state.h"
 #include "panvk_cmd_draw.h"
 #include "panvk_cmd_frame_shaders.h"
@@ -34,19 +36,31 @@
 #include "pan_props.h"
 #include "pan_samples.h"
 
+#include "drm-uapi/drm_fourcc.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
+#include "pan_v9_trace.h"
+#include "panfrost/lib/pan_env.h"
 
-/* ---- PANVK_TRACE gate: debug fprintf(stderr) only when PANVK_TRACE=1 ---- */
-#include <stdio.h>
-#include <stdlib.h>
-#ifdef PANVK_TRACE_BUILD
-static inline int panvk_trace_on_(void) { static int v = -1; if (v < 0) { const char *e = getenv("PANVK_TRACE"); v = (e && e[0] == '1'); } return v; }
-#else
-#define panvk_trace_on_() 0
-#endif
-#define fprintf(f, ...) (((f) == stderr && !panvk_trace_on_()) ? 0 : fprintf(f, __VA_ARGS__))
-/* ---- end gate ---- */
+static void
+panvk_debug_dump_blob(const char *name, const void *ptr, size_t size,
+                      uint64_t gpu)
+{
+   const uint8_t *b = ptr;
+
+   PAN_V9_TRACE( "[PANVK_DEBUG_%s] gpu=0x%llx size=%zu\\n",
+           name, (unsigned long long)gpu, size);
+
+   for (size_t row = 0; row < size; row += 16) {
+      PAN_V9_TRACE( "[PANVK_DEBUG_%s] +%03zu:", name, row);
+      size_t end = row + 16 < size ? row + 16 : size;
+
+      for (size_t i = row; i < end; i++)
+         PAN_V9_TRACE( " %02x", b[i]);
+
+      PAN_V9_TRACE( "\\n");
+   }
+}
 
 static VkResult
 panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
@@ -58,23 +72,12 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
    if (!job_ptr.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   (void)0;
-   int minx = fb->tiling_area_px.min_x;
-   int miny = fb->tiling_area_px.min_y;
-   int maxx = fb->tiling_area_px.max_x;
-   int maxy = fb->tiling_area_px.max_y;
-   if (maxx <= minx)
-      maxx = minx + 1;
-   if (maxy <= miny)
-      maxy = miny + 1;
-   if (fb->width_px <= 1 || fb->height_px <= 1) {
-      (void)0;
-   }
    pan_section_pack(job_ptr.cpu, FRAGMENT_JOB, PAYLOAD, payload) {
-      payload.bound_min_x = minx >> MALI_TILE_SHIFT;
-      payload.bound_min_y = miny >> MALI_TILE_SHIFT;
-      payload.bound_max_x = maxx >> MALI_TILE_SHIFT;
-      payload.bound_max_y = maxy >> MALI_TILE_SHIFT;
+      assert(pan_fb_bbox_is_valid(fb->tiling_area_px));
+      payload.bound_min_x = fb->tiling_area_px.min_x >> MALI_TILE_SHIFT;
+      payload.bound_min_y = fb->tiling_area_px.min_y >> MALI_TILE_SHIFT;
+      payload.bound_max_x = fb->tiling_area_px.max_x >> MALI_TILE_SHIFT;
+      payload.bound_max_y = fb->tiling_area_px.max_y >> MALI_TILE_SHIFT;
 
       payload.framebuffer = fbd;
    }
@@ -86,54 +89,251 @@ panvk_cmd_prepare_fragment_job(struct panvk_cmd_buffer *cmdbuf, uint64_t fbd)
 
    pan_jc_add_job(&batch->frag_jc, MALI_JOB_TYPE_FRAGMENT, false, false, 0, 0,
                   &job_ptr, false);
+
+   panvk_debug_dump_blob("FRAGJOB", job_ptr.cpu,
+                         pan_size(FRAGMENT_JOB), job_ptr.gpu);
+
    util_dynarray_append(&batch->jobs, job_ptr.cpu);
    return VK_SUCCESS;
 }
 
-static void cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf);
-
-void
-panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
+static bool
+tls_per_batch(void)
 {
-#if PAN_ARCH < 9
-   /* jm-v7 100: availability of the occlusion queries ended in this batch,
-    * in an after_frag batch of its own so it follows the fragment job that
-    * finished counting.
-    */
-   const uint32_t n = cmdbuf->state.gfx.v7_query_end_count;
-   if (n && cmdbuf->cur_batch) {
-      uint64_t ends[PANVK_V7_MAX_DEFERRED_QUERY_ENDS];
-      memcpy(ends, cmdbuf->state.gfx.v7_query_ends, n * sizeof(ends[0]));
-      cmdbuf->state.gfx.v7_query_end_count = 0;
+   static int v = -1;
+   if (v < 0)
+      v = pan_env_flag("PANVK_TLS_PER_BATCH") != NULL;
+   return v;
+}
 
-      cmd_close_batch_impl(cmdbuf);
+#if PAN_ARCH == 9
+/* PANVK_UBO_PUSH: hand the entries recorded for this batch to its
+ * panlib_ubo_gather job (see panvk_vX_cmd_push_constant.c). */
+static void
+panvk_ubo_gather_close(struct panvk_cmd_buffer *cmdbuf,
+                       struct panvk_batch *batch)
+{
+   struct panlib_ubo_gather *hdr = batch->ubo_gather.hdr;
+   const unsigned n = util_dynarray_num_elements(&batch->ubo_gather.words,
+                                                 struct panlib_ubo_word);
 
-      struct panvk_batch *batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
-      batch->after_frag = true;
-      for (uint32_t i = 0; i < n; i++) {
-         struct pan_ptr job =
-            pan_pool_alloc_desc(&cmdbuf->desc_pool.base, WRITE_VALUE_JOB);
-         if (!job.gpu)
-            break;
-         pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, payload) {
-            payload.type = MALI_WRITE_VALUE_TYPE_IMMEDIATE_32;
-            payload.address = ends[i];
-            payload.immediate_value = 1;
-         };
-         pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_WRITE_VALUE, true, false,
-                        0, 0, &job, false);
-         util_dynarray_append(&batch->jobs, job.cpu);
+   if (hdr && n) {
+      struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, n * sizeof(struct panlib_ubo_word), 16);
+
+      if (mem.gpu) {
+         memcpy(mem.cpu, batch->ubo_gather.words.data,
+                n * sizeof(struct panlib_ubo_word));
+         hdr->words = mem.gpu;
+         hdr->count = n;
       }
-      cmd_close_batch_impl(cmdbuf);
-      return;
    }
-   cmdbuf->state.gfx.v7_query_end_count = 0;
-#endif
-   cmd_close_batch_impl(cmdbuf);
+   util_dynarray_fini(&batch->ubo_gather.words);
+   batch->ubo_gather.hdr = NULL;
+   batch->ubo_gather.job_index = 0;
+}
+
+static struct mali_job_header_packed *
+panvk_cond_job_cpu(struct panvk_cmd_buffer *cmdbuf, uint64_t gpu)
+{
+   struct list_head *lists[] = {&cmdbuf->desc_pool.bos,
+                                &cmdbuf->desc_pool.big_bos};
+   for (unsigned i = 0; i < ARRAY_SIZE(lists); i++) {
+      list_for_each_entry(struct panvk_priv_bo, bo, lists[i], node) {
+         if (gpu >= bo->addr.dev &&
+             gpu - bo->addr.dev <= pan_kmod_bo_size(bo->bo) - pan_size(JOB_HEADER))
+            return (void *)((uint8_t *)bo->addr.host + gpu - bo->addr.dev);
+      }
+   }
+   UNREACHABLE("Conditional job outside descriptor pool");
 }
 
 static void
-cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
+panvk_cond_render_dirty(struct panvk_cmd_buffer *cmdbuf)
+{
+   gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+   gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+   compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
+}
+
+static void
+panvk_cond_render_open(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   assert(batch && !batch->cond_render.job);
+
+   struct pan_ptr list =
+      panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(uint64_t), 8);
+   if (!list.gpu)
+      return;
+   *(uint64_t *)list.cpu = 0;
+
+   const unsigned before = batch->vtc_jc.job_index;
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+   const uint64_t addr = cmdbuf->state.cond_render.enabled
+                            ? cmdbuf->state.cond_render.addr
+                            : cmdbuf->state.cond_render.inherited_addr;
+   const bool inverted = cmdbuf->state.cond_render.enabled
+                            ? cmdbuf->state.cond_render.inverted
+                            : cmdbuf->state.cond_render.inherited_inverted;
+   panlib_v9_cond_render(
+      &ctx, panlib_1d(1),
+      PANLIB_BARRIER_JM_BARRIER | PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+      addr, inverted, list.gpu);
+   if (batch->vtc_jc.job_index != before + 1) {
+      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_UNKNOWN);
+      return;
+   }
+   batch->cond_render.job = batch->vtc_jc.prev_job;
+   batch->cond_render.index = batch->vtc_jc.job_index;
+   batch->cond_render.list = list.cpu;
+}
+
+static void
+panvk_cond_render_close(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   if (!batch || !batch->cond_render.job)
+      return;
+
+   panvk_ubo_gather_close(cmdbuf, batch);
+   pan_unpack(batch->cond_render.job, JOB_HEADER, pred);
+   const unsigned count = batch->vtc_jc.job_index - pred.index;
+   struct pan_ptr list = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, (1 + 2 * count) * sizeof(uint64_t), 8);
+   if (!list.gpu)
+      return;
+   uint64_t *entries = list.cpu;
+   entries[0] = 0;
+   for (uint64_t next = pred.next; next;) {
+      struct mali_job_header_packed *job = panvk_cond_job_cpu(cmdbuf, next);
+      pan_unpack(job, JOB_HEADER, h);
+      if (job != batch->cond_render.unconditional_job) {
+         assert(entries[0] < count);
+         entries[1 + 2 * entries[0]] = next;
+         entries[2 + 2 * entries[0]] = h.type;
+         entries[0]++;
+
+         if (!h.dependency_1)
+            h.dependency_1 = pred.index;
+         else if (!h.dependency_2)
+            h.dependency_2 = pred.index;
+         else if (h.dependency_1 < pred.index && h.dependency_2 < pred.index)
+            h.barrier = true;
+         pan_pack(job, JOB_HEADER, cfg) {
+            cfg = h;
+         }
+      }
+      next = h.next;
+   }
+   *batch->cond_render.list = list.gpu;
+   memset(&batch->cond_render, 0, sizeof(batch->cond_render));
+   panvk_cond_render_dirty(cmdbuf);
+}
+
+void
+panvk_per_arch(cmd_cond_render_begin)(struct panvk_cmd_buffer *cmdbuf)
+{
+   assert(!cmdbuf->state.cond_render.active);
+   if (!cmdbuf->state.cond_render.enabled && !cmdbuf->state.cond_render.inherited)
+      return;
+
+   if (cmdbuf->cur_batch &&
+       cmdbuf->cur_batch->vtc_jc.job_index + 32 >= UINT16_MAX)
+      panvk_per_arch(cmd_close_batch)(cmdbuf);
+   if (cmdbuf->cur_batch)
+      panvk_ubo_gather_close(cmdbuf, cmdbuf->cur_batch);
+   panvk_cond_render_dirty(cmdbuf);
+   cmdbuf->state.cond_render.active = true;
+   if (cmdbuf->cur_batch)
+      panvk_cond_render_open(cmdbuf);
+   else
+      panvk_per_arch(cmd_open_batch)(cmdbuf);
+}
+
+void
+panvk_per_arch(cmd_cond_render_end)(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!cmdbuf->state.cond_render.active)
+      return;
+   panvk_cond_render_close(cmdbuf);
+   cmdbuf->state.cond_render.active = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdBeginConditionalRendering2EXT)(
+   VkCommandBuffer commandBuffer,
+   const VkConditionalRenderingBeginInfo2EXT *pConditionalRenderingBegin)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   cmdbuf->state.cond_render.enabled = true;
+   cmdbuf->state.cond_render.addr =
+      pConditionalRenderingBegin->addressRange.address;
+   cmdbuf->state.cond_render.inverted =
+      pConditionalRenderingBegin->flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdEndConditionalRenderingEXT)(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   cmdbuf->state.cond_render.enabled = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
+                                   uint32_t commandBufferCount,
+                                   const VkCommandBuffer *pCommandBuffers)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, primary, commandBuffer);
+   const struct vk_device_dispatch_table *disp =
+      primary->vk.base.device->command_dispatch_table;
+   const __typeof__(primary->state.cond_render) saved = primary->state.cond_render;
+   assert(!saved.active);
+
+   for (uint32_t i = 0; i < commandBufferCount; i++) {
+      VK_FROM_HANDLE(panvk_cmd_buffer, secondary, pCommandBuffers[i]);
+
+      primary->state.cond_render.enabled = false;
+      primary->state.cond_render.inherited = saved.enabled || saved.inherited;
+      primary->state.cond_render.inherited_addr =
+         saved.enabled ? saved.addr : saved.inherited_addr;
+      primary->state.cond_render.inherited_inverted =
+         saved.enabled ? saved.inverted : saved.inherited_inverted;
+
+      vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
+      assert(!primary->state.cond_render.active);
+      primary->state.cond_render = saved;
+   }
+}
+#endif
+
+static void
+panvk_destroy_batch(struct panvk_cmd_buffer *cmdbuf, struct panvk_batch *batch)
+{
+   if (batch->query_batch)
+      panvk_destroy_batch(cmdbuf, batch->query_batch);
+   util_dynarray_fini(&batch->jobs);
+   util_dynarray_fini(&batch->event_ops);
+#if PAN_ARCH == 9
+   util_dynarray_fini(&batch->ubo_gather.words);
+   util_dynarray_fini(&batch->vertex_jobs);
+#endif
+   vk_free(&cmdbuf->vk.pool->alloc, batch);
+}
+
+static void
+panvk_close_query_batch(struct panvk_cmd_buffer *cmdbuf,
+                       struct panvk_batch *batch)
+{
+   if (batch->query_batch) {
+      list_addtail(&batch->query_batch->node, &cmdbuf->batches);
+      batch->query_batch = NULL;
+   }
+}
+
+void
+panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
 
@@ -142,11 +342,17 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
 
    assert(batch);
 
+#if PAN_ARCH == 9
+   panvk_cond_render_close(cmdbuf);
+   panvk_ubo_gather_close(cmdbuf, batch);
+#endif
+
    if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job) {
       if (util_dynarray_num_elements(&batch->event_ops,
                                      struct panvk_cmd_event_op) == 0) {
          /* Content-less batch, let's drop it */
-         vk_free(&cmdbuf->vk.pool->alloc, batch);
+         panvk_close_query_batch(cmdbuf, batch);
+         panvk_destroy_batch(cmdbuf, batch);
       } else {
          /* Batch has no jobs but is needed for synchronization, let's add a
           * NULL job so the SUBMIT ioctl doesn't choke on it.
@@ -160,11 +366,9 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
          }
 
          list_addtail(&batch->node, &cmdbuf->batches);
+         panvk_close_query_batch(cmdbuf, batch);
       }
       cmdbuf->cur_batch = NULL;
-#if PAN_ARCH < 9
-      cmdbuf->state.gfx.xfb.last_job = 0;
-#endif
       return;
    }
 
@@ -182,47 +386,35 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
 
       unsigned size = pan_get_total_stack_size(batch->tlsinfo.tls.size,
                                                thread_tls_alloc, core_id_range);
-      /* jm-v7 107: reuse this half's buffer when it is large enough. */
-      const unsigned h = batch->heap_half & 1;
-      if (panvk_v7_tls_share() && cmdbuf->tls_half[h].tls_ptr &&
-          cmdbuf->tls_half[h].tls_size >= size) {
-         batch->tlsinfo.tls.ptr = cmdbuf->tls_half[h].tls_ptr;
+      batch->tls_total_size = size;
+      /* PATCH: reuse the command buffer's scratch when it is big enough
+       * (see panvk_cmd_buffer.h). A smaller per-thread size in the TLS
+       * descriptor only uses the start of a larger buffer.
+       * PANVK_TLS_PER_BATCH=1 keeps one buffer per batch (control). */
+      if (!tls_per_batch() && cmdbuf->state.scratch.tls_size >= size) {
+         batch->tlsinfo.tls.ptr = cmdbuf->state.scratch.tls_ptr;
       } else {
-         batch->tlsinfo.tls.ptr = panvk_cmd_alloc_tls_mem(cmdbuf, size);
+         batch->tlsinfo.tls.ptr =
+            panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
          if (batch->tlsinfo.tls.ptr) {
-            cmdbuf->tls_half[h].tls_ptr = batch->tlsinfo.tls.ptr;
-            cmdbuf->tls_half[h].tls_size = size;
-         }
-         static unsigned tls_logged;
-         if (tls_logged < 4) {
-            tls_logged++;
-            mesa_logi("panvk: v%u batch TLS %u KiB (stack %u B/thread), "
-                      "half %u%s", PAN_ARCH, size >> 10,
-                      batch->tlsinfo.tls.size, h,
-                      panvk_v7_tls_share() ? ", shared per half" : "");
+            cmdbuf->state.scratch.tls_ptr = batch->tlsinfo.tls.ptr;
+            cmdbuf->state.scratch.tls_size = size;
          }
       }
    }
 
    if (batch->tlsinfo.wls.size) {
       assert(batch->wls_total_size);
-      const unsigned h = batch->heap_half & 1;
-      if (panvk_v7_tls_share() && cmdbuf->tls_half[h].wls_ptr &&
-          cmdbuf->tls_half[h].wls_size >= batch->wls_total_size) {
-         batch->tlsinfo.wls.ptr = cmdbuf->tls_half[h].wls_ptr;
+      if (!tls_per_batch() &&
+          cmdbuf->state.scratch.wls_size >= batch->wls_total_size) {
+         batch->tlsinfo.wls.ptr = cmdbuf->state.scratch.wls_ptr;
       } else {
          batch->tlsinfo.wls.ptr =
-            panvk_cmd_alloc_tls_mem(cmdbuf, batch->wls_total_size);
+            panvk_cmd_alloc_dev_mem(cmdbuf, tls, batch->wls_total_size, 4096)
+               .gpu;
          if (batch->tlsinfo.wls.ptr) {
-            cmdbuf->tls_half[h].wls_ptr = batch->tlsinfo.wls.ptr;
-            cmdbuf->tls_half[h].wls_size = batch->wls_total_size;
-         }
-         static unsigned wls_logged;
-         if (wls_logged < 4) {
-            wls_logged++;
-            mesa_logi("panvk: v%u batch WLS %u KiB, half %u%s", PAN_ARCH,
-                      (unsigned)(batch->wls_total_size >> 10), h,
-                      panvk_v7_tls_share() ? ", shared per half" : "");
+            cmdbuf->state.scratch.wls_ptr = batch->tlsinfo.wls.ptr;
+            cmdbuf->state.scratch.wls_size = batch->wls_total_size;
          }
       }
    }
@@ -261,8 +453,40 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
       VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
          cmdbuf, &render->fb.layout, fbd_info.load,
          render->fb.needs_store ? &render->fb.resolve : NULL, &fs);
-      if (result != VK_SUCCESS)
+      if (result != VK_SUCCESS) {
+         cmdbuf->cur_batch = NULL;
          return;
+      }
+
+      if (dev->frame_prof.passes) {
+         const struct pan_fb_layout *l = &render->fb.layout;
+         const struct pan_fb_load *ld = fbd_info.load;
+         const struct pan_fb_store *st = fbd_info.store;
+         struct panvk_frame_prof_pass *pp = &batch->prof;
+
+         pp->width = MIN2(l->width_px, UINT16_MAX);
+         pp->height = MIN2(l->height_px, UINT16_MAX);
+         pp->tile_px = MIN2(l->tile_size_px, UINT16_MAX);
+         pp->samples = l->sample_count;
+         pp->rts = l->rt_count;
+         pp->zs = l->z_format != PIPE_FORMAT_NONE ||
+                  l->s_format != PIPE_FORMAT_NONE;
+         pp->cont = !render->fb.needs_load;
+         for (unsigned i = 0; i < l->rt_count && i < PAN_MAX_RTS; i++) {
+            pp->loads += ld->rts[i].in_bounds_load == PAN_FB_LOAD_IMAGE;
+            if (st->rts[i].store) {
+               pp->stores++;
+               const struct pan_image *img =
+                  st->rts[i].iview
+                     ? pan_image_view_get_plane(st->rts[i].iview, 0).image
+                     : NULL;
+               pp->afbc += img && drm_is_afbc(img->props.modifier);
+            }
+         }
+         pp->loads += (ld->z.in_bounds_load == PAN_FB_LOAD_IMAGE) +
+                      (ld->s.in_bounds_load == PAN_FB_LOAD_IMAGE);
+         pp->stores += st->zs.store + st->s.store;
+      }
 
       uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
       assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
@@ -285,10 +509,15 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
 
          fbd_info.layer = layer_id;
          fbd_info.frame_shaders = fs;
-         /* Bifrost has one set of pre/post frame DCDs per layer, v9 one set
-          * for all layers (alloc_pre_post_dcds()), the frame shaders read
-          * the layer from the FBD frame argument. */
-         if (PAN_ARCH < 9)
+         /* Bifrost has one set of pre/post frame DCDs per layer. v9 has one
+          * set for all layers (alloc_pre_post_dcds() allocates 3 * 1 and the
+          * frame shader reads the layer from the FBD frame argument), so on
+          * v9 the per-layer offset pointed past the allocation. That went
+          * unnoticed while only layer 0 received geometry: the preload runs
+          * in "intersect" mode, i.e. only on tiles with primitives. With
+          * layered rendering, the fragment job of layer 1 was TERMINATED
+          * (CTS indirect_draw_multiview, multiview.masks with LOAD). */
+         if (PAN_ARCH < 9 || pan_env_flag("PANVK_V9_DCD_PER_LAYER"))
             fbd_info.frame_shaders.dcd_pointer += layer_id * 3 * pan_size(DRAW);
 
          const struct pan_fb_descs fb_descs = {
@@ -300,7 +529,12 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
          };
          tagged_fbd_ptr |= GENX(pan_emit_fb_desc)(&fbd_info, &fb_descs);
 
-         /* fontatlas8: no FBD hex dump */
+         panvk_debug_dump_blob("FBD", fbd.cpu,
+                               batch->fb.desc_stride, fbd.gpu);
+         PAN_V9_TRACE(
+                 "[PANVK_DEBUG_FBD] tagged_ptr=0x%llx stride=%u\n",
+                 (unsigned long long)tagged_fbd_ptr,
+                 batch->fb.desc_stride);
 
          result = panvk_cmd_prepare_fragment_job(cmdbuf, tagged_fbd_ptr);
          if (result != VK_SUCCESS)
@@ -311,11 +545,8 @@ cmd_close_batch_impl(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf->state.gfx.render.fb.needs_load = false;
    }
 
+   panvk_close_query_batch(cmdbuf, batch);
    cmdbuf->cur_batch = NULL;
-#if PAN_ARCH < 9
-   /* Job indices belong to a batch's chain. */
-   cmdbuf->state.gfx.xfb.last_job = 0;
-#endif
 }
 
 VkResult
@@ -339,13 +570,9 @@ panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf)
    fbd_size = ALIGN_POT(fbd_size, pan_alignment(RENDER_TARGET)) +
               (fb->rt_count * pan_size(RENDER_TARGET));
 
-#if PAN_ARCH != 9
-   /* TODO(v9): fb.bo_count/bos tracking not implemented for arch 9,
-    * see cmd_close_batch stub above. */
    batch->fb.bo_count = cmdbuf->state.gfx.render.fb.bo_count;
    memcpy(batch->fb.bos, cmdbuf->state.gfx.render.fb.bos,
           batch->fb.bo_count * sizeof(batch->fb.bos[0]));
-#endif /* PAN_ARCH != 9 */
 
    batch->fb.desc =
       panvk_cmd_alloc_dev_mem(cmdbuf, desc, fbd_size * batch->fb.layer_count,
@@ -368,19 +595,6 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
    }
 
    return VK_SUCCESS;
-}
-
-/* v67b: vertex/tiler work overlaps the previous pass (PANVK_OVERLAP=0: off) */
-#include <stdlib.h>
-static __attribute__((unused)) bool
-panvk_overlap_enabled(void)
-{
-   static int on = -1;
-   if (on < 0) {
-      const char *e = getenv("PANVK_OVERLAP");
-      on = !(e && e[0] == '0');
-   }
-   return on;
 }
 
 VkResult
@@ -411,64 +625,55 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
       batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer_idx);
 
    pan_pack(&batch->tiler.heap_templ, TILER_HEAP, cfg) {
-#if PAN_ARCH == 9
-      /* Each overlap half gets its own heap. Top is the end of the first
-       * 2 MiB chunk, not of the region: the tiler takes chunks from both
-       * Bottom and Top, and kbase GROW_ON_GPF commits every page up to the
-       * faulting one, so a Top at the region end committed all of it on the
-       * first top-side allocation (bmdhacks/malisx2, MIT). */
-      if (panvk_overlap_enabled()) { /* v67b */
-         static unsigned next_half;
-         batch->heap_half = __atomic_fetch_add(&next_half, 1, __ATOMIC_RELAXED) & 1;
-      }
-      const struct panvk_priv_bo *heap =
-         batch->heap_half ? dev->tiler_heap2 : dev->tiler_heap;
-      cfg.size = pan_kmod_bo_size(heap->bo);
-      cfg.base = heap->addr.dev;
-      cfg.bottom = heap->addr.dev;
-      cfg.top = cfg.base + MIN2(cfg.size, 2 * 1024 * 1024);
-#else
       cfg.size = pan_kmod_bo_size(dev->tiler_heap->bo);
       cfg.base = dev->tiler_heap->addr.dev;
       cfg.bottom = dev->tiler_heap->addr.dev;
       cfg.top = cfg.base + cfg.size;
-      if (dev->tiler_heap2) {
-         /* jm-v7 099: one BO per overlap half (panvk_v7_split_heap()). */
-         static unsigned next_half;
-         batch->heap_half =
-            __atomic_fetch_add(&next_half, 1, __ATOMIC_RELAXED) & 1;
-         const struct panvk_priv_bo *heap =
-            batch->heap_half ? dev->tiler_heap2 : dev->tiler_heap;
-         cfg.size = pan_kmod_bo_size(heap->bo);
-         cfg.base = heap->addr.dev;
-         cfg.bottom = cfg.base;
-         cfg.top = cfg.base + cfg.size;
-      } else if (panvk_overlap_enabled()) { /* v67b */
-         static unsigned next_half;
-         batch->heap_half = __atomic_fetch_add(&next_half, 1, __ATOMIC_RELAXED) & 1;
-         const uint64_t half = (uint64_t)cfg.size / 2;
-         cfg.size = half;
-         cfg.base += batch->heap_half * half;
-         cfg.bottom = cfg.base;
-         cfg.top = cfg.base + half;
-      }
+#if PAN_ARCH == 9
+      if (dev->tiler_heap->bo->flags & PAN_KMOD_BO_FLAG_TILER_HEAP)
+         cfg.top = cfg.base + MIN2(cfg.size, PAN_KMOD_TILER_HEAP_CHUNK_SIZE);
 #endif
    }
 
    pan_pack(&batch->tiler.ctx_templ, TILER_CONTEXT, cfg) {
-      /* jm-v7 099: with a split heap on v6/v7 this is the size of one
-       * half's BO, the heap the batch really has.
-       */
       cfg.hierarchy_mask = panvk_select_tiler_hierarchy_mask(
          phys_dev, &cmdbuf->state.gfx, pan_kmod_bo_size(dev->tiler_heap->bo));
+
+      /* PANVK_TILER_HMASK=<mask>: replace the hierarchy mask (bit n = bins
+       * of 16 << n pixels). G57 reports 8 levels, so we enable all of them
+       * (0xff); the system driver uses 0xaa (32/128/512/2048) in Tomb
+       * Raider. Off by default (A/B knob). The top bit is always kept so
+       * one level still covers the whole framebuffer. */
+      static int hmask_override = -1;
+      if (hmask_override < 0) {
+         const char *v = pan_env_flag("PANVK_TILER_HMASK");
+         hmask_override = v ? (int)(strtoul(v, NULL, 0) & 0xff) : 0;
+      }
+      if (hmask_override)
+         cfg.hierarchy_mask = hmask_override | 0x80;
       cfg.fb_width = fb->width_px;
       cfg.fb_height = fb->height_px;
       cfg.heap = batch->tiler.heap_desc.gpu;
       cfg.sample_pattern = pan_sample_pattern(fb->sample_count);
 #if PAN_ARCH >= 9
+      /* Valhall selects the provoking vertex in the tiler context rather than
+       * per-draw. jm_emit_tiler_desc() in src/gallium/drivers/panfrost/pan_jm.c
+       * sets this under the same #if; without it the tiler uses the wrong
+       * winding for the first vertex. */
       cfg.first_provoking_vertex =
-         cmdbuf->state.gfx.render.first_provoking_vertex != U_TRISTATE_NO;
+         cmdbuf->state.gfx.render.first_provoking_vertex == U_TRISTATE_YES;
 #endif
+   }
+
+   {
+      PAN_V9_TRACE( "[PANVK_DEBUG_TILERCTX] 192 byte Tiler Context desc:");
+      uint8_t *tcb = (uint8_t *)&batch->tiler.ctx_templ;
+      for (int i = 0; i < 192; i++) PAN_V9_TRACE( " %02x", tcb[i]);
+      PAN_V9_TRACE( "\n");
+      PAN_V9_TRACE( "[PANVK_DEBUG_TILERHEAP] 32 byte Tiler Heap desc:");
+      uint8_t *thb = (uint8_t *)&batch->tiler.heap_templ;
+      for (int i = 0; i < 32; i++) PAN_V9_TRACE( " %02x", thb[i]);
+      PAN_V9_TRACE( "\n");
    }
 
    memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
@@ -487,9 +692,13 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
 out_set_layer_ctx:
    if (PAN_ARCH >= 9) {
       batch->tiler.ctx.valhall.desc = tiler_desc;
-      /* One tiler context per layer, primitives land in internal layer 0
-       * of their own context (the VS drops the hardware layer write), so
-       * the FBD of layer N must select list N - N = 0. */
+      /* JM v9 uses one tiler context per layer and drops the hardware layer
+       * write (lower_layer_writes), so every primitive lands in internal
+       * layer 0 of its own context. The FBD picks the primitive list with
+       * internal_layer_index = layer - layer_offset (pan_emit_fbd), which
+       * must therefore be 0. With layer_offset left at 0 the fragment job of
+       * layer N read list N of a one-layer context: empty for N = 1, and the
+       * job was TERMINATED for N >= 2. */
       assert(layer_idx <= UINT8_MAX);
       batch->tiler.ctx.valhall.layer_offset = layer_idx;
    } else {
@@ -499,27 +708,52 @@ out_set_layer_ctx:
    return VK_SUCCESS;
 }
 
+static struct panvk_batch *
+panvk_alloc_batch(struct panvk_cmd_buffer *cmdbuf)
+{
+   struct panvk_batch *batch =
+      vk_zalloc(&cmdbuf->vk.pool->alloc, sizeof(*batch), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!batch) {
+      vk_command_buffer_set_error(&cmdbuf->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return NULL;
+   }
+   batch->jobs = UTIL_DYNARRAY_INIT;
+   batch->event_ops = UTIL_DYNARRAY_INIT;
+   batch->sync_epoch = cmdbuf->state.sync_epoch;
+#if PAN_ARCH == 9
+   batch->ubo_gather.words = UTIL_DYNARRAY_INIT;
+   batch->vertex_jobs = UTIL_DYNARRAY_INIT;
+#endif
+#if PAN_ARCH >= 9
+   /* See pan_jc::no_tiler_chain. */
+   static int no_tiler_chain = -1;
+   if (no_tiler_chain < 0)
+      no_tiler_chain = pan_env_flag("PANVK_V9_NO_TILER_CHAIN") != NULL;
+   batch->vtc_jc.no_tiler_chain = no_tiler_chain;
+#endif
+   return batch;
+}
+
 struct panvk_batch *
 panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
 {
    assert(!cmdbuf->cur_batch);
-   cmdbuf->cur_batch =
-      vk_zalloc(&cmdbuf->vk.pool->alloc, sizeof(*cmdbuf->cur_batch), 8,
-                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-   cmdbuf->cur_batch->jobs = UTIL_DYNARRAY_INIT;
+   cmdbuf->cur_batch = panvk_alloc_batch(cmdbuf);
 #if PAN_ARCH == 9
-   cmdbuf->cur_batch->malloc_vertex_jobs = UTIL_DYNARRAY_INIT;
+   if (cmdbuf->cur_batch && cmdbuf->state.cond_render.active)
+      panvk_cond_render_open(cmdbuf);
 #endif
-   cmdbuf->cur_batch->event_ops = UTIL_DYNARRAY_INIT;
-   cmdbuf->cur_batch->vary_infos = UTIL_DYNARRAY_INIT;
-   /* jm-v7 106: with per-half indirect varying buffers, every batch takes
-    * its own allocator, in the buffer of its heap half. */
-#if PAN_ARCH < 9
-   if (to_panvk_device(cmdbuf->vk.base.device)->indirect_varying_buffer2)
-      cmdbuf->state.gfx.vs.indirect_varying_bufs_infos = 0;
-#endif
-   assert(cmdbuf->cur_batch);
    return cmdbuf->cur_batch;
+}
+
+struct panvk_batch *
+panvk_per_arch(cmd_query_batch)(struct panvk_cmd_buffer *cmdbuf)
+{
+   assert(cmdbuf->cur_batch);
+   if (!cmdbuf->cur_batch->query_batch)
+      cmdbuf->cur_batch->query_batch = panvk_alloc_batch(cmdbuf);
+   return cmdbuf->cur_batch->query_batch;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -534,11 +768,43 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmdbuf->vk);
 }
 
+static bool
+panvk_barrier_blocks_overlap(VkPipelineStageFlags2 src,
+                              VkPipelineStageFlags2 dst)
+{
+   const VkPipelineStageFlags2 fragment =
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   return (src & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) && (dst & ~fragment);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   bool blocks_overlap = false;
+   for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+      const VkMemoryBarrier2 *barrier = &pDependencyInfo->pMemoryBarriers[i];
+      blocks_overlap |= panvk_barrier_blocks_overlap(barrier->srcStageMask,
+                                                      barrier->dstStageMask);
+   }
+   for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++) {
+      const VkBufferMemoryBarrier2 *barrier =
+         &pDependencyInfo->pBufferMemoryBarriers[i];
+      blocks_overlap |= panvk_barrier_blocks_overlap(barrier->srcStageMask,
+                                                      barrier->dstStageMask);
+   }
+   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+      const VkImageMemoryBarrier2 *barrier =
+         &pDependencyInfo->pImageMemoryBarriers[i];
+      blocks_overlap |= panvk_barrier_blocks_overlap(barrier->srcStageMask,
+                                                      barrier->dstStageMask);
+   }
+   if (blocks_overlap)
+      cmdbuf->state.sync_epoch++;
 
    /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
     * for memory barriers assuming we implement barriers with the creation of a
@@ -550,13 +816,6 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
-
-   /* BC emulation: an image leaving VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
-    * has zero blocks, whose decoded texels are not zero (BC1 decodes them
-    * to opaque black). Decode them as CSF does. The internal barriers it
-    * records have no image barriers, so this does not recurse.
-    */
-   panvk_per_arch(cmd_bc_decode_zero_initialized)(cmdbuf, pDependencyInfo);
 }
 
 static void
@@ -568,23 +827,19 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
 
    vk_command_buffer_reset(&cmdbuf->vk);
 
+   if (cmdbuf->cur_batch) {
+      panvk_destroy_batch(cmdbuf, cmdbuf->cur_batch);
+      cmdbuf->cur_batch = NULL;
+   }
+
    list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
       list_del(&batch->node);
-      util_dynarray_fini(&batch->jobs);
-#if PAN_ARCH == 9
-      util_dynarray_fini(&batch->malloc_vertex_jobs);
-#endif
-      util_dynarray_fini(&batch->event_ops);
-      util_dynarray_fini(&batch->vary_infos);
-
-      vk_free(&cmdbuf->vk.pool->alloc, batch);
+      panvk_destroy_batch(cmdbuf, batch);
    }
 
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
-   memset(cmdbuf->tls_half, 0, sizeof(cmdbuf->tls_half));
    panvk_pool_reset(&cmdbuf->varying_pool);
-   panvk_pool_reset(&cmdbuf->gs_pool);
    panvk_cmd_buffer_obj_list_reset(cmdbuf, push_sets);
 
    memset(&cmdbuf->state, 0, sizeof(cmdbuf->state));
@@ -597,16 +852,12 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
       container_of(vk_cmdbuf, struct panvk_cmd_buffer, vk);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
+   if (cmdbuf->cur_batch)
+      panvk_destroy_batch(cmdbuf, cmdbuf->cur_batch);
+
    list_for_each_entry_safe(struct panvk_batch, batch, &cmdbuf->batches, node) {
       list_del(&batch->node);
-      util_dynarray_fini(&batch->jobs);
-#if PAN_ARCH == 9
-      util_dynarray_fini(&batch->malloc_vertex_jobs);
-#endif
-      util_dynarray_fini(&batch->event_ops);
-      util_dynarray_fini(&batch->vary_infos);
-
-      vk_free(&cmdbuf->vk.pool->alloc, batch);
+      panvk_destroy_batch(cmdbuf, batch);
    }
 
 #if PAN_ARCH < 9
@@ -616,7 +867,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
    panvk_pool_cleanup(&cmdbuf->varying_pool);
-   panvk_pool_cleanup(&cmdbuf->gs_pool);
    panvk_cmd_buffer_obj_list_cleanup(cmdbuf, push_sets);
    vk_command_buffer_finish(&cmdbuf->vk);
    vk_free(&dev->vk.alloc, cmdbuf);
@@ -667,15 +917,9 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool, NULL,
                    &desc_pool_props);
 
-   /* Only TLS (stacks, written before they are read) and WLS (undefined
-    * at dispatch start, zero-init is lowered in the shader) come from this
-    * pool, and pooled BOs are reused uncleared anyway: no kbase clear, as
-    * the CSF TLS does (perf review 2026-10-26 D2; up to 2 x 47 MiB of
-    * memset per command buffer on the S9). PANVK_KBASE_ZERO_ALL=1 clears
-    * them again. */
    struct panvk_pool_properties tls_pool_props = {
-      .create_flags = panvk_device_adjust_bo_flags(
-         device, PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_NO_ZERO),
+      .create_flags =
+         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
       .slab_size = 64 * 1024,
       .label = "TLS pool",
       .prealloc = false,
@@ -697,22 +941,6 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    panvk_pool_init(&cmdbuf->varying_pool, device, &pool->varying_bo_pool, NULL,
                    &var_pool_props);
 
-   /* jm-v7 033: the geometry emulation of a large tessellated draw is sized
-    * for millions of primitives it rarely all emits. Growable GPU-only BOs:
-    * pages are committed when the GPU first touches them.
-    */
-   struct panvk_pool_properties gs_pool_props = {
-      .create_flags = panvk_device_adjust_bo_flags(
-         device, PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT),
-      .slab_size = 2 * 1024 * 1024,
-      .label = "GS emulation pool",
-      .prealloc = false,
-      .owns_bos = true,
-      .needs_locking = false,
-   };
-   panvk_pool_init(&cmdbuf->gs_pool, device, &pool->gs_bo_pool, NULL,
-                   &gs_pool_props);
-
    list_inithead(&cmdbuf->batches);
    *cmdbuf_out = &cmdbuf->vk;
    return VK_SUCCESS;
@@ -731,9 +959,6 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
    vk_command_buffer_begin(&cmdbuf->vk, pBeginInfo);
-   cmdbuf->one_time_submit =
-      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
-      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 
    return VK_SUCCESS;
 }

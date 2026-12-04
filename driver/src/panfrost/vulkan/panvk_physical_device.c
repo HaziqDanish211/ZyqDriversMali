@@ -11,22 +11,24 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <sys/stat.h>
-
-#if defined(HAVE_PAN_KMOD_KBASE)
+#include <sched.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
-#include <unistd.h>
-#include "util/timespec.h"
-#endif
+#include <sys/stat.h>
+#include <sys/sysinfo.h>
+#include <limits.h>
+#include <ctype.h>
+#include <dlfcn.h>
+#include <fcntl.h>
 
 #include "util/disk_cache.h"
-#include "util/os_file.h"
+#include "util/cnd_monotonic.h"
 #include "util/os_misc.h"
+#include "util/libsync.h"
+#include "util/os_file.h"
 #include "util/os_time.h"
+#include "util/timespec.h"
 #include "util/u_atomic.h"
 #include "git_sha1.h"
 
@@ -51,6 +53,7 @@
 #include "pan_props.h"
 
 #include "genxml/gen_macros.h"
+#include "panfrost/lib/pan_env.h"
 
 #define PER_ARCH_FUNCS(_ver)                                                   \
    void panvk_v##_ver##_get_physical_device_extensions(                        \
@@ -506,6 +509,98 @@ get_core_masks(struct panvk_physical_device *device,
    return result;
 }
 
+/* FourFectVK release name for the device name, so it shows in game
+ * overlays (the Winlator wrapper replaces driverName and driverInfo, and
+ * driverVersion is a number). Read from the package's meta.json next to
+ * this library ("name": "FourFectVK-G57-v0.1.0-beta"), or else from the
+ * folder adrenotools installed it in, which carries the same name.
+ * "0.1.0-beta" becomes "0.1.0 Beta". Empty if neither names a FourFectVK
+ * package. PANVK_NO_FOURFECT_NAME=1 leaves the device name alone. */
+static void
+panvk_fourfect_version(char *out, size_t size)
+{
+   Dl_info info;
+   char dir[PATH_MAX];
+
+   out[0] = 0;
+   if (pan_env_flag("PANVK_NO_FOURFECT_NAME"))
+      return;
+   if (!dladdr((void *)panvk_fourfect_version, &info) || !info.dli_fname)
+      return;
+
+   snprintf(dir, sizeof(dir), "%s", info.dli_fname);
+   char *slash = strrchr(dir, '/');
+   if (!slash)
+      return;
+   *slash = 0;
+
+   /* Candidate strings: meta.json "name" first, then the folder name. */
+   char text[512] = "";
+   char path[PATH_MAX + 16];
+   snprintf(path, sizeof(path), "%s/meta.json", dir);
+   FILE *f = fopen(path, "r");
+   if (f) {
+      char buf[2048];
+      size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+      fclose(f);
+      buf[n] = 0;
+      const char *k = strstr(buf, "\"name\"");
+      const char *q = k ? strchr(k + 6, '"') : NULL;
+      const char *e = q ? strchr(q + 1, '"') : NULL;
+      if (q && e && (size_t)(e - q - 1) < sizeof(text))
+         snprintf(text, sizeof(text), "%.*s", (int)(e - q - 1), q + 1);
+   }
+   if (!strstr(text, "FourFectVK")) {
+      const char *base = strrchr(dir, '/');
+      snprintf(text, sizeof(text), "%s", base ? base + 1 : dir);
+   }
+
+   const char *v = strstr(text, "FourFectVK");
+   v = v ? strstr(v, "-v") : NULL;
+   if (!v || !isdigit((unsigned char)v[2]))
+      return;
+   v += 2;
+
+   char ver[64];
+   size_t i = 0;
+   for (; v[i] && i < sizeof(ver) - 1; i++)
+      ver[i] = v[i] == '-' || v[i] == '_' ? ' ' : v[i];
+   ver[i] = 0;
+   char *sp = strchr(ver, ' ');
+   if (sp && sp[1])
+      sp[1] = toupper((unsigned char)sp[1]);
+
+   snprintf(out, size, "FourFectVK %s", ver);
+}
+
+/* Heap size reported on kbase. The default heuristic says 75% of RAM,
+ * 5.6 GiB on an 8 GiB phone, while a game in Winlator gets about 2 GiB
+ * before Android kills it. DXVK 2.x only returns empty memory chunks once
+ * 80% of the heap is allocated, and games size texture streaming from
+ * this number (DXGI DedicatedVideoMemory), so it should be what the app
+ * can really use: a third of RAM, at least 2 GiB, at most 75%.
+ * PANVK_KBASE_HEAP_PERCENT=N (1-100) sets it to N% of RAM. */
+static float
+panvk_kbase_heap_percent(void)
+{
+   const char *e = pan_env_flag("PANVK_KBASE_HEAP_PERCENT");
+   uint64_t total;
+
+   if (e) {
+      int pct = atoi(e);
+      if (pct >= 1 && pct <= 100)
+         return pct / 100.0f;
+   }
+
+   if (!os_get_total_physical_memory(&total) || !total)
+      return OS_GPU_HEAP_SIZE_HEURISTIC;
+
+   uint64_t want = total / 3;
+   want = MAX2(want, 2ull << 30);
+   want = MIN2(want, total / 4 * 3);
+   return (float)((double)want / (double)total);
+}
+
 static VkResult
 get_device_heaps(struct panvk_physical_device *device,
                  struct panvk_instance *instance)
@@ -513,9 +608,11 @@ get_device_heaps(struct panvk_physical_device *device,
    int host_coherent_not_cached_idx = -1;
    int host_cached_not_coherent_idx = -1;
 
-   const uint64_t heap_size =
-      os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,
-                           &instance->drirc.misc.heap_memory_percent);
+   float percent = instance->drirc.misc.heap_memory_percent;
+   if (device->kbase_node_path[0] && percent == OS_GPU_HEAP_SIZE_HEURISTIC)
+      percent = panvk_kbase_heap_percent();
+
+   const uint64_t heap_size = os_get_gpu_heap_size(percent, &percent);
 
    device->memory.heap_count = 1;
    device->memory.heaps[0] = (VkMemoryHeap){
@@ -594,25 +691,6 @@ get_device_heaps(struct panvk_physical_device *device,
    device->memory.max_supported_va =
       pan_clamp_to_usable_va_range(device->kmod.dev, request_va);
 
-   /* On Android, zram and the low memory killer hold MemAvailable at a few
-    * hundred MB until zram is full, so a budget of used + 90 % of it gave
-    * DXVK the same headroom while the game was being swapped out (DXVK
-    * kept 307 MB of allocated but unused chunks in Fallout 4). Keep a
-    * reserve out of the budget: PANVK_MEM_BUDGET_RESERVE_MB, default 256
-    * up to 8 GiB of RAM and 0 above. PANVK_MEM_BUDGET_PRESSURE=0 is the
-    * 114 budget.
-    */
-   uint64_t total_ram = 0;
-   os_get_total_physical_memory(&total_ram);
-   device->memory.budget_pressure =
-      debug_get_bool_option("PANVK_MEM_BUDGET_PRESSURE", true);
-   device->memory.budget_reserve =
-      (uint64_t)MAX2(debug_get_num_option(
-                        "PANVK_MEM_BUDGET_RESERVE_MB",
-                        total_ram && total_ram <= (8ull << 30) ? 256 : 0),
-                     0)
-      << 20;
-
    return VK_SUCCESS;
 }
 
@@ -669,9 +747,21 @@ struct kbase_cpu_sync {
    VkResult result;
    void *pending_data;
    panvk_kbase_sync_wait_func pending_wait;
+   /* Makes a sync_file for the pending GPU work, NULL if it cannot. */
+   panvk_kbase_sync_export_func pending_export;
    uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT];
-   uint64_t target_addrs[PANVK_KBASE_SYNC_TARGET_COUNT];
+   /* Imported sync_file payload (SYNC_FD semaphores/fences), -1 if none. */
+   int sync_file;
 };
+
+/* Drop an imported sync_file payload. Caller holds ks->mutex. */
+static void
+kbase_cpu_sync_drop_file(struct kbase_cpu_sync *ks)
+{
+   if (ks->sync_file >= 0)
+      close(ks->sync_file);
+   ks->sync_file = -1;
+}
 
 static VkResult
 kbase_cpu_sync_init(struct vk_device *device, struct vk_sync *sync,
@@ -692,19 +782,17 @@ kbase_cpu_sync_init(struct vk_device *device, struct vk_sync *sync,
    ks->result = VK_SUCCESS;
    ks->pending_data = NULL;
    ks->pending_wait = NULL;
+   ks->pending_export = NULL;
    memset(ks->targets, 0, sizeof(ks->targets));
-   memset(ks->target_addrs, 0, sizeof(ks->target_addrs));
+   ks->sync_file = -1;
    return VK_SUCCESS;
 }
-
-static void
-kbase_sync_file_waiter_free(struct kbase_cpu_sync *ks);
 
 static void
 kbase_cpu_sync_finish(UNUSED struct vk_device *device, struct vk_sync *sync)
 {
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
-   kbase_sync_file_waiter_free(ks);
+   kbase_cpu_sync_drop_file(ks);
    u_cnd_monotonic_destroy(&ks->cond);
    mtx_destroy(&ks->mutex);
 }
@@ -715,10 +803,12 @@ kbase_cpu_sync_signal(UNUSED struct vk_device *device, struct vk_sync *sync,
 {
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
    mtx_lock(&ks->mutex);
+   kbase_cpu_sync_drop_file(ks);
    ks->state = KBASE_CPU_SYNC_SIGNALED;
    ks->result = VK_SUCCESS;
    ks->pending_data = NULL;
    ks->pending_wait = NULL;
+   ks->pending_export = NULL;
    u_cnd_monotonic_broadcast(&ks->cond);
    mtx_unlock(&ks->mutex);
    return VK_SUCCESS;
@@ -730,12 +820,13 @@ kbase_cpu_sync_reset(UNUSED struct vk_device *device, struct vk_sync *sync)
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
    mtx_lock(&ks->mutex);
    assert(ks->state != KBASE_CPU_SYNC_WAITING);
+   kbase_cpu_sync_drop_file(ks);
    ks->state = KBASE_CPU_SYNC_RESET;
    ks->result = VK_SUCCESS;
    ks->pending_data = NULL;
    ks->pending_wait = NULL;
+   ks->pending_export = NULL;
    memset(ks->targets, 0, sizeof(ks->targets));
-   memset(ks->target_addrs, 0, sizeof(ks->target_addrs));
    mtx_unlock(&ks->mutex);
    return VK_SUCCESS;
 }
@@ -749,8 +840,8 @@ kbase_cpu_sync_wait_many(struct vk_device *device, uint32_t wait_count,
 void
 panvk_kbase_sync_set_pending(
    struct vk_sync *sync, void *data, panvk_kbase_sync_wait_func wait,
-   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
-   const uint64_t target_addrs[PANVK_KBASE_SYNC_TARGET_COUNT])
+   panvk_kbase_sync_export_func export_fn,
+   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT])
 {
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
 
@@ -761,78 +852,42 @@ panvk_kbase_sync_set_pending(
     * (e.g. a reused WSI semaphore that was CPU-waited) is legal.  Only an
     * in-progress wait on the old payload would be a genuine bug. */
    assert(ks->state != KBASE_CPU_SYNC_WAITING);
+   kbase_cpu_sync_drop_file(ks);
    ks->pending_data = data;
    ks->pending_wait = wait;
+   ks->pending_export = export_fn;
    memcpy(ks->targets, targets, sizeof(ks->targets));
-   if (target_addrs)
-      memcpy(ks->target_addrs, target_addrs, sizeof(ks->target_addrs));
-   else
-      memset(ks->target_addrs, 0, sizeof(ks->target_addrs));
    ks->result = VK_SUCCESS;
    ks->state = KBASE_CPU_SYNC_PENDING;
    u_cnd_monotonic_broadcast(&ks->cond);
    mtx_unlock(&ks->mutex);
 }
 
-bool
-panvk_kbase_sync_peek(struct vk_sync *sync, void **data,
-                      uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT])
+enum panvk_kbase_sync_payload
+panvk_kbase_sync_get_payload(struct vk_sync *sync, void **data,
+                             uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+                             int *sync_file)
 {
    if (sync->type->wait_many != kbase_cpu_sync_wait_many)
-      return false;
+      return PANVK_KBASE_SYNC_PAYLOAD_OTHER;
 
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
-   bool known = true;
-
-   mtx_lock(&ks->mutex);
-   switch (ks->state) {
-   case KBASE_CPU_SYNC_SIGNALED:
-      *data = NULL;
-      memset(targets, 0, sizeof(uint64_t) * PANVK_KBASE_SYNC_TARGET_COUNT);
-      break;
-   case KBASE_CPU_SYNC_PENDING:
-   case KBASE_CPU_SYNC_WAITING:
-      *data = ks->pending_data;
-      memcpy(targets, ks->targets,
-             sizeof(uint64_t) * PANVK_KBASE_SYNC_TARGET_COUNT);
-      known = ks->pending_data != NULL;
-      break;
-   default:
-      known = false;
-      break;
-   }
-   mtx_unlock(&ks->mutex);
-   return known;
-}
-
-int
-panvk_kbase_sync_gpu_wait_targets(
-   struct vk_sync *sync, uint64_t out[PANVK_KBASE_SYNC_TARGET_COUNT])
-{
-   if (sync->type->wait_many != kbase_cpu_sync_wait_many)
-      return 0;
-
-   struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
-   int ret = 0;
+   enum panvk_kbase_sync_payload payload = PANVK_KBASE_SYNC_PAYLOAD_OTHER;
 
    mtx_lock(&ks->mutex);
    if (ks->state == KBASE_CPU_SYNC_SIGNALED) {
-      ret = 1;
-   } else if (ks->state == KBASE_CPU_SYNC_PENDING ||
-              ks->state == KBASE_CPU_SYNC_WAITING) {
-      bool any = false;
-      bool has_addrs = false;
-      for (unsigned i = 0; i < PANVK_KBASE_SYNC_TARGET_COUNT; i++) {
-         any |= ks->targets[i] != 0;
-         has_addrs |= ks->target_addrs[i] != 0;
-      }
-      if (any && !has_addrs) {
-         memcpy(out, ks->targets, sizeof(ks->targets));
-         ret = 2;
-      }
+      payload = PANVK_KBASE_SYNC_PAYLOAD_NONE;
+   } else if (ks->state == KBASE_CPU_SYNC_PENDING && ks->sync_file >= 0) {
+      *sync_file = os_dupfd_cloexec(ks->sync_file);
+      if (*sync_file >= 0)
+         payload = PANVK_KBASE_SYNC_PAYLOAD_FILE;
+   } else if (ks->state == KBASE_CPU_SYNC_PENDING && ks->pending_export) {
+      *data = ks->pending_data;
+      memcpy(targets, ks->targets, sizeof(ks->targets));
+      payload = PANVK_KBASE_SYNC_PAYLOAD_GPU;
    }
    mtx_unlock(&ks->mutex);
-   return ret;
+   return payload;
 }
 
 static VkResult
@@ -968,16 +1023,18 @@ kbase_cpu_sync_move(UNUSED struct vk_device *device, struct vk_sync *dst,
    ks_dst->result = ks_src->result;
    ks_dst->pending_data = ks_src->pending_data;
    ks_dst->pending_wait = ks_src->pending_wait;
+   ks_dst->pending_export = ks_src->pending_export;
    memcpy(ks_dst->targets, ks_src->targets, sizeof(ks_dst->targets));
-   memcpy(ks_dst->target_addrs, ks_src->target_addrs,
-          sizeof(ks_dst->target_addrs));
+   kbase_cpu_sync_drop_file(ks_dst);
+   ks_dst->sync_file = ks_src->sync_file;
+   ks_src->sync_file = -1;
 
    ks_src->state = KBASE_CPU_SYNC_RESET;
    ks_src->result = VK_SUCCESS;
    ks_src->pending_data = NULL;
    ks_src->pending_wait = NULL;
+   ks_src->pending_export = NULL;
    memset(ks_src->targets, 0, sizeof(ks_src->targets));
-   memset(ks_src->target_addrs, 0, sizeof(ks_src->target_addrs));
    u_cnd_monotonic_broadcast(&ks_dst->cond);
    u_cnd_monotonic_broadcast(&ks_src->cond);
    mtx_unlock(&second->mutex);
@@ -985,156 +1042,100 @@ kbase_cpu_sync_move(UNUSED struct vk_device *device, struct vk_sync *dst,
    return VK_SUCCESS;
 }
 
-struct kbase_sync_file_waiter {
-   int fd;
-};
-
+/* Wait for an imported sync_file. targets[0] holds the fd (copied under the
+ * lock by kbase_cpu_sync_wait_one, the fd stays open until the payload is
+ * replaced, reset or destroyed). */
 static VkResult
-kbase_sync_file_wait_func(void *data, UNUSED const uint64_t *targets,
-                          uint64_t abs_timeout_ns)
+kbase_cpu_sync_file_wait(UNUSED void *data,
+                         const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+                         uint64_t abs_timeout_ns)
 {
-   struct kbase_sync_file_waiter *waiter = data;
-   if (waiter->fd < 0)
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
+   int fd = (int)targets[0];
    int timeout_ms;
-   if (abs_timeout_ns == 0xFFFFFFFFFFFFFFFFULL) {
+   if (abs_timeout_ns == OS_TIMEOUT_INFINITE || abs_timeout_ns > INT64_MAX) {
       timeout_ms = -1;
    } else {
       uint64_t now = os_time_get_nano();
-      if (abs_timeout_ns <= now)
-         timeout_ms = 0;
-      else
-         timeout_ms = (int)((abs_timeout_ns - now) / 1000000ull);
+      uint64_t rel = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
+      uint64_t ms = DIV_ROUND_UP(rel, 1000000);
+      timeout_ms = ms > INT32_MAX ? INT32_MAX : (int)ms;
    }
 
-   struct pollfd pfd = {
-      .fd = waiter->fd,
-      .events = POLLIN | POLLERR | POLLHUP,
-   };
-
-   while (true) {
-      int ret = poll(&pfd, 1, timeout_ms);
-      if (ret > 0) {
-         if (pfd.revents & (POLLERR | POLLHUP))
-            return VK_ERROR_DEVICE_LOST;
-         return VK_SUCCESS;
-      } else if (ret == 0) {
-         return VK_TIMEOUT;
-      } else if (errno != EINTR && errno != EAGAIN) {
-         return VK_ERROR_UNKNOWN;
-      }
-   }
+   if (sync_wait(fd, timeout_ms) == 0)
+      return VK_SUCCESS;
+   if (errno == ETIME || errno == ETIMEDOUT)
+      return VK_TIMEOUT;
+   return VK_ERROR_DEVICE_LOST;
 }
 
-static void
-kbase_sync_file_waiter_free(struct kbase_cpu_sync *ks)
-{
-   if (ks->pending_wait == kbase_sync_file_wait_func && ks->pending_data) {
-      struct kbase_sync_file_waiter *waiter = ks->pending_data;
-      if (waiter->fd >= 0)
-         close(waiter->fd);
-      free(waiter);
-      ks->pending_data = NULL;
-      ks->pending_wait = NULL;
-   }
-}
-
+/* SYNC_FD import: the payload becomes "signaled when the sync_file
+ * signals". The runtime closes the caller's fd on success, so keep a dup. */
 static VkResult
-kbase_cpu_sync_import_sync_file(struct vk_device *device,
-                                struct vk_sync *sync,
+kbase_cpu_sync_import_sync_file(struct vk_device *device, struct vk_sync *sync,
                                 int sync_file)
 {
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
+   if (sync_file < 0)
+      return kbase_cpu_sync_signal(device, sync, 0);
 
-   if (sync_file < 0) {
-      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
-                       "Invalid sync_file fd: %d", sync_file);
-   }
-
-   int fd = dup(sync_file);
+   int fd = os_dupfd_cloexec(sync_file);
    if (fd < 0)
-      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "dup() failed: %m");
-
-   struct kbase_sync_file_waiter *waiter = malloc(sizeof(*waiter));
-   if (!waiter) {
-      close(fd);
-      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY, "allocation failed");
-   }
-   waiter->fd = fd;
-
-   uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
+      return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                       "dup of sync_file failed");
 
    mtx_lock(&ks->mutex);
-   kbase_sync_file_waiter_free(ks);
+   assert(ks->state != KBASE_CPU_SYNC_WAITING);
+   kbase_cpu_sync_drop_file(ks);
+   ks->sync_file = fd;
+   memset(ks->targets, 0, sizeof(ks->targets));
+   ks->targets[0] = (uint64_t)fd;
+   ks->pending_data = ks;
+   ks->pending_wait = kbase_cpu_sync_file_wait;
+   ks->pending_export = NULL;
+   ks->result = VK_SUCCESS;
+   ks->state = KBASE_CPU_SYNC_PENDING;
+   u_cnd_monotonic_broadcast(&ks->cond);
    mtx_unlock(&ks->mutex);
-
-   panvk_kbase_sync_set_pending(sync, waiter, kbase_sync_file_wait_func, targets,
-                                NULL);
-
    return VK_SUCCESS;
 }
 
+/* SYNC_FD export. An imported sync_file is handed back as a dup. Pending
+ * work from our own queue becomes a kernel fence through pending_export (a
+ * kbase FENCE_TRIGGER atom, Phase 8.15). Without one, wait for the work on
+ * the CPU and export -1 ("already signaled", allowed by the spec for
+ * SYNC_FD): correct, but it serializes the caller with the GPU. */
 static VkResult
-kbase_cpu_sync_export_sync_file(struct vk_device *device,
-                                struct vk_sync *sync,
+kbase_cpu_sync_export_sync_file(struct vk_device *device, struct vk_sync *sync,
                                 int *sync_file)
 {
    struct kbase_cpu_sync *ks = container_of(sync, struct kbase_cpu_sync, sync);
-   struct panvk_device *dev = to_panvk_device(device);
-   uint64_t addrs[PANVK_KBASE_SYNC_TARGET_COUNT];
-   uint64_t vals[PANVK_KBASE_SYNC_TARGET_COUNT];
-   unsigned count = 0;
-   int fd;
-
-   VkResult result =
-      kbase_cpu_sync_wait_one(device, ks, VK_SYNC_WAIT_PENDING, UINT64_MAX);
-   if (result != VK_SUCCESS)
-      return result;
 
    mtx_lock(&ks->mutex);
-   if (ks->state == KBASE_CPU_SYNC_PENDING ||
-       ks->state == KBASE_CPU_SYNC_WAITING) {
-      if (ks->pending_wait == kbase_sync_file_wait_func) {
-         struct kbase_sync_file_waiter *waiter = ks->pending_data;
-         fd = dup(waiter->fd);
-         mtx_unlock(&ks->mutex);
-         goto out;
-      }
-      for (unsigned i = 0; i < PANVK_KBASE_SYNC_TARGET_COUNT; i++) {
-         if (!ks->targets[i])
-            continue;
-         if (!ks->target_addrs[i]) {
-            count = UINT32_MAX;
-            break;
-         }
-         addrs[count] = ks->target_addrs[i];
-         vals[count++] = ks->targets[i] - 1;
-      }
+   if (ks->state == KBASE_CPU_SYNC_PENDING && ks->sync_file >= 0) {
+      int fd = os_dupfd_cloexec(ks->sync_file);
+      mtx_unlock(&ks->mutex);
+      if (fd < 0)
+         return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY,
+                          "dup of sync_file failed");
+      *sync_file = fd;
+      return VK_SUCCESS;
+   }
+   if (ks->state == KBASE_CPU_SYNC_PENDING && ks->pending_export) {
+      panvk_kbase_sync_export_func export_fn = ks->pending_export;
+      void *data = ks->pending_data;
+      uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT];
+      memcpy(targets, ks->targets, sizeof(targets));
+      mtx_unlock(&ks->mutex);
+      return export_fn(data, targets, sync_file);
    }
    mtx_unlock(&ks->mutex);
 
-   if (count == UINT32_MAX) {
-      result = kbase_cpu_sync_wait_one(device, ks, VK_SYNC_WAIT_COMPLETE,
-                                       UINT64_MAX);
-      if (result != VK_SUCCESS)
-         return result;
-      count = 0;
-   }
-
-   fd = kbase_kmod_csf_export_cqs64_fence(dev->kmod.dev, addrs, vals,
-                                          count);
-
-out:
-   if (fd < 0) {
-      if (errno == EMFILE || errno == ENFILE)
-         return vk_errorf(device, VK_ERROR_TOO_MANY_OBJECTS,
-                          "sync_file export failed: %m");
-      return vk_errorf(device, VK_ERROR_OUT_OF_HOST_MEMORY,
-                       "sync_file export failed: %m");
-   }
-
-   *sync_file = fd;
+   const struct vk_sync_wait w = { .sync = sync, .stage_mask = ~0ull };
+   VkResult result = kbase_cpu_sync_wait_many(device, 1, &w, 0,
+                                              OS_TIMEOUT_INFINITE);
+   if (result != VK_SUCCESS)
+      return result;
+   *sync_file = -1;
    return VK_SUCCESS;
 }
 
@@ -1170,8 +1171,12 @@ get_device_sync_types_kbase(struct panvk_physical_device *device,
    uint32_t sync_type_count = 0;
 
    device->drm_syncobj_type = kbase_cpu_sync_type;
-   if (pan_arch(device->kmod.dev->props.gpu_id) < 10)
+   /* Negative control: PANVK_KBASE_NO_SYNCFD=1 removes SYNC_FD import/export
+    * (the state before it was implemented). */
+   if (pan_env_flag("PANVK_KBASE_NO_SYNCFD")) {
+      device->drm_syncobj_type.import_sync_file = NULL;
       device->drm_syncobj_type.export_sync_file = NULL;
+   }
 
    /* Binary CPU sync first (fences need a binary type with CPU_RESET),
     * software timeline emulation second (timeline semaphores).  Submitted
@@ -1200,6 +1205,19 @@ panvk_get_gpu_system_timestamp_period(const struct panvk_physical_device *device
    return device->kmod.dev->props.timestamp_cycles_to_ns_factor;
 }
 
+bool
+panvk_v9_timestamp_queries_enabled(const struct panvk_physical_device *device)
+{
+   const struct pan_kmod_dev_props *props = &device->kmod.dev->props;
+   const struct panvk_instance *instance =
+      to_panvk_instance(device->vk.instance);
+
+   return pan_arch(props->gpu_id) == 9 && props->gpu_can_query_timestamp &&
+          props->timestamp_frequency &&
+          (pan_env_flag("PANVK_V9_TIMESTAMP") != NULL ||
+           instance->drirc.misc.v9_timestamps);
+}
+
 void
 panvk_physical_device_finish(struct panvk_physical_device *device)
 {
@@ -1212,26 +1230,32 @@ panvk_physical_device_finish(struct panvk_physical_device *device)
    vk_physical_device_finish(&device->vk);
 }
 
-/* Arm ships some GPUs of one product id under several names, picked by the
- * shader core count (same split as panthor). Keep the "Mali-" prefix, as Arm
- * does: apps and tests match on it. */
-static const char *
-panvk_marketing_name(const struct pan_model *model, unsigned core_count)
+/* Resolve the pan_model for a probed device.  GPUs missing from the model
+ * table get conservative per-arch defaults instead of being rejected;
+ * *unknown_gpu is set so callers can reflect that in the device name. */
+static VkResult
+get_gpu_model(struct panvk_physical_device *device,
+              const struct panvk_instance *instance, bool *unknown_gpu)
 {
-   switch (model->gpu_prod_id) {
-   case PAN_PROD_ID(11, 8, 2):
-      return core_count >= 10 ? "Mali-G715-Immortalis" : model->name;
-   case PAN_PROD_ID(12, 8, 0):
-      return core_count >= 10 ? "Mali-G720-Immortalis"
-             : core_count >= 6 ? model->name
-                               : "Mali-G620";
-   case PAN_PROD_ID(13, 8, 0):
-      return core_count >= 10 ? "Mali-G925-Immortalis"
-             : core_count >= 6 ? "Mali-G725"
-                               : "Mali-G625";
-   default:
-      return model->name;
+   const struct pan_kmod_dev_props *props = &device->kmod.dev->props;
+
+   *unknown_gpu = false;
+   device->model = pan_get_model(props->gpu_id, props->gpu_variant);
+   if (device->model)
+      return VK_SUCCESS;
+
+   device->model = pan_get_fallback_model(props->gpu_id);
+   if (!device->model) {
+      return panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                          "Unknown gpu_id (%#" PRIx64 ") or variant (%#x)",
+                          props->gpu_id, props->gpu_variant);
    }
+
+   *unknown_gpu = true;
+   mesa_logw("panvk: unknown gpu_id (%#" PRIx64 ") or variant (%#x); "
+             "continuing with conservative \"%s\" defaults — expect issues",
+             props->gpu_id, props->gpu_variant, device->model->name);
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -1240,23 +1264,17 @@ panvk_physical_device_init(struct panvk_physical_device *device,
                            drmDevicePtr drm_device)
 {
    VkResult result;
+   bool unknown_gpu;
 
    result = create_kmod_dev(device, instance, drm_device);
    if (result != VK_SUCCESS)
       return result;
 
-   device->model = pan_get_model(device->kmod.dev->props.gpu_id,
-                                 device->kmod.dev->props.gpu_variant);
-
    unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
 
-   if (!device->model) {
-      result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                            "Unknown gpu_id (%#" PRIx64 ") or variant (%#x)",
-                            device->kmod.dev->props.gpu_id,
-                            device->kmod.dev->props.gpu_variant);
+   result = get_gpu_model(device, instance, &unknown_gpu);
+   if (result != VK_SUCCESS)
       goto fail;
-   }
 
    switch (arch) {
    case 6:
@@ -1294,8 +1312,12 @@ panvk_physical_device_init(struct panvk_physical_device *device,
       pan_query_core_count(&device->kmod.dev->props);
 
    memset(device->name, 0, sizeof(device->name));
-   sprintf(device->name, "%s MC%u",
-           panvk_marketing_name(device->model, core_count), core_count);
+   if (unknown_gpu)
+      snprintf(device->name, sizeof(device->name),
+               "Mali unknown 0x%" PRIx64 " MC%u",
+               device->kmod.dev->props.gpu_id, core_count);
+   else
+      sprintf(device->name, "%s MC%u", device->model->name, core_count);
 
    result = get_core_masks(device, instance);
    if (result != VK_SUCCESS)
@@ -1378,47 +1400,40 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
    if (result != VK_SUCCESS)
       return result;
 
-   device->model = pan_get_model(device->kmod.dev->props.gpu_id,
-                                 device->kmod.dev->props.gpu_variant);
-
    unsigned arch = pan_arch(device->kmod.dev->props.gpu_id);
 
-   /* Release builds drop vk_errorf text without a debug messenger; log the
-    * device facts testers' uploads need straight to the Mesa log. */
-   mesa_logi("panvk: gpu_id %#" PRIx64 " variant %#x arch v%u model %s "
-             "texture_features %#x %#x %#x %#x",
-             device->kmod.dev->props.gpu_id,
-             device->kmod.dev->props.gpu_variant, arch,
-             device->model ? device->model->name : "unknown",
-             device->kmod.dev->props.texture_features[0],
-             device->kmod.dev->props.texture_features[1],
-             device->kmod.dev->props.texture_features[2],
-             device->kmod.dev->props.texture_features[3]);
-
-   if (!device->model) {
-      mesa_loge("panvk: Unknown gpu_id (%#" PRIx64 ") or variant (%#x)",
-                device->kmod.dev->props.gpu_id,
-                device->kmod.dev->props.gpu_variant);
-      result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
-                            "Unknown gpu_id (%#" PRIx64 ") or variant (%#x)",
-                            device->kmod.dev->props.gpu_id,
-                            device->kmod.dev->props.gpu_variant);
+   bool unknown_gpu;
+   result = get_gpu_model(device, instance, &unknown_gpu);
+   if (result != VK_SUCCESS)
       goto fail_kbase;
-   }
 
    switch (arch) {
    case 6:
    case 7:
-      /* Bifrost over kbase JM (jm-v7 series): experimental, no gate. */
-      mesa_logw("panvk: v%u (Bifrost) support is experimental", arch);
+   case 9:  /* PATCH: v9/Valhall (Mali-G57 MC2) ditambahkan ke grup ini */
+   case 14:
+#if defined(VK_USE_PLATFORM_ANDROID_KHR)
+      /* Android HAL builds (Winlator/adrenotools): the launcher queries the
+       * driver from its own process, where container env vars do not exist,
+       * so the env gate would hide the GPU (0 devices, 0 extensions, and a
+       * launcher crash on the "Unknown" version). Installing this build is
+       * the opt-in. PANVK_V9_REQUIRE_OPTIN=1 restores the gate (control).
+       */
+      if (arch == 9 && !pan_env_flag("PANVK_V9_REQUIRE_OPTIN"))
+         break;
+#endif
+      if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {
+         result = panvk_errorf(instance, VK_ERROR_INCOMPATIBLE_DRIVER,
+                               "WARNING: panvk is not well-tested on v%d, "
+                               "pass PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1 "
+                               "if you know what you're doing.", arch);
+         goto fail_kbase;
+      }
       break;
 
-   case 9: /* Valhall JM over kbase job atoms (jm-v9 series) */
    case 10:
-   case 11:
    case 12:
    case 13:
-   case 14:
       break;
 
    default:
@@ -1433,16 +1448,24 @@ panvk_physical_device_init_kbase(struct panvk_physical_device *device,
    device->formats.all = pan_format_table(arch);
    device->formats.blendable = pan_blendable_format_table(arch);
 
-   mesa_logi("panvk: BC emulation %s%s (native compressed mask %#x)",
-             panvk_bc_emul_enabled(device) ? "on" : "off", panvk_bc_lowmem_enabled(device) ? ", lowmem" : "",
-             pan_query_compressed_formats(&device->kmod.dev->props));
-
    unsigned core_count =
       pan_query_core_count(&device->kmod.dev->props);
 
    memset(device->name, 0, sizeof(device->name));
-   sprintf(device->name, "%s MC%u",
-           panvk_marketing_name(device->model, core_count), core_count);
+   if (unknown_gpu)
+      snprintf(device->name, sizeof(device->name),
+               "Mali unknown 0x%" PRIx64 " MC%u",
+               device->kmod.dev->props.gpu_id, core_count);
+   else
+      sprintf(device->name, "%s MC%u", device->model->name, core_count);
+
+   char fourfect[96];
+   panvk_fourfect_version(fourfect, sizeof(fourfect));
+   if (fourfect[0]) {
+      size_t len = strlen(device->name);
+      snprintf(device->name + len, sizeof(device->name) - len, " %s",
+               fourfect);
+   }
 
    result = get_core_masks(device, instance);
    if (result != VK_SUCCESS)
@@ -1582,7 +1605,7 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
             some CTS tests */
          .queueCount = arch >= 10 ? 2 : 1,
          .timestampValidBits =
-            arch >= 6 &&
+            (arch >= 10 || panvk_v9_timestamp_queries_enabled(physical_device)) &&
                   physical_device->kmod.dev->props.gpu_can_query_timestamp
                ? 64
                : 0,
@@ -1717,80 +1740,6 @@ panvk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    return vk_outarray_status(&out);
 }
 
-static bool
-panvk_meminfo_field(const char *meminfo, const char *key, uint64_t *bytes)
-{
-   const char *str = strstr(meminfo, key);
-
-   if (!str)
-      return false;
-
-   *bytes = strtoull(str + strlen(key), NULL, 10) << 10;
-   return true;
-}
-
-/* MemAvailable, SwapTotal and SwapFree from one /proc/meminfo read. */
-static bool
-panvk_read_meminfo(uint64_t *available, uint64_t *swap_total,
-                   uint64_t *swap_free)
-{
-   char *meminfo = os_read_file("/proc/meminfo", NULL);
-
-   if (!meminfo)
-      return false;
-
-   bool ok = panvk_meminfo_field(meminfo, "MemAvailable:", available);
-   if (!panvk_meminfo_field(meminfo, "SwapTotal:", swap_total) ||
-       !panvk_meminfo_field(meminfo, "SwapFree:", swap_free))
-      *swap_total = *swap_free = 0;
-
-   free(meminfo);
-   return ok;
-}
-
-static uint64_t
-panvk_available_system_memory(struct panvk_physical_device *physical_device)
-{
-   uint64_t now = os_time_get_nano();
-   uint64_t last = p_atomic_read(&physical_device->memory.available_ns);
-
-   if (last && now - last < 100000000ull)
-      return p_atomic_read(&physical_device->memory.available);
-
-   uint64_t available, swap_total = 0, swap_free = 0;
-   if (physical_device->memory.budget_pressure) {
-      if (!panvk_read_meminfo(&available, &swap_total, &swap_free))
-         return 0;
-   } else if (!os_get_available_system_memory(&available)) {
-      return 0;
-   }
-
-   p_atomic_set(&physical_device->memory.swap_total, swap_total);
-   p_atomic_set(&physical_device->memory.swap_free, swap_free);
-   p_atomic_set(&physical_device->memory.available, available);
-   p_atomic_set(&physical_device->memory.available_ns, now);
-   return available;
-}
-
-/* MemAvailable the budget may hand out (PANVK_MEM_BUDGET_PRESSURE). */
-static uint64_t
-panvk_budget_available_memory(struct panvk_physical_device *physical_device)
-{
-   uint64_t available = panvk_available_system_memory(physical_device);
-
-   if (!physical_device->memory.budget_pressure)
-      return available;
-
-   uint64_t reserve = physical_device->memory.budget_reserve;
-   const uint64_t swap_total =
-      p_atomic_read(&physical_device->memory.swap_total);
-   if (swap_total &&
-       p_atomic_read(&physical_device->memory.swap_free) < swap_total / 8)
-      reserve += 256ull << 20;
-
-   return available > reserve ? available - reserve : 0;
-}
-
 VKAPI_ATTR void VKAPI_CALL
 panvk_GetPhysicalDeviceMemoryProperties2(
    VkPhysicalDevice physicalDevice,
@@ -1830,49 +1779,8 @@ panvk_GetPhysicalDeviceMemoryProperties2(
          p->heapUsage[0] = used;
 
          /* Set the budget at 90% of available to avoid thrashing */
-         const uint64_t available =
-            panvk_budget_available_memory(physical_device);
-         p->heapBudget[0] =
-            vk_physical_device_heap_budget(available, 0.9f, heap_size, used);
-
-         /* csf-v11 229, opt-in (default: the two lines above).
-          * PANVK_MEM_BUDGET=honest: heapUsage also counts the driver's
-          * private BOs (tiler heap chunks are not visible), and the budget
-          * is computed from that usage. PANVK_MEM_BUDGET_HEADROOM_MB=<n>:
-          * the budget is at least usage + n MiB (capped at the heap), so it
-          * never reads 100 % just because MemAvailable is near 0. */
-         static int honest = -1;
-         static int64_t headroom_mb = -1;
-         if (p_atomic_read(&honest) < 0) {
-            const char *m = os_get_option("PANVK_MEM_BUDGET");
-            p_atomic_set(&headroom_mb,
-                         MAX2(debug_get_num_option(
-                                 "PANVK_MEM_BUDGET_HEADROOM_MB", 0), 0));
-            p_atomic_set(&honest, m && !strcmp(m, "honest"));
-         }
-         if (p_atomic_read(&honest)) {
-            uint64_t priv = 0;
-            for (unsigned k = 0; k < PANVK_MEM_KIND_COUNT; k++)
-               priv += p_atomic_read_relaxed(&panvk_mem_stats.bytes[k]);
-            p->heapUsage[0] = used + priv;
-            p->heapBudget[0] = vk_physical_device_heap_budget(
-               available, 0.9f, heap_size, used + priv);
-         }
-         if (p_atomic_read(&headroom_mb) > 0) {
-            const uint64_t floor =
-               MIN2(heap_size, p->heapUsage[0] +
-                                  (uint64_t)p_atomic_read(&headroom_mb) *
-                                     1024 * 1024);
-            p->heapBudget[0] = MAX2(p->heapBudget[0], floor);
-         }
-
-         /* Under pressure the budget can reach the usage, never less (nor
-          * zero, which the spec forbids). */
-         if (physical_device->memory.budget_pressure) {
-            p->heapBudget[0] =
-               MAX2(p->heapBudget[0],
-                    MIN2(heap_size, MAX2(p->heapUsage[0], 1ull << 20)));
-         }
+         p->heapBudget[0] = vk_physical_device_heap_budget_from_system(
+            &physical_device->vk, 0.9f, heap_size, used);
 
          /* From the Vulkan 1.3.278 spec:
           *
@@ -1965,106 +1873,6 @@ format_is_supported(struct panvk_physical_device *physical_device,
    return true;
 }
 
-bool
-panvk_bc_emul_enabled(const struct panvk_physical_device *physical_device)
-{
-   if (PANVK_DEBUG(NO_BC_EMUL))
-      return false;
-
-   /* Emulate unless every BC format is native. Some v9/v10 kbase GPUs
-    * (G57, G610) report BC1 alone; keying off BC1 disabled emulation there
-    * and left textureCompressionBC false with no usable BC format. */
-   static const enum pipe_format bc_fmts[] = {
-      PIPE_FORMAT_DXT1_RGBA,       PIPE_FORMAT_DXT3_RGBA,
-      PIPE_FORMAT_DXT5_RGBA,       PIPE_FORMAT_RGTC1_UNORM,
-      PIPE_FORMAT_RGTC1_SNORM,     PIPE_FORMAT_RGTC2_UNORM,
-      PIPE_FORMAT_RGTC2_SNORM,     PIPE_FORMAT_BPTC_RGB_FLOAT,
-      PIPE_FORMAT_BPTC_RGB_UFLOAT, PIPE_FORMAT_BPTC_RGBA_UNORM,
-   };
-   uint32_t supported_compr_fmts =
-      pan_query_compressed_formats(&physical_device->kmod.dev->props);
-
-   for (unsigned i = 0; i < ARRAY_SIZE(bc_fmts); i++) {
-      const struct pan_format fmt = physical_device->formats.all[bc_fmts[i]];
-      if (!fmt.hw || !(BITFIELD_BIT(fmt.texfeat_bit) & supported_compr_fmts))
-         return true;
-   }
-
-   return false;
-}
-
-/* BC lowmem: on v10+ (CSF) with BC emulation and the fragment decode path
- * (no PANVK_DEBUG=bc_compute/no_gs), when every ETC2/EAC format is native.
- * On by default; PANVK_BC_MODE=exact keeps the exact decoded shadows. */
-static int panvk_bc_mode_lowmem = -1;
-
-bool
-panvk_bc_lowmem_enabled(const struct panvk_physical_device *device)
-{
-   static const enum pipe_format etc_fmts[] = {
-      PIPE_FORMAT_ETC2_RGB8,  PIPE_FORMAT_ETC2_SRGB8,
-      PIPE_FORMAT_ETC2_RGB8A1, PIPE_FORMAT_ETC2_SRGB8A1,
-      PIPE_FORMAT_ETC2_RGBA8, PIPE_FORMAT_ETC2_SRGBA8,
-      PIPE_FORMAT_ETC2_R11_UNORM, PIPE_FORMAT_ETC2_R11_SNORM,
-      PIPE_FORMAT_ETC2_RG11_UNORM, PIPE_FORMAT_ETC2_RG11_SNORM,
-   };
-
-   if (panvk_bc_mode_lowmem < 0) {
-      const char *mode = os_get_option("PANVK_BC_MODE");
-
-      if (mode && strcmp(mode, "lowmem") && strcmp(mode, "exact"))
-         mesa_logw("panvk: unknown PANVK_BC_MODE=%s, using exact", mode);
-      panvk_bc_mode_lowmem = !mode || !strcmp(mode, "lowmem");
-   }
-
-   if (!panvk_bc_mode_lowmem ||
-       pan_arch(device->kmod.dev->props.gpu_id) < 10 ||
-       !panvk_bc_emul_enabled(device) || PANVK_DEBUG(BC_COMPUTE) ||
-       PANVK_DEBUG(NO_GS))
-      return false;
-
-   uint32_t supported_compr_fmts =
-      pan_query_compressed_formats(&device->kmod.dev->props);
-
-   for (unsigned i = 0; i < ARRAY_SIZE(etc_fmts); i++) {
-      const struct pan_format fmt = device->formats.all[etc_fmts[i]];
-      if (!fmt.hw || !(BITFIELD_BIT(fmt.texfeat_bit) & supported_compr_fmts))
-         return false;
-   }
-
-   return true;
-}
-
-/* PANVK_BC_LM_OPTS (default 0x3020000 since csf-v11/217, 0x1020000 since
- * csf-v11/210, 0x20000 since csf-v11/206, 0x30000 before):
- * 0x10000 try the ETC2 planar mode, 0x20000 try the ETC2 H mode,
- * 0x40000 try both ETC1 flips (otherwise picked by a half-block
- * heuristic), 0x80000 search all 8 ETC1 tables (otherwise 3 around the
- * colour spread), bits 20-21 EAC (table, multiplier) candidates per block
- * minus one (max 3, with 0x400000), 0x400000 EAC by search instead of the
- * endpoint pair table, 0x800000 H mode on every block (otherwise only
- * where ETC1 is poor), 0x1000000 BC1 RGB/RGBA through the luma-axis
- * palette fit (csf-v11/210), 0x2000000 BC2/BC3 colour through the same
- * palette fit (csf-v11/217). 0x1020000 is the bc6 encoder, 0x20000 the
- * bc4 (csf-v11/206) encoder and 0xc30000 the bc3 (csf-v11/203) one,
- * bit-identical. The value is a specialization constant of the transcode
- * pipeline. */
-uint32_t
-panvk_bc_lm_opts(void)
-{
-   static int64_t opts = -1;
-
-   if (opts < 0) {
-      const char *s = os_get_option("PANVK_BC_LM_OPTS");
-      /* csf-v11/206: H mode (skipped on blocks ETC1 fits well), no planar,
-       * EAC from the endpoint pair table. csf-v11/210: BC1 palette fit.
-       * csf-v11/217: BC2/BC3 colour too. 0x1020000 is the bc6 encoder,
-       * 0x20000 the bc4 one, 0xc30000 the bc3 one. */
-      opts = s ? (int64_t)(strtoul(s, NULL, 0) & 0xffffffffu) : 0x3020000;
-   }
-   return opts;
-}
-
 static VkFormatFeatureFlags2
 get_image_plane_format_features(struct panvk_physical_device *physical_device,
                                 VkFormat format)
@@ -2074,18 +1882,6 @@ get_image_plane_format_features(struct panvk_physical_device *physical_device,
    const struct pan_format fmt = physical_device->formats.all[pfmt];
    unsigned arch = pan_arch(physical_device->kmod.dev->props.gpu_id);
 
-   /* Without emulation, BC formats take the native per-format path below. */
-   if (panvk_format_is_bc(format) && panvk_bc_emul_enabled(physical_device)) {
-      features = VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-                 VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
-                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-                 VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                 VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
-      if (arch >= 10)
-         features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
-      return features;
-   }
-
    if (!format_is_supported(physical_device, fmt, pfmt))
       return 0;
 
@@ -2094,12 +1890,21 @@ get_image_plane_format_features(struct panvk_physical_device *physical_device,
                   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
                   VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
 
-      if (arch >= 10)
+      /* v9: EXPERIMENTAL, opt-in: min/max reduction is emulated in the
+       * shader (panvk_v9_nir_lower_minmax.h). */
+      if (arch >= 10 || panvk_v9_sampler_emulation_exposed(arch))
          features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
 
       /* Integer formats only support nearest filtering */
-      if (!util_format_is_scaled(pfmt) && !util_format_is_pure_integer(pfmt))
+      if (!util_format_is_scaled(pfmt) && !util_format_is_pure_integer(pfmt)) {
          features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+
+         /* v9: EXPERIMENTAL cubic filter emulation, opt-in, colour formats
+          * only (the emulation does not handle depth compare). */
+         if (panvk_v9_sampler_emulation_exposed(arch) &&
+             !util_format_is_depth_or_stencil(pfmt))
+            features |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT;
+      }
 
       features |= VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
 
@@ -2344,10 +2149,8 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    VkFormatFeatureFlags buffer_legacy =
       vk_format_features2_to_features(buffer);
 
-   const bool optimal_only = panvk_format_is_bc(format);
-
    pFormatProperties->formatProperties = (VkFormatProperties){
-      .linearTilingFeatures = optimal_only ? 0 : tex_legacy,
+      .linearTilingFeatures = tex_legacy,
       .optimalTilingFeatures = tex_legacy,
       .bufferFeatures = buffer_legacy,
    };
@@ -2355,7 +2158,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
    VkFormatProperties3 *formatProperties3 =
       vk_find_struct(pFormatProperties->pNext, FORMAT_PROPERTIES_3);
    if (formatProperties3) {
-      formatProperties3->linearTilingFeatures = optimal_only ? 0 : tex;
+      formatProperties3->linearTilingFeatures = tex;
       formatProperties3->optimalTilingFeatures = tex;
       formatProperties3->bufferFeatures = buffer;
    }
@@ -2371,7 +2174,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                               list->pDrmFormatModifierProperties,
                               &list->drmFormatModifierCount);
 
-      if (tex && !optimal_only) {
+      if (tex) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
             uint32_t caps =
@@ -2405,7 +2208,7 @@ panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
                               list2->pDrmFormatModifierProperties,
                               &list2->drmFormatModifierCount);
 
-      if (tex && !optimal_only) {
+      if (tex) {
          for (uint32_t mi = 0; mi < ARRAY_SIZE(supported); mi++) {
             uint64_t mod = supported[mi];
             uint32_t caps =
@@ -2596,19 +2399,6 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
       goto unsupported;
    }
 
-   if (panvk_format_is_bc(info->format) &&
-       (info->tiling != VK_IMAGE_TILING_OPTIMAL ||
-        info->type == VK_IMAGE_TYPE_1D ||
-        (info->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                        VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
-                        VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
-                        VK_IMAGE_CREATE_DISJOINT_BIT)) ||
-        (info->usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT |
-                        VK_IMAGE_USAGE_STORAGE_BIT |
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))))
-      goto unsupported;
-
    if (ycbcr_info && info->type != VK_IMAGE_TYPE_2D)
       goto unsupported;
 
@@ -2653,7 +2443,8 @@ get_image_format_properties(struct panvk_physical_device *physical_device,
         (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
        !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
-       !(all_usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+       (!(all_usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+        physical_device->vk.supported_features.shaderStorageImageMultisample)) {
       sampleCounts |=
          get_image_format_sample_counts(physical_device, info->format);
    }

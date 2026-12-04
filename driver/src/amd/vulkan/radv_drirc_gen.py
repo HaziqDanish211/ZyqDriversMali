@@ -8,7 +8,6 @@ import sys
 VALID_COMMON_VK_OPTIONS = {
     "force_vk_devicename",
     "vk_lower_terminate_to_discard",
-    "vk_zero_vram",
     "vk_require_etc2",
     "vk_require_astc",
 }
@@ -93,6 +92,9 @@ def declare_options():
         B("radv_gfx10_descriptor_alias_robust", False,
           "Shader based workaround to make reading storage/uniform/texel buffers as images robust.",
           c_name="gfx10_descriptor_alias_robust"),
+        B("radv_disable_binning_gfx11", False,
+          "Disable primitive binning on GFX11 to workaround a hw bug.",
+          c_name="disable_binning_gfx11"),
     ]
 
     performance_options = [
@@ -112,7 +114,7 @@ def declare_options():
           "Expose a dedicated SDMA transfer queue so transfer-queue copies run on the async DMA engine.",
           c_name="enable_transfer_queue"),
         S("radv_gfx12_hiz_wa",
-          description="Choose the specific HiZ workaround to apply on GFX12 (RDNA4). Accepted values are: disabled, partial or full",
+          description="Choose the specific HiZ workaround to apply on GFX12 (RDNA4). Accepted values are: disabled, partial, full or full_rez",
           c_name="gfx12_hiz_wa"),
         B("radv_force_exclusive_image", False,
           description="Force using exclusive images for apps that incorrectly use concurrent for everything.",
@@ -181,7 +183,7 @@ def main():
     parser.add_argument('--drirc-src')
     parser.add_argument('--drirc-hdr')
     parser.add_argument('--rst')
-    parser.add_argument('--validate', required=True)
+    parser.add_argument('--validate', nargs='+', required=True)
     args = parser.parse_args()
 
     if (args.drirc_src is None) != (args.drirc_hdr is None):
@@ -190,7 +192,7 @@ def main():
     sys.path.insert(0, args.import_path)
     import drirc_gen
 
-    drirc_gen.drirc_validate([args.validate], declare_options())
+    drirc_gen.drirc_validate(args.validate, declare_options())
 
     if args.drirc_src and args.drirc_hdr:
         drirc_gen.drirc_generate(args.drirc_src, args.drirc_hdr, "radv", declare_options())

@@ -44,15 +44,21 @@ def unstripped_sections(path):
         names.append(data[name_off:data.index(b'\0', name_off)].decode('ascii', 'replace'))
     return [n for n in names if n == '.symtab' or n.startswith('.debug')]
 
-def license_documents():
+def license_documents(source_root):
     paths = [
         os.path.join(ROOT, 'LICENSE'),
         os.path.join(ROOT, 'android', 'NOTICE.txt'),
         os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'),
         os.path.join(ROOT, '..', 'LICENSE'),
     ]
-    for dirname in ('LICENSES', 'licenses'):
+    for dirname in ('LICENSES',):
         license_root = os.path.join(ROOT, dirname)
+        if os.path.isdir(license_root):
+            for current, dirs, files in os.walk(license_root):
+                dirs.sort()
+                paths.extend(os.path.join(current, name) for name in sorted(files))
+    for dirname in ('LICENSES', 'licenses'):
+        license_root = os.path.join(source_root, dirname)
         if os.path.isdir(license_root):
             for current, dirs, files in os.walk(license_root):
                 dirs.sort()
@@ -60,6 +66,7 @@ def license_documents():
 
     documents = []
     seen = set()
+    project_license = os.path.abspath(os.path.join(ROOT, '..', 'LICENSE'))
     for path in paths:
         path = os.path.abspath(path)
         if path in seen or not os.path.isfile(path):
@@ -67,8 +74,17 @@ def license_documents():
         seen.add(path)
         with open(path, encoding='utf-8') as license_file:
             text = license_file.read()
+        if path == project_license:
+            display_path = 'PROJECT/LICENSE'
+        elif os.path.commonpath((path, os.path.abspath(source_root))) == os.path.abspath(source_root):
+            display_path = os.path.join(
+                'Mesa',
+                os.path.relpath(path, os.path.abspath(source_root)),
+            )
+        else:
+            display_path = os.path.relpath(path, ROOT)
         documents.append({
-            'path': os.path.relpath(path, ROOT),
+            'path': display_path,
             'text': text,
         })
     return documents
@@ -96,18 +112,29 @@ def main():
     if leftovers:
         sys.exit('error: %s is not stripped (%s); run llvm-strip first' % (lib, ', '.join(leftovers[:4])))
 
+    source_root = os.environ.get('MESA_SOURCE_DIR')
     source_commit = os.environ.get('MESA_SOURCE_COMMIT')
-    port_patch_sha256 = os.environ.get('G57_PORT_PATCH_SHA256')
+    patch_stack_id = os.environ.get('PATCH_STACK_ID')
+    patch_stack_source_commit = os.environ.get('PATCH_STACK_SOURCE_COMMIT')
+    port_patch_sha256 = os.environ.get('PATCH_STACK_SHA256')
     profile = os.environ.get('KBASE_PROFILE')
     ndk_revision = os.environ.get('ANDROID_NDK_REVISION')
     api_level = os.environ.get('ANDROID_API_LEVEL')
-    if not all((source_commit, port_patch_sha256, profile, ndk_revision, api_level)):
+    if not all((source_root, source_commit, patch_stack_id,
+                patch_stack_source_commit, port_patch_sha256, profile,
+                ndk_revision, api_level)):
         sys.exit('error: missing pinned source/toolchain metadata in environment')
+    if not os.path.isdir(source_root):
+        sys.exit('error: MESA_SOURCE_DIR is not a Mesa source checkout')
+    if not re.fullmatch(r'[0-9a-f]{40}', source_commit):
+        sys.exit('error: Mesa source commit must be a full lowercase Git SHA')
+    if not re.fullmatch(r'[0-9a-f]{40}', patch_stack_source_commit):
+        sys.exit('error: patch stack source commit must be a full lowercase Git SHA')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', port_patch_sha256):
-        sys.exit('error: G57 port patch SHA-256 must use sha256:<64 lowercase hex digits>')
+        sys.exit('error: patch stack SHA-256 must use sha256:<64 lowercase hex digits>')
 
-    mesa_version = open(os.path.join(ROOT, 'VERSION')).read().strip()
-    header = open(os.path.join(ROOT, 'include', 'vulkan', 'vulkan_core.h')).read()
+    mesa_version = open(os.path.join(source_root, 'VERSION')).read().strip()
+    header = open(os.path.join(source_root, 'include', 'vulkan', 'vulkan_core.h')).read()
     api = re.search(r'VK_HEADER_VERSION_COMPLETE VK_MAKE_API_VERSION\(0, (\d+), (\d+), VK_HEADER_VERSION\)', header)
     patch = re.search(r'#define VK_HEADER_VERSION (\d+)', header)
     # The G57 v9 JM port reports Vulkan 1.3.
@@ -117,13 +144,14 @@ def main():
     count = git('rev-list', '--count', 'HEAD') or '1'
     suffix = '-' + commit if commit else ''
 
-    documents = license_documents()
+    documents = license_documents(source_root)
     meta = {
         'schemaVersion': 1,
         'name': 'Ziquや PanVK Mali-G57 JM (Mesa %s%s)' %
                 (mesa_version, suffix),
         'description': 'Experimental PanVK port for Mali-G57 Valhall v9 job-manager devices on '
-                       'Android kbase, based on JimVulkan Mesa %s.' % mesa_version,
+                       'Android kbase, based on Mesa %s and patch stack %s.' %
+                       (mesa_version, patch_stack_id),
         'author': 'Ziquや',
         'packageVersion': count,
         'vendor': 'Mesa',
@@ -133,7 +161,8 @@ def main():
         'targetGpu': 'Mali-G57',
         'backend': 'Valhall v9 job manager',
         'sourceCommit': source_commit,
-        'portPatch': 'jimvulkan-g57-v9',
+        'patchStackSourceCommit': patch_stack_source_commit,
+        'portPatch': patch_stack_id,
         'portPatchSha256': port_patch_sha256,
         'profile': profile,
         'abi': 'android-aarch64-bionic',

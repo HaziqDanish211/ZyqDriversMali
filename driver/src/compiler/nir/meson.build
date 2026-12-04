@@ -84,7 +84,6 @@ with_nir_headers_only = not with_gfx_compute or (
   not [
     with_gallium_va,
     with_any_vk,
-    with_gallium_st_d3d10umd,
     with_gallium_rusticl,
     with_microsoft_clc,
     with_spirv_to_dxil,
@@ -283,7 +282,6 @@ else
   'nir_opt_licm.c',
   'nir_opt_load_skip_helpers.c',
   'nir_opt_load_store_vectorize.c',
-  'nir_opt_vectorize_robust_ssbo_loads.c',
   'nir_opt_loop.c',
   'nir_opt_loop_unroll.c',
   'nir_opt_memcpy.c',

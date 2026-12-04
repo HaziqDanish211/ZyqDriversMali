@@ -1,20 +1,25 @@
 #!/bin/sh
-# Build the experimental Mali-G57 JM driver from pinned JimVulkan Mesa sources.
+# Build the experimental Mali-G57 JM driver from pinned upstream Mesa sources.
 #
 # usage: ./build.sh [path-to-android-ndk-r27d]
 # The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT.
-# BUILD_DIR overrides the build and source cache (default: build-jimvulkan-g57).
-# MESA_DIR can point at an existing JimVulkan checkout.
+# BUILD_DIR overrides the build and source cache (default: build-panvk-g57-test9).
+# MESA_DIR can point at a clean checkout of the pinned upstream Mesa commit.
 set -eu
 
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 
-JIM_REPO=https://github.com/JimVulkan/mali-panvk.git
-JIM_COMMIT=fb3b49d016544c19d83e558462f2d29470e77c28
+MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
+MESA_COMMIT=feeadb5f55f4ba14a5c5ddc84ba20177e419cffb
+PATCH_STACK_SOURCE_COMMIT=7f28e47db6e50215fbe2935cecaf048f23d6dbfb
 ANDROID_API_LEVEL=29
 NDK_REVISION=27.3.13750724
-G57_PATCH="$ROOT/patches/jimvulkan-g57-v9.patch"
+PATCH_DIR="$ROOT/patches/fourfectvk-test9"
+PATCH_SERIES="$PATCH_DIR/series"
+MESON_PACKAGE_CACHE_DIR="${MESON_PACKAGE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/meson-packagecache}"
+mkdir -p "$MESON_PACKAGE_CACHE_DIR"
+export MESON_PACKAGE_CACHE_DIR
 
 NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 if [ -z "$NDK" ] || [ ! -f "$NDK/source.properties" ]; then
@@ -40,7 +45,7 @@ for tool in git meson ninja python3 pkg-config glslangValidator; do
    fi
 done
 
-BUILD="${BUILD_DIR:-build-jimvulkan-g57}"
+BUILD="${BUILD_DIR:-build-panvk-g57-test9}"
 case "$BUILD" in
    /*) ;;
    *) BUILD="$ROOT/$BUILD" ;;
@@ -56,8 +61,8 @@ if [ ! -x "$NDK_BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang" ]; then
    echo "error: no API $ANDROID_API_LEVEL arm64 compiler in $NDK_BIN" >&2
    exit 1
 fi
-if [ ! -f "$G57_PATCH" ]; then
-   echo "error: G57 source patch not found: $G57_PATCH" >&2
+if [ ! -f "$PATCH_SERIES" ]; then
+   echo "error: pinned PanVK patch series not found: $PATCH_SERIES" >&2
    exit 1
 fi
 
@@ -67,47 +72,118 @@ if ! git -C "$MESA" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       echo "error: $MESA exists but is not a Git checkout" >&2
       exit 1
    fi
-   git clone --filter=blob:none --no-checkout "$JIM_REPO" "$MESA"
+   git clone --filter=blob:none --no-checkout "$MESA_REPO" "$MESA"
 fi
 
 ORIGIN=$(git -C "$MESA" remote get-url origin)
 case "$ORIGIN" in
-   "$JIM_REPO"|"${JIM_REPO%.git}") ;;
+   "$MESA_REPO"|"${MESA_REPO%.git}") ;;
    *) echo "error: unexpected Mesa origin: $ORIGIN" >&2; exit 1 ;;
 esac
 
-git -C "$MESA" fetch --depth 1 origin "$JIM_COMMIT"
-git -C "$MESA" checkout --detach "$JIM_COMMIT"
-if [ "$(git -C "$MESA" rev-parse HEAD)" != "$JIM_COMMIT" ]; then
-   echo "error: JimVulkan checkout does not match the pinned commit" >&2
+git -C "$MESA" fetch --depth 1 origin "$MESA_COMMIT"
+git -C "$MESA" checkout --detach "$MESA_COMMIT"
+if [ "$(git -C "$MESA" rev-parse HEAD)" != "$MESA_COMMIT" ]; then
+   echo "error: Mesa checkout does not match the pinned upstream commit" >&2
    exit 1
 fi
 
-if git -C "$MESA" apply --reverse --check "$G57_PATCH" >/dev/null 2>&1; then
-   :
-elif git -C "$MESA" apply --check "$G57_PATCH" >/dev/null 2>&1; then
-   if [ -n "$(git -C "$MESA" status --porcelain)" ]; then
-      echo "error: Mesa checkout has unexpected local changes" >&2
+PATCH_STACK_SHA256=$(python3 - "$PATCH_DIR" "$ROOT" "$PATCH_STACK_SOURCE_COMMIT" <<'PY'
+import hashlib
+from pathlib import Path
+import sys
+
+patch_root = Path(sys.argv[1])
+project_root = Path(sys.argv[2])
+source_commit = sys.argv[3]
+series = patch_root / "series"
+entries = [
+    line.strip()
+    for line in series.read_text().splitlines()
+    if line.strip() and not line.lstrip().startswith("#")
+]
+if not entries:
+    raise SystemExit("error: PanVK patch series is empty")
+
+digest = hashlib.sha256()
+digest.update(source_commit.encode())
+digest.update(b"\0")
+for relative_path in entries:
+    path = patch_root / relative_path
+    if not path.is_file():
+        raise SystemExit(f"error: patch in series is missing: {relative_path}")
+    digest.update(relative_path.encode())
+    digest.update(b"\0")
+    digest.update(path.read_bytes())
+    digest.update(b"\0")
+for relative_path in (
+    "android/apply-android-logging.py",
+    "src/util/u_android_app_dir.h",
+):
+    path = project_root / relative_path
+    if not path.is_file():
+        raise SystemExit(f"error: Android logging source is missing: {relative_path}")
+    digest.update(relative_path.encode())
+    digest.update(b"\0")
+    digest.update(path.read_bytes())
+    digest.update(b"\0")
+print(digest.hexdigest())
+PY
+)
+
+source_tree_hash()
+(
+   INDEX="$BUILD/.mesa-source-index.$$"
+   rm -f "$INDEX" "$INDEX.lock"
+   trap 'rm -f "$INDEX" "$INDEX.lock"' EXIT
+   GIT_INDEX_FILE="$INDEX" git -C "$MESA" read-tree HEAD
+   GIT_INDEX_FILE="$INDEX" git -C "$MESA" add -A
+   GIT_INDEX_FILE="$INDEX" git -C "$MESA" write-tree
+)
+
+BASE_TREE=$(git -C "$MESA" rev-parse 'HEAD^{tree}')
+MESA_TREE=$(source_tree_hash)
+GIT_DIR=$(git -C "$MESA" rev-parse --absolute-git-dir)
+SOURCE_STATE="$GIT_DIR/zyq-panvk-test9-source-state"
+EXPECTED_STATE=$(printf '%s\n%s\n%s' "$MESA_COMMIT" "$PATCH_STACK_SHA256" "$MESA_TREE")
+
+if [ "$MESA_TREE" = "$BASE_TREE" ]; then
+   if [ -e "$SOURCE_STATE" ]; then
+      echo "error: Mesa source state marker exists but the checkout is clean" >&2
       exit 1
    fi
-   git -C "$MESA" apply "$G57_PATCH"
+   while IFS= read -r PATCH_REL || [ -n "$PATCH_REL" ]; do
+      case "$PATCH_REL" in
+         ""|\#*) continue ;;
+      esac
+      PATCH_FILE="$PATCH_DIR/$PATCH_REL"
+      git -C "$MESA" apply --whitespace=fix --check "$PATCH_FILE"
+      git -C "$MESA" apply --whitespace=fix "$PATCH_FILE"
+   done < "$PATCH_SERIES"
+   python3 "$ROOT/android/apply-android-logging.py" "$MESA"
+   MESA_TREE=$(source_tree_hash)
+   STATE_TMP="$SOURCE_STATE.tmp.$$"
+   printf '%s\n%s\n%s\n' "$MESA_COMMIT" "$PATCH_STACK_SHA256" "$MESA_TREE" > "$STATE_TMP"
+   mv "$STATE_TMP" "$SOURCE_STATE"
+elif [ -f "$SOURCE_STATE" ] && [ "$(cat "$SOURCE_STATE")" = "$EXPECTED_STATE" ]; then
+   echo "Verified existing Mesa source and Test9 patch stack."
 else
-   echo "error: G57 patch does not match the pinned JimVulkan source" >&2
+   echo "error: Mesa checkout is neither the clean pinned base nor the verified patched source" >&2
+   echo "error: use a fresh MESA_DIR or investigate unexpected source changes" >&2
    exit 1
 fi
-
-python3 "$ROOT/android/apply-android-logging.py" "$MESA"
 
 PATH="$NDK_BIN:$PATH"
 export PATH
-export MESA_GIT_SHA1_OVERRIDE="$JIM_COMMIT"
+export MESA_GIT_SHA1_OVERRIDE="$MESA_COMMIT"
 
 HOSTB="$BUILD/build-host"
 if [ ! -f "$HOSTB/build.ninja" ]; then
    meson setup "$HOSTB" "$MESA" \
       -Dbuildtype=debugoptimized \
       -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
-      -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dplatforms= -Dllvm=enabled \
+      -Dvulkan-drivers=panfrost -Dpanfrost-kmds=kbase \
+      -Dgallium-drivers= -Dplatforms= -Dllvm=enabled \
       -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled -Dgbm=disabled \
       -Dtools= -Dvideo-codecs= \
       -Dallow-fallback-for=libdrm --force-fallback-for=libdrm,expat,zlib \
@@ -148,7 +224,8 @@ configure_android()
       -Dbuildtype=debugoptimized -Db_ndebug=true \
       -Dplatforms=android -Dplatform-sdk-version="$ANDROID_API_LEVEL" \
       -Dandroid-stub=true -Dandroid-strict=false -Dandroid-libbacktrace=disabled \
-      -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dtools= -Dvideo-codecs= \
+      -Dvulkan-drivers=panfrost -Dpanfrost-kmds=kbase \
+      -Dgallium-drivers= -Dtools= -Dvideo-codecs= \
       -Dmesa-clc=system -Dprecomp-compiler=system \
       -Dllvm=disabled -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
       -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
@@ -167,11 +244,11 @@ ninja -C "$ANDROIDB" src/panfrost/vulkan/libvulkan_panfrost.so
 STRIPPED_SO="$BUILD/libvulkan_panfrost.so"
 "$NDK_BIN/llvm-strip" -o "$STRIPPED_SO" \
    "$ANDROIDB/src/panfrost/vulkan/libvulkan_panfrost.so"
-PORT_PATCH_SHA256=$(python3 -c \
-   'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
-   "$G57_PATCH")
-MESA_SOURCE_COMMIT="$JIM_COMMIT" \
-G57_PORT_PATCH_SHA256="sha256:$PORT_PATCH_SHA256" \
+MESA_SOURCE_DIR="$MESA" \
+MESA_SOURCE_COMMIT="$MESA_COMMIT" \
+PATCH_STACK_ID="noysz-fourfectvk-test9" \
+PATCH_STACK_SOURCE_COMMIT="$PATCH_STACK_SOURCE_COMMIT" \
+PATCH_STACK_SHA256="sha256:$PATCH_STACK_SHA256" \
 KBASE_PROFILE=g57-v9-jm \
 ANDROID_NDK_REVISION="$NDK_REVISION" \
 ANDROID_API_LEVEL="$ANDROID_API_LEVEL" \

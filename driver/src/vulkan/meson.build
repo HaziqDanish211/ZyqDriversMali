@@ -9,10 +9,8 @@ vulkan_icd_link_depends = []
 if with_platform_android
   vulkan_icd_symbols = files('vulkan-icd-android-symbols.txt')
   if with_ld_version_script
-    # panvk-kbase-android: application-loadable ICD (HMI + ICD symbols).
-    # New file; see patches/app-loader/files/src/vulkan/.
-    vulkan_icd_link_args += ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'vulkan-app-loader.sym')]
-    vulkan_icd_link_depends += files('vulkan-app-loader.sym')
+    vulkan_icd_link_args += ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'vulkan-android.sym')]
+    vulkan_icd_link_depends += files('vulkan-android.sym')
   endif
 else
   vulkan_icd_symbols = files('vulkan-icd-symbols.txt')
@@ -56,7 +54,7 @@ if with_platform_wayland
   vulkan_wsi_deps += dep_wayland_client
   vulkan_wsi_list += '-DVK_USE_PLATFORM_WAYLAND_KHR'
 endif
-if system_has_kms_drm and not with_platform_android
+if system_has_kms_drm and not with_platform_android and false # PATCH: keep in sync with wsi/meson.build - direct-display WSI disabled
   vulkan_wsi_deps += [dep_libdrm, dep_display_info]
   vulkan_wsi_list += '-DVK_USE_PLATFORM_DISPLAY_KHR'
 endif

@@ -12,7 +12,7 @@ a200-gl:
     CI_TRON_TIMEOUT__OVERALL__MINUTES: 180
     DEQP_SUITE: freedreno-a200
 
-a306-gl:
+.a306-gl:
   extends:
     - .lava-arm64-test-gl
     - .lava-dragonboard-410c:arm64
@@ -22,7 +22,7 @@ a306-gl:
     FDO_CI_CONCURRENT: 6
   parallel: 5
 
-a306-piglit:
+.a306-piglit:
   extends:
     - .lava-arm64-test-gl
     - .lava-dragonboard-410c:arm64
@@ -33,8 +33,6 @@ a306-piglit:
     DEQP_SUITE: freedreno-a306-piglit
     HWCI_START_WESTON: 1
 
-# Something happened and now this hangchecks and doesn't recover.  Unkown when
-# it started.
 .a306-piglit-gl:
   extends:
     - .lava-arm64-test-gl
@@ -42,12 +40,11 @@ a306-piglit:
     - .test-piglit
     - .collabora-freedreno-manual-rules
   variables:
-    BM_KERNEL_EXTRA_ARGS: "msm.num_hw_submissions=1"
     DEQP_SUITE: freedreno-a306-piglit-quick-gl
     FDO_CI_CONCURRENT: 3
     HWCI_START_WESTON: 1
 
-a306-piglit-shader:
+.a306-piglit-shader:
   extends:
     - .lava-arm64-test-gl
     - .lava-dragonboard-410c:arm64
@@ -58,7 +55,7 @@ a306-piglit-shader:
     FDO_CI_CONCURRENT: 6
     HWCI_START_WESTON: 1
 
-a306-traces:
+.a306-traces:
   extends:
     - .lava-arm64-piglit-traces
     - .lava-dragonboard-410c:arm64

@@ -11,9 +11,6 @@ endif
 
 if with_platform_x11
   files_vulkan_wsi += files('wsi_common_x11.c')
-  if with_platform_android
-    files_vulkan_wsi += files('wsi_x11_dlopen.c')
-  endif
   links_vulkan_wsi += libloader_x11
   links_vulkan_wsi += libloader
 endif
@@ -41,7 +38,7 @@ if with_platform_macos
   files_vulkan_wsi += files('wsi_common_metal.c', 'wsi_common_metal_layer.m')
 endif
 
-if system_has_kms_drm and not with_platform_android
+if system_has_kms_drm and not with_platform_android and false # PATCH: skip direct-display WSI (pthread_cancel unsupported on Bionic/Termux; not needed for Android HAL driver)
   files_vulkan_wsi += files('wsi_common_display.c')
 endif
 

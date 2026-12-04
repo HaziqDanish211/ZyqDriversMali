@@ -52,9 +52,6 @@ panvk_storage_pview(const struct panvk_image_view *view,
 {
    struct pan_image_view spview = *pview;
 
-   if (spview.dim == MALI_TEXTURE_DIMENSION_CUBE)
-      spview.dim = MALI_TEXTURE_DIMENSION_2D;
-
    /* A storage view only sees its Z-slice range. The range defaults to the
     * full view depth, so non-sliced views are left unchanged
     * (VK_EXT_image_sliced_view_of_3d).
@@ -67,6 +64,70 @@ panvk_storage_pview(const struct panvk_image_view *view,
 
    return spview;
 }
+
+#if PAN_ARCH == 9
+/* v9 LD_TEX/LEA_TEX cannot address the samples of a 2D multisampled texture
+ * descriptor: a sample index >= 1 is out of bounds (loads return 0, stores
+ * are dropped), and with an array the R coordinate selects the layer.
+ * Described as a 3D texture, one slice per (layer, sample), every sample is
+ * addressed where the render target puts it: pan_layout already lays a
+ * multisampled image out as samples x surface stride, and a layer is exactly
+ * samples x surface stride. The sample count goes in the Array size field,
+ * which 3D textures do not use, for panvk_v9_lower_image_ms() to fold
+ * z = layer * samples + sample, and the plane (the view's first layer) is
+ * sized to cover all its layers, since 3D accesses are bounded by the plane
+ * size. PANVK_V9_MS_STORAGE_2D=1 keeps the 2D multisampled descriptor (A/B
+ * control).
+ */
+static bool
+panvk_v9_ms_storage_2d(void)
+{
+   static int ms_2d = -1;
+   if (ms_2d < 0)
+      ms_2d = getenv("PANVK_V9_MS_STORAGE_2D") != NULL;
+   return ms_2d;
+}
+
+static void
+panvk_v9_storage_ms_as_3d(const struct panvk_image_view *view,
+                          struct mali_texture_packed *desc, void *payload)
+{
+   const struct panvk_image *image =
+      container_of(view->vk.image, struct panvk_image, vk);
+   const unsigned samples = image->vk.samples;
+
+   if (samples <= 1 || panvk_v9_ms_storage_2d())
+      return;
+
+   const struct pan_image_plane *plane = &image->planes[0].plane;
+   ASSERTED const uint64_t surface_stride_B =
+      plane->layout.slices[0].tiled_or_linear.surface_stride_B;
+   assert(image->vk.mip_levels == 1);
+   assert(image->vk.array_layers == 1 ||
+          plane->layout.array_stride_B == samples * surface_stride_B);
+
+   pan_unpack(desc, TEXTURE, tex);
+   assert(tex.dimension == MALI_TEXTURE_DIMENSION_2D);
+
+   pan_pack(desc, TEXTURE, cfg) {
+      cfg = tex;
+      cfg.dimension = MALI_TEXTURE_DIMENSION_3D;
+      cfg.sample_count = 1;
+      cfg.depth = tex.array_size * samples;
+      cfg.array_size = samples;
+   }
+
+   if (tex.array_size > 1) {
+      struct mali_generic_plane_packed *gplane = payload;
+      pan_unpack(gplane, GENERIC_PLANE, p);
+      assert(p.plane_type == MALI_PLANE_TYPE_GENERIC);
+      pan_pack(gplane, GENERIC_PLANE, cfg) {
+         cfg = p;
+         cfg.size = tex.array_size * plane->layout.array_stride_B;
+      }
+   }
+}
+#endif
 
 static VkResult
 prepare_tex_descs(struct panvk_image_view *view)
@@ -97,15 +158,9 @@ prepare_tex_descs(struct panvk_image_view *view)
       util_format_compose_swizzles(r001, view->pview.swizzle, pview.swizzle);
    }
 #if PAN_ARCH == 7
-   /* v7 requires AFBC reswizzle. With customBorderColorWithoutFormat
-    * enabled, only AFBC images get it (jm-v7 044): the sampler cannot
-    * pre-swizzle a border color without a format, so R/B-swapped formats
-    * do not use AFBC then (panvk_image_can_use_mod()) and keep their native
-    * component order, which the border color matches. */
+   /* v7 requires AFBC reswizzle. */
    else if (!pan_format_is_yuv(view->pview.format) &&
-            pan_afbc_supports_format(PAN_ARCH, view->pview.format) &&
-            (drm_is_afbc(image->vk.drm_format_mod) ||
-             !dev->vk.enabled_features.customBorderColorWithoutFormat))
+            pan_afbc_supports_format(PAN_ARCH, view->pview.format))
       GENX(pan_texture_afbc_reswizzle)(&pview);
 #endif
 
@@ -174,6 +229,10 @@ prepare_tex_descs(struct panvk_image_view *view)
                struct pan_image_view spview = panvk_storage_pview(view, &pview);
                GENX(pan_storage_texture_emit)(
                   &spview, &view->descs.storage_tex[plane], &storage_ptr);
+#if PAN_ARCH == 9
+               panvk_v9_storage_ms_as_3d(view, &view->descs.storage_tex[plane],
+                                         storage_ptr.cpu);
+#endif
                storage_ptr = pan_ptr_offset(storage_ptr, tex_payload_size);
             }
 #endif
@@ -187,6 +246,10 @@ prepare_tex_descs(struct panvk_image_view *view)
             struct pan_image_view spview = panvk_storage_pview(view, &pview);
             GENX(pan_storage_texture_emit)(&spview, &view->descs.storage_tex[0],
                                            &storage_ptr);
+#if PAN_ARCH == 9
+            panvk_v9_storage_ms_as_3d(view, &view->descs.storage_tex[0],
+                                      storage_ptr.cpu);
+#endif
          }
 #endif
       }
@@ -437,28 +500,6 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
       view->pview.format = panvk_image_stencil_only_pfmt(image);
    else if (view->vk.aspects == VK_IMAGE_ASPECT_DEPTH_BIT)
       view->pview.format = panvk_image_depth_only_pfmt(image);
-
-   if (image->bc_emul && panvk_format_is_bc(view->vk.view_format)) {
-      view->pview.format = panvk_bc_view_pfmt(image, view->vk.view_format);
-      /* The BC6H ASTC shadow (csf-v11/202) is HDR: the flag computed from
-       * the BC view format above must follow the format swap. */
-      view->pview.astc.hdr = util_format_is_astc_hdr(view->pview.format);
-      view->pview.planes[0] = (struct pan_image_plane_ref){
-         .image = &image->bc_decoded.image,
-         .plane_idx = 0,
-      };
-
-      if (view->vk.view_format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||
-          view->vk.view_format == VK_FORMAT_BC1_RGB_SRGB_BLOCK) {
-         static const unsigned char rgb1[4] = {
-            PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_1,
-         };
-         unsigned char swz[4];
-
-         util_format_compose_swizzles(rgb1, view->pview.swizzle, swz);
-         memcpy(view->pview.swizzle, swz, sizeof(swz));
-      }
-   }
 
    VkImageUsageFlags tex_usage_mask = VK_IMAGE_USAGE_SAMPLED_BIT;
 

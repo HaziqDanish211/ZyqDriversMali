@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "pan_compiler.h"
 #include "pan_nir.h"
 #include "bifrost/bifrost.h"
 #include "bifrost/valhall/valhall.h"
@@ -20,6 +21,7 @@ struct tex_srcs {
    nir_def *ddx;
    nir_def *ddy;
    nir_def *z_cmpr;
+   nir_def *proj;
 };
 
 static nir_def *
@@ -51,6 +53,7 @@ steal_tex_srcs(nir_builder *b, nir_tex_instr *tex)
       case nir_tex_src_min_lod:        srcs.min_lod = def;  break;
       case nir_tex_src_ddx:            srcs.ddx = def;      break;
       case nir_tex_src_ddy:            srcs.ddy = def;      break;
+      case nir_tex_src_projector:      srcs.proj = def;     break;
       default:
          UNREACHABLE("Unsupported texture source");
       }
@@ -593,29 +596,8 @@ bi_lower_tex(nir_builder *b, nir_tex_instr *tex, uint64_t gpu_id)
             comps[i] = nir_get_scalar(nir_imm_int(b, 0), 0);
       }
 
-      if (pan_arch(gpu_id) == 6) {
-         /* jm-v7 102: pack the u8vec4 with 32-bit shifts on v6. The 8-bit
-          * vector pack (MKVEC.v4i8 and friends) of a non-constant offset
-          * faulted with INSTR_INVALID_ENC (event 0x51) on the FTL Galaxy S9
-          * (Mali-G72): PanProbe sampler gather_offsets, whose only
-          * difference from the passing gather case is a dynamic
-          * textureGatherOffset. Constant offsets fold to the same
-          * immediate as before.
-          */
-         nir_def *packed = NULL;
-         for (unsigned i = 0; i < 4; i++) {
-            nir_def *c = nir_u2u32(b, nir_mov_scalar(b, comps[i]));
-            if (i < 3)
-               c = nir_iand_imm(b, c, 0xff);
-            if (i)
-               c = nir_ishl_imm(b, c, i * 8);
-            packed = packed ? nir_ior(b, packed, c) : c;
-         }
-         sr[BI_TEX_SR_OFFSET] = packed;
-      } else {
-         sr[BI_TEX_SR_OFFSET] =
-            nir_pack_32_4x8(b, nir_i2i8(b, nir_vec_scalars(b, comps, 4)));
-      }
+      sr[BI_TEX_SR_OFFSET] =
+         nir_pack_32_4x8(b, nir_i2i8(b, nir_vec_scalars(b, comps, 4)));
       desc.offset_or_bias_disable = true;
    }
 
@@ -725,7 +707,7 @@ va_lower_txf_buf(nir_builder *b, nir_tex_instr *tex, uint64_t gpu_id)
 
    nir_def *addr = nir_pack_64_2x32(b,
       nir_lea_buf_pan(b, srcs.tex_h, srcs.coord));
-   nir_def *cvt = pan_nir_load_va_buf_cvt(b, srcs.tex_h, pan_arch(gpu_id));
+   nir_def *cvt = pan_nir_load_va_buf_cvt(b, srcs.tex_h);
    nir_def *val = nir_load_global_cvt_pan(b, tex->def.num_components,
                                           tex->def.bit_size, addr, cvt,
                                           tex->dest_type);
@@ -838,12 +820,24 @@ va_lower_tex(nir_builder *b, nir_tex_instr *tex, uint64_t gpu_id)
    const unsigned coord_comps = tex->coord_components - tex->is_array;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
       assert(coord_comps == 3);
-      nir_def *desc = build_cube_desc(b, srcs.coord);
-      sr[VA_TEX_SR_COORD_S] = nir_channel(b, desc, 0);
-      sr[VA_TEX_SR_COORD_T] = nir_channel(b, desc, 1);
+      bool is_kraid = pan_use_kraid(pan_arch(gpu_id), b->shader->info.stage,
+                                     b->shader->info.internal);
+      if (pan_arch(gpu_id) >= 11 && is_kraid) {
+         flags.projection_enable = true;
+         for (unsigned i = 0; i < coord_comps; i++)
+            sr[VA_TEX_SR_COORD_S + i] = nir_channel(b, srcs.coord, i);
+      } else {
+         nir_def *desc = build_cube_desc(b, srcs.coord);
+         sr[VA_TEX_SR_COORD_S] = nir_channel(b, desc, 0);
+         sr[VA_TEX_SR_COORD_T] = nir_channel(b, desc, 1);
+      }
    } else {
       for (unsigned i = 0; i < coord_comps; i++)
          sr[VA_TEX_SR_COORD_S + i] = nir_channel(b, srcs.coord, i);
+      if (srcs.proj) {
+         sr[VA_TEX_SR_COORD_Q] = srcs.proj;
+         flags.projection_enable = true;
+      }
    }
 
    if (tex->is_array) {
@@ -1000,8 +994,15 @@ va_lower_lod(nir_builder *b, nir_tex_instr *tex, uint64_t gpu_id)
    tex_h = nir_pad_vector_imm_int(b, tex_h, 0, 2);
 
    nir_def *coord = srcs.coord;
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
-      coord = build_cube_desc(b, coord);
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) {
+      bool is_kraid = pan_use_kraid(pan_arch(gpu_id), b->shader->info.stage,
+                                     b->shader->info.internal);
+      if (pan_arch(gpu_id) >= 11 && is_kraid) {
+         flags.projection_enable = true;
+      } else {
+         coord = build_cube_desc(b, coord);
+      }
+   }
 
    nir_def *grdesc = nir_build_tex(b, nir_texop_gradient_pan,
                                     .dim = tex->sampler_dim,

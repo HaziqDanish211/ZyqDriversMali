@@ -79,17 +79,13 @@ pan_nir_load_va_desc(nir_builder *b, unsigned num_components, unsigned bit_size,
 }
 
 static inline nir_def *
-pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle, unsigned arch)
+pan_nir_load_va_buf_cvt(nir_builder *b, nir_def *handle)
 {
    /* Dword 7 of the buffer descriptor type is unused by hardware and is
     * reserved for software to do whatever it wants with it.  By convention,
     * we place the conversion in dw7 so that we can fetch it from the shader.
     */
    nir_def *cvt = pan_nir_load_va_desc(b, 1, 32, handle, 7 * 4);
-
-   /* v9/v10 also keep PAN_VA_BUF_CVT_NO_ALPHA there. */
-   if (arch < 11)
-      cvt = nir_iand_imm(b, cvt, ~PAN_VA_BUF_CVT_NO_ALPHA);
 
    /* CONSTANT 0000 L */
    nir_def *zero_cvt = nir_imm_int(b, 95 << 12 | 231);
@@ -247,7 +243,6 @@ bool pan_nir_lower_var_special_pan(nir_shader *shader);
 bool pan_nir_lower_noperspective_vs(nir_shader *shader);
 
 bool pan_nir_lower_vs_inputs(nir_shader *shader, uint64_t gpu_id);
-bool pan_nir_lower_vs_inputs_poly(nir_shader *shader, uint64_t gpu_id);
 
 bool pan_nir_lower_vs_outputs(nir_shader *shader, uint64_t gpu_id,
                               const struct pan_varying_layout *varying_layout,
@@ -308,7 +303,13 @@ struct pan_va_tex_flags {
    bool force_delta_enable : 1;
    bool lod_bias_disable : 1;
    bool lod_clamp_disable : 1;
-   unsigned _pad : 20;
+   /* For 1D, 2D and 3D textures, this makes the hardware read an extra q
+    * coordinate and divide the other coordinates by it. For cube maps, it
+    * instead makes the hardware build the cube map descriptor internally
+    * from the raw direction vector.
+    */
+   bool projection_enable : 1;
+   unsigned _pad : 19;
 };
 PRAGMA_DIAGNOSTIC_POP
 static_assert(sizeof(struct pan_va_tex_flags) == 4, "Must fit in uint32_t");

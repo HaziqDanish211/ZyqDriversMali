@@ -36,10 +36,6 @@ struct pan_compile_inputs {
    uint32_t gpu_variant;
    bool is_blend, is_blit;
    bool no_idvs;
-   /* Passthrough already wrote screen-space position for the selected
-    * viewport. Skip nir_lower_viewport_transform so it is not applied twice.
-    */
-   bool skip_viewport_transform;
    uint32_t view_mask;
 
    /* Number of colour buffers gl_FragColor broadcasts to.  Only useful for
@@ -51,6 +47,11 @@ struct pan_compile_inputs {
    /* Whether or not descriptor accesses should add additional robustness
     * checks. */
    bool robust_descriptors;
+
+   /* PATCH v9: texel buffer reads out of the view range return 0 and 1 for a
+    * missing alpha (robustBufferAccess2), checked in the shader against the
+    * element count the driver stores in BUFFER descriptor dword 5. */
+   bool robust_texel_buffers;
 
    /* Varying layout in memory, if known */
    const struct pan_varying_layout *varying_layout;
@@ -642,16 +643,21 @@ pan_res_handle(unsigned table, unsigned index)
    return (table << 24) | index;
 }
 
-/*
- * Software flag in dword 7 of a v9/v10 texel buffer descriptor, next to the
- * conversion. Set when the format has no alpha channel, so that robust
- * out-of-bounds loads can return (0, 0, 0, 1). It is not part of the
- * conversion and is masked off before the conversion is used.
- */
-#define PAN_VA_BUF_CVT_NO_ALPHA BITFIELD_BIT(31)
-
 void pan_disassemble(FILE *fp, const void *code, size_t size, uint64_t gpu_id,
                      bool verbose);
+
+void pan_stats_verbose_prologue(FILE *f, const char *prefix, uint64_t gpu_id,
+                                uint32_t gpu_variant, unsigned arch);
+
+void pan_valhall_stats_verbose(FILE *f, const struct valhall_stats *stats,
+                               const struct valhall_stats *min_stats,
+                               const struct valhall_stats *max_stats,
+                               unsigned tls_size);
+
+void pan_bifrost_stats_verbose(FILE *f, const struct bifrost_stats *stats,
+                               unsigned tls_size);
+
+void pan_stats_verbose_epilogue(FILE *f, const struct pan_shader_info *info);
 
 float pan_va_compute_alu_bound(uint8_t arch, float fma, float cvt, float sfu);
 

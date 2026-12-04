@@ -62,14 +62,12 @@ struct panvk_cmd_meta_graphics_save_ctx {
       struct panvk_shader_desc_state desc;
    } vs;
 
-#if PAN_ARCH >= 9
-   const struct panvk_shader *gs, *tcs, *tes;
-#else
-   /* The emulated geometry shader (jm-v7 007) and the tessellation shaders
-    * (jm-v7 014): meta pipelines bind none.
-    */
-   const struct panvk_shader *gs, *tcs, *tes;
-#endif
+   /* PATCH v9: vk_meta binds VS+FS pipelines, which unbinds TCS/TES/GS.
+    * Restore them with the VS. */
+   struct {
+      const struct panvk_shader *input_vs, *tcs, *tes, *gs;
+      struct panvk_tess_info info;
+   } geom;
 
    struct panvk_occlusion_query_state occlusion_query;
    bool cond_render_enabled;

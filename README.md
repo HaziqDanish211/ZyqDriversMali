@@ -1,80 +1,96 @@
-<h1 align="center">ZyqDriversMali</h1>
-
-<p align="center">
-  Experimental Android PanVK work for Mali-G57
-  <br>
-  <kbd>G57 / VALHALL V9 / JOB MANAGER</kbd>
-</p>
-
-<p align="center">
-  <strong>PACKAGE BUILT</strong> &nbsp;|&nbsp;
-  <strong>DEVICE TEST PENDING</strong> &nbsp;|&nbsp;
-  <strong>EXPERIMENTAL</strong>
-</p>
+<div align="center">
+  <h1>⚡ ZyqDriversMali</h1>
+  <p><strong>PanVK experiments for Mali-G57</strong></p>
+  <p>Valhall v9 · Android kbase · Job Manager</p>
+  <p>
+    <img alt="GPU Mali-G57" src="https://img.shields.io/badge/GPU-Mali--G57-42d392?style=for-the-badge">
+    <img alt="Backend kbase JM" src="https://img.shields.io/badge/BACKEND-kbase%20JM-5686ff?style=for-the-badge">
+    <img alt="Mesa 26.3.0-devel" src="https://img.shields.io/badge/MESA-26.3.0--devel-b66cff?style=for-the-badge">
+    <img alt="Experimental" src="https://img.shields.io/badge/STATUS-EXPERIMENTAL-ffb454?style=for-the-badge">
+  </p>
+  <p>
+    <a href="#project">Project</a> ·
+    <a href="#build">Build</a> ·
+    <a href="#source-credits">Source credits</a> ·
+    <a href="#safety--status">Safety &amp; status</a>
+  </p>
+</div>
 
 ---
 
-> [!CAUTION]
-> A successful compile and package do not prove that the driver loads or that
-> games run safely. This build has **not** been tested on a Mali-G57 Android
-> device. An Android emulator may not expose Mali-G57 hardware or the kbase
-> interface this driver requires.
+> [!IMPORTANT]
+> This is an experimental driver project, not a ready-to-install replacement
+> for your device's graphics driver. The source has been migrated, but this
+> repository's migrated build has **not yet been compiled or tested on a
+> Mali-G57 device**.
 
-## At a glance
+## Project
 
-| | |
-|---|---|
-| **GPU target** | Mali-G57, Valhall v9 JM |
-| **Mesa base** | JimVulkan `26.3.0-devel`, pinned commit `fb3b49d016544c19d83e558462f2d29470e77c28` |
-| **Android build** | API 29, NDK r27d (`27.3.13750724`) |
-| **Build result** | ARM64 `libvulkan_panfrost.so` compiles and links |
-| **Package** | [Download alpha10](https://github.com/HaziqDanish211/ZyqDriversMali/releases/download/v0.1.0-alpha10/mali-panvk-g57-jm-26.3.0-devel.adpkg.zip) |
-| **Device test** | Not performed |
+**ZyqDriversMali** explores a Vulkan **PanVK** path for **Mali-G57 (Valhall v9)**
+through Android's proprietary **kbase Job Manager (JM)** interface.
 
-The source keeps Mesa's Bifrost and CSF paths, but this project currently ports
-only the G57 v9 job-manager path. The other GPU families are not claimed as
-supported or tested.
+<table>
+  <tr>
+    <td align="center"><strong>🎯 Target</strong><br>Mali-G57 · Valhall v9</td>
+    <td align="center"><strong>⚙️ Backend</strong><br>Android kbase · JM</td>
+    <td align="center"><strong>🧱 Foundation</strong><br>Mesa 26.3.0-devel</td>
+    <td align="center"><strong>📱 Android</strong><br>API 29 · arm64</td>
+  </tr>
+</table>
+
+The project is focused on a reproducible source and build path. A successful
+compile would still not prove that the driver loads, renders correctly, or is
+stable on real hardware.
 
 ## Build
 
-Install the prerequisites listed in [`driver/README.md`](driver/README.md), then
-run:
+See [`driver/README.md`](driver/README.md) for prerequisites and details.
+With Android NDK r27d installed:
 
 ```sh
 cd driver
 ./build.sh "$ANDROID_NDK_HOME"
 ```
 
-The script pins the source revision, applies the local
-[G57 v9 patch](driver/patches/jimvulkan-g57-v9.patch), builds the driver, and
-creates an `.adpkg.zip` package. By default, the shared library is written to:
+The build pins official Mesa and applies the ordered community patch series in
+[`driver/patches/fourfectvk-test9/series`](driver/patches/fourfectvk-test9/series).
+The shared library and package are generated under `driver/build-panvk-g57-test9/`
+and `driver/dist/`. The archive currently in `driver/dist/` predates this source
+migration; it is **not** a build of the source described here.
 
-```text
-driver/build-jimvulkan-g57/build-android/src/panfrost/vulkan/libvulkan_panfrost.so
-```
+## Source credits
 
-The package is written to
-[`driver/dist/mali-panvk-g57-jm-26.3.0-devel.adpkg.zip`](driver/dist/mali-panvk-g57-jm-26.3.0-devel.adpkg.zip)
-and attached to the [alpha10 release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0-alpha10).
-It is for cautious testing through a custom driver loader, not a system-driver
-replacement. Runtime behavior remains unverified.
+This work stands on Mesa and community PanVK research. Each repository below
+has a different role in the current G57 JM effort:
 
-Package SHA-256:
-`c9fa7c2fdd811f134151d8cfb847b402dbfdc89f142bf3dc5e2350856952c3e7`.
-
-## Status
-
-| Area | Current status |
+| Source | Credit and role |
 |---|---|
-| G57 v9 JM | Android API 29 compile, link, and package pass; runtime remains untested |
-| Android Mesa logs | Written to `Download/logdriverszyq/mesa_log_<app>_<time>.txt`, with logcat fallback |
-| GPU memory reporter | Not included in this build |
-| Integer texel, tessellation, stale data, BC decode, G57 barriers, present crash | Not independently verified on this port |
-| Vulkan conformance and game stability | Not tested |
+| [Mesa upstream](https://gitlab.freedesktop.org/mesa/mesa) | Official base: commit [`feeadb5f`](https://gitlab.freedesktop.org/mesa/mesa/-/commit/feeadb5f55f4ba14a5c5ddc84ba20177e419cffb), `26.3.0-devel`. |
+| [Noysz / panvk-g99-jm](https://github.com/Noysz/panvk-g99-jm) | Source of the selected public patch stack: commit [`7f28e47d`](https://github.com/Noysz/panvk-g99-jm/commit/7f28e47db6e50215fbe2935cecaf048f23d6dbfb). “Test9” is that project's snapshot name, not a ZyqDriversMali release. |
+| [mexicanbr0auth / mesa-panvk-g57](https://github.com/mexicanbr0auth/mesa-panvk-g57) | G57 JM research reference. Its vertex-core requirement fix is represented in the selected stack; no separate source tree is layered on top. |
+| [FristOneRR-Admin / FristOneRR-Panvk-Source](https://github.com/FristOneRR-Admin/FristOneRR-Panvk-Source) | Credited as related kbase PanVK work. Its documented focus is **CSF** GPUs such as Mali-G710/G925, so its implementation is not part of this **G57 JM** build. |
 
-## Source and notices
+The Noysz project's published device and CTS results describe its own source
+and binaries; they do **not** validate a fresh build from this repository.
+More attribution and licensing details are in
+[`driver/THIRD_PARTY_NOTICES.md`](driver/THIRD_PARTY_NOTICES.md).
 
-The build uses the pinned JimVulkan/Mesa source and this repository's G57 port
-patch. Mesa-derived files retain their upstream license and copyright notices;
-see [`driver/THIRD_PARTY_NOTICES.md`](driver/THIRD_PARTY_NOTICES.md) and
-[`driver/LICENSE`](driver/LICENSE).
+## Safety & status
+
+| Check | Status |
+|---|---|
+| Mesa + patch stack | Pinned; patch series applies to the pinned Mesa base |
+| Migrated Android build | Not yet compiled |
+| Mali-G57 device test | Not performed |
+| Vulkan conformance, app compatibility, stability | Not established |
+| System-driver replacement | Not supported |
+
+Use only for cautious development/testing with a compatible custom driver
+loader. Emulators may not expose Mali-G57 hardware or the required kbase
+interface.
+
+---
+
+<div align="center">
+  <sub>Maintained by <a href="https://github.com/HaziqDanish211">HaziqDanish211 (Zyq)</a> · Community research credited above · Experimental by design</sub>
+</div>

@@ -1,6 +1,7 @@
 /*
  * Copyright © 2026 NXP
  * Copyright © 2022 Intel Corporation
+ * Copyright © 2026 Google LLC
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -40,6 +41,7 @@
 #include "util/libsync.h"
 #include "util/log.h"
 #include "util/os_file.h"
+#include "util/os_misc.h"
 #include "util/u_gralloc/u_gralloc.h"
 
 #include <hardware/gralloc.h>
@@ -52,10 +54,6 @@
 #endif
 
 #include <unistd.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <linux/dma-buf.h>
 
 static struct u_gralloc *_gralloc;
 
@@ -217,9 +215,12 @@ vk_android_import_anb_memory(struct vk_device *device,
                              const VkNativeBufferANDROID *anb,
                              const VkAllocationCallbacks *alloc)
 {
-   assert(anb && anb->handle && anb->handle->numFds > 0);
+   assert(anb && anb->handle && ((const native_handle_t *)anb->handle)->numFds > 0);
 
-   int dma_buf_fd = anb->handle->data[0];
+   int dma_buf_fd =
+      u_gralloc_native_handle_dmabuf_fd((const native_handle_t *)anb->handle);
+   if (dma_buf_fd < 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
    /* Query image memory requirements for size and supported memory types */
    VkMemoryRequirements mem_reqs;
@@ -305,6 +306,30 @@ vk_android_import_anb(struct vk_device *device,
    return device->dispatch_table.BindImageMemory2((VkDevice)device, 1, &bind_info);
 }
 
+static bool vk_android_ahb_linear_fix_disabled(void);
+static bool vk_android_gralloc_is_fallback(void);
+
+/* Phase 8.5 (ANB counterpart of panvk-g99-jm 0054). PANVK_ANB_NO_LINEAR_FIX=1
+ * restores the old behaviour (negative control).
+ *
+ * Phase 8.16: linear swapchains by default with a real mapper too.
+ * MediaTek's display controller (MT6789) shows the AFBC that panfrost writes as
+ * a grey rectangle when it scans the buffer out as an overlay, while GPU
+ * composition (screen captures, "Disable HW overlays") decodes it; the blob's
+ * AFBC with the same modifier displays fine. Seen by eye on the panel; linear
+ * (the old PANVK_ANB_FORCE_LINEAR=1) displays correctly. PANVK_ANB_AFBC=1 keeps
+ * gralloc's AFBC choice (for the root-cause work); PANVK_ANB_FORCE_LINEAR is
+ * now the default and ignored.
+ */
+static bool
+vk_android_anb_linear_fix_active(void)
+{
+   return !vk_android_ahb_linear_fix_disabled() &&
+          os_get_option("PANVK_ANB_NO_LINEAR_FIX") == NULL &&
+          (vk_android_gralloc_is_fallback() ||
+           os_get_option("PANVK_ANB_AFBC") == NULL);
+}
+
 VkResult
 vk_android_get_anb_layout(
    const VkImageCreateInfo *pCreateInfo,
@@ -320,8 +345,48 @@ vk_android_get_anb_layout(
       .pixel_stride = native_buffer->stride,
    };
 
-   return vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
-                                            out_layouts, max_planes);
+   VkResult result = vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
+                                                       out_layouts, max_planes);
+   /* Negative control for AFBC swapchains: PANVK_ANB_MOD_XOR=<hex> flips bits of
+    * an imported AFBC modifier, so the driver encodes with parameters other than
+    * the ones gralloc reports to every other reader of the buffer. */
+   const char *mod_xor = getenv("PANVK_ANB_MOD_XOR");
+   if (mod_xor && result == VK_SUCCESS &&
+       (out->drmFormatModifier >> 52) ==
+          (DRM_FORMAT_MOD_ARM_TYPE_AFBC | (DRM_FORMAT_MOD_VENDOR_ARM << 4)))
+      out->drmFormatModifier ^= strtoull(mod_xor, NULL, 16);
+   if (getenv("PANVK_ANB_TRACE"))
+      mesa_logi("ANB: import %ux%u usage 0x%x via gralloc type %d -> result %d mod 0x%" PRIx64
+                " planes %u offset %" PRIu64 " pitch %" PRIu64 " size %" PRIu64,
+                pCreateInfo->extent.width, pCreateInfo->extent.height,
+                native_buffer->usage, u_gralloc_get_type(vk_android_get_ugralloc()), result,
+                out->drmFormatModifier, out->drmFormatModifierPlaneCount,
+                (uint64_t)out_layouts[0].offset, (uint64_t)out_layouts[0].rowPitch,
+                (uint64_t)out_layouts[0].size);
+   if (result != VK_SUCCESS || out->drmFormatModifier != DRM_FORMAT_MOD_INVALID)
+      return result;
+
+   /* Swapchain (ANB) images: the fallback gralloc cannot read the vendor
+    * layout and reports DRM_FORMAT_MOD_INVALID, which the driver then cannot
+    * use (panvk asserted in panvk_image_get_explicit_mod). Same rule as
+    * vk_android_get_ahb_layout(): a buffer allocated with CPU usage must be
+    * CPU-mappable, i.e. LINEAR with the described stride; without CPU usage
+    * the layout is unknown (MediaTek gralloc picks AFBC), so refuse it.
+    *
+    * The usage is read from the legacy .usage field, which every loader
+    * fills. .usage3 only exists from VK_ANDROID_native_buffer spec 9; on an
+    * older (spec 8, Android 13) loader it lies past the end of the struct.
+    */
+   if (!vk_android_anb_linear_fix_active())
+      return result;
+   if (!(native_buffer->usage &
+         (GRALLOC_USAGE_SW_READ_MASK | GRALLOC_USAGE_SW_WRITE_MASK))) {
+      mesa_loge("ANB: fallback gralloc and no CPU usage (0x%x): layout unknown",
+                native_buffer->usage);
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+   out->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -466,7 +531,16 @@ vk_common_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
                                           VkImageUsageFlags imageUsage,
                                           int *grallocUsage)
 {
-   return setup_gralloc0_usage(format, imageUsage, grallocUsage);
+   VkResult result = setup_gralloc0_usage(format, imageUsage, grallocUsage);
+   /* With the fallback gralloc, ask for CPU access so gralloc allocates
+    * linear swapchain buffers whose layout vk_android_get_anb_layout() can
+    * describe, even when the consumer (e.g. the composer) is GPU-only. */
+   if (result == VK_SUCCESS && vk_android_anb_linear_fix_active())
+      *grallocUsage |= GRALLOC_USAGE_SW_READ_RARELY |
+                       GRALLOC_USAGE_SW_WRITE_RARELY;
+   if (getenv("PANVK_ANB_TRACE"))
+      mesa_logi("ANB: GetSwapchainGrallocUsageANDROID -> 0x%x", *grallocUsage);
+   return result;
 }
 
 
@@ -666,110 +740,33 @@ vk_common_GetSwapchainGrallocUsage2ANDROID(
    if (swapchainImageUsage & VK_SWAPCHAIN_IMAGE_USAGE_SHARED_BIT_ANDROID)
       *grallocProducerUsage |= vk_android_get_front_buffer_usage();
 
+   /* See vk_common_GetSwapchainGrallocUsageANDROID(): linear buffers on the
+    * fallback gralloc. */
+   if (vk_android_anb_linear_fix_active()) {
+      *grallocConsumerUsage |= GRALLOC1_CONSUMER_USAGE_CPU_READ;
+      *grallocProducerUsage |= GRALLOC1_PRODUCER_USAGE_CPU_WRITE;
+   }
+   if (getenv("PANVK_ANB_TRACE"))
+      mesa_logi("ANB: GetSwapchainGrallocUsage2ANDROID -> consumer 0x%llx producer 0x%llx",
+                (unsigned long long)*grallocConsumerUsage,
+                (unsigned long long)*grallocProducerUsage);
+
    return VK_SUCCESS;
 }
 
-/* AHB the driver itself just allocated (Android WSI swapchain image, contents
- * still undefined), set by the caller around its import on the same thread.
- * Only this buffer may be written by the linear probe below. */
-static __thread const struct AHardwareBuffer *vk_android_owned_ahb;
-
-void
-vk_android_set_owned_ahb(const struct AHardwareBuffer *ahb)
+static bool
+vk_android_ahb_linear_fix_disabled(void)
 {
-   vk_android_owned_ahb = ahb;
+   return os_get_option("PANVK_AHB_NO_LINEAR_FIX") != NULL;
 }
 
-/* No gralloc mapper is reachable: app linker namespaces (clns-N) cannot load
- * libvndksupport or the vendor mapper on vendor API < 34. For a driver-owned
- * single-plane 32bpp AHB with CPU read usage, prove the layout instead of
- * guessing: write cookies at the corners and center through our own mmap of
- * the dma-buf at y * stride * 4 + x * 4, then read them back through
- * AHardwareBuffer_lock, whose CPU view is linear with desc.stride by API
- * contract. A full match means the dma-buf holds linear pixels at offset 0
- * with that pitch; anything else is refused. */
-static VkResult
-vk_android_probe_linear_ahb(struct AHardwareBuffer *ahb,
-                            const AHardwareBuffer_Desc *d,
-                            const native_handle_t *h,
-                            VkImageDrmFormatModifierExplicitCreateInfoEXT *out,
-                            VkSubresourceLayout *out_layouts, int max_planes)
+/* True when gralloc can only be read through the fallback path, which does
+ * not know vendor layouts (compression, tiling). */
+static bool
+vk_android_gralloc_is_fallback(void)
 {
-   if (!ahb || ahb != vk_android_owned_ahb)
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
-   const char *why = NULL;
-   const uint64_t pitch = (uint64_t)d->stride * 4;
-   off_t size = 0;
-   uint8_t *map = MAP_FAILED;
-   int lr = -1;
-   void *cpu = NULL;
-   unsigned match = 0;
-   const uint32_t xs[3] = { 0, d->width / 2, d->width - 1 };
-   const uint32_t ys[3] = { 0, d->height / 2, d->height - 1 };
-#define VK_AHB_COOKIE(i) (0x9a5c0000u ^ ((i) << 12) ^ (xs[(i) % 3] << 1) ^ ys[(i) / 3])
-
-   if (!h || h->numFds < 1 || max_planes < 1 || d->layers != 1 ||
-       !d->width || !d->height || d->stride < d->width ||
-       (d->format != AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM &&
-        d->format != AHARDWAREBUFFER_FORMAT_R8G8B8X8_UNORM) ||
-       !(d->usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK)) {
-      why = "unsupported desc";
-      goto done;
-   }
-   /* First fd with a size: the one panvk_android_find_dma_buf_fd imports
-    * (Arm gralloc4 handles do not always put the dma-buf at data[0]). */
-   int fd = -1;
-   for (int i = 0; i < h->numFds && size <= 0; i++) {
-      fd = h->data[i];
-      size = fd >= 0 ? lseek(fd, 0, SEEK_END) : -1;
-   }
-   if (size <= 0 || pitch * d->height > (uint64_t)size) {
-      why = "dma-buf size";
-      goto done;
-   }
-   map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-   if (map == MAP_FAILED) {
-      why = "mmap";
-      goto done;
-   }
-   struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
-   ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-   for (unsigned i = 0; i < 9; i++) {
-      uint32_t cookie = VK_AHB_COOKIE(i);
-      memcpy(map + ys[i / 3] * pitch + xs[i % 3] * 4, &cookie, 4);
-   }
-   sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-   ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-   munmap(map, size);
-
-   lr = AHardwareBuffer_lock(ahb, d->usage & AHARDWAREBUFFER_USAGE_CPU_READ_MASK,
-                             -1, NULL, &cpu);
-   for (unsigned i = 0; !lr && cpu && i < 9; i++) {
-      uint32_t got;
-      memcpy(&got, (uint8_t *)cpu + ys[i / 3] * pitch + xs[i % 3] * 4, 4);
-      match += got == VK_AHB_COOKIE(i);
-   }
-   if (!lr)
-      AHardwareBuffer_unlock(ahb, NULL);
-   why = match == 9 ? NULL : "cookie mismatch";
-#undef VK_AHB_COOKIE
-
-done:
-   mesa_logi("[P0A-V19-FULLPLANE] backend=cpu-linear-probe %ux%u fmt=%u stride=%u size=%lld lock_rc=%d match=%u/9 -> %s",
-             d->width, d->height, d->format, d->stride, (long long)size, lr, match,
-             why ? why : "LINEAR");
-   if (why)
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
-   memset(out, 0, sizeof(*out));
-   memset(out_layouts, 0, sizeof(*out_layouts) * max_planes);
-   out->sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT;
-   out->pPlaneLayouts = out_layouts;
-   out->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
-   out->drmFormatModifierPlaneCount = 1;
-   out_layouts[0].rowPitch = pitch;
-   return VK_SUCCESS;
+   struct u_gralloc *gralloc = vk_android_get_ugralloc();
+   return gralloc && u_gralloc_get_type(gralloc) == U_GRALLOC_TYPE_FALLBACK;
 }
 
 VkResult
@@ -792,10 +789,23 @@ vk_android_get_ahb_layout(
 
    VkResult result = vk_gralloc_to_drm_explicit_layout(&gr_handle, out,
                                                        out_layouts, max_planes);
-   if (result == VK_ERROR_INVALID_EXTERNAL_HANDLE)
-      result = vk_android_probe_linear_ahb(ahardware_buffer, &description,
-                                           handle, out, out_layouts, max_planes);
-   return result;
+   if (result != VK_SUCCESS || out->drmFormatModifier != DRM_FORMAT_MOD_INVALID)
+      return result;
+
+   /* The fallback gralloc cannot read the vendor layout and reports
+    * DRM_FORMAT_MOD_INVALID. Gralloc must give CPU-mappable (linear) memory
+    * when CPU usage is requested, so such buffers are LINEAR with the
+    * described stride. Without CPU usage the layout is unknown (the MediaTek
+    * gralloc picks AFBC for GPU-only usage), so refuse it instead of
+    * guessing. PANVK_AHB_NO_LINEAR_FIX=1 restores the old behaviour.
+    */
+   if (vk_android_ahb_linear_fix_disabled())
+      return result;
+   if (!(description.usage & (AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
+                              AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK)))
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   out->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   return VK_SUCCESS;
 }
 
 /* From the Android hardware_buffer.h header:
@@ -902,6 +912,27 @@ vk_image_format_to_ahb_format(VkFormat vk_format)
    default:
       return 0;
    }
+}
+
+VkFormat
+vk_external_format_to_efr_format(VkFormat external_format)
+{
+   /* passthrough for RGB formats */
+   if (!vk_format_get_ycbcr_info(external_format))
+      return external_format;
+
+   switch (external_format) {
+   case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+   case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
+      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+   default:
+      break;
+   }
+
+   /* no support beyond the potentially required YUV formats */
+   return VK_FORMAT_UNDEFINED;
 }
 
 /* Construct ahw usage mask from image usage bits, see
@@ -1078,6 +1109,17 @@ vk_alloc_ahardware_buffer(const VkMemoryAllocateInfo *pAllocateInfo)
              !vk_format_is_depth_or_stencil(image->format))
             usage |= AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
       }
+
+      /* panvk-g99-jm 0054: with the fallback gralloc the real layout of a
+       * GPU-only AHB cannot be queried (MediaTek gralloc allocates AFBC for
+       * it). Ask for CPU access, which makes gralloc allocate a plain linear
+       * buffer whose layout the fallback path describes correctly -- the same
+       * mechanism as the COMPRESSION_DISABLED case above.
+       */
+      if (vk_android_gralloc_is_fallback() &&
+          !vk_android_ahb_linear_fix_disabled())
+         usage |= AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                  AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
    } else {
       /* AHB export allocation for VkBuffer requires a valid allocationSize */
       assert(pAllocateInfo->allocationSize);
@@ -1316,59 +1358,34 @@ vk_common_GetAndroidHardwareBufferPropertiesANDROID(
    }
 
    if (format_resolve) {
-      if (device->enabled_extensions.ANDROID_external_format_resolve) {
-         assert(format_prop2->externalFormat != VK_FORMAT_UNDEFINED);
-         const uint32_t num_bits = vk_format_get_component_bits(
-            format_prop2->externalFormat, UTIL_FORMAT_COLORSPACE_RGB, 1);
-         format_resolve->colorAttachmentFormat =
-            num_bits == 8 ? VK_FORMAT_R8G8B8A8_UNORM
-                          : VK_FORMAT_R16G16B16A16_UNORM;
+      assert(format_prop2->externalFormat != VK_FORMAT_UNDEFINED);
+      format_resolve->colorAttachmentFormat =
+         vk_external_format_to_efr_format((VkFormat)format_prop2->externalFormat);
 
+      if (format_resolve->colorAttachmentFormat != VK_FORMAT_UNDEFINED) {
          format_prop2->formatFeatures |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
          if (format_prop) {
             format_prop->formatFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
          }
-      } else {
-         format_resolve->colorAttachmentFormat = VK_FORMAT_UNDEFINED;
       }
    }
 
    const native_handle_t *handle = AHardwareBuffer_getNativeHandle(buffer);
-   if (!handle || handle->numFds <= 0)
+   assert(handle && handle->numFds > 0);
+   const int dma_buf_fd = u_gralloc_native_handle_dmabuf_fd(handle);
+   if (dma_buf_fd < 0)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   pProperties->allocationSize = lseek(dma_buf_fd, 0, SEEK_END);
 
-   int dma_buf = -1;
-   off_t dma_buf_size = -1;
    VkMemoryFdPropertiesKHR fd_props = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
    };
+   result = device->dispatch_table.GetMemoryFdPropertiesKHR(
+      device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_buf_fd,
+      &fd_props);
+   if (result != VK_SUCCESS)
+      return result;
 
-   for (int i = 0; i < handle->numFds; i++) {
-      int fd = handle->data[i];
-      if (fd < 0)
-         continue;
-
-      struct stat st;
-      if (fstat(fd, &st) < 0)
-         continue;
-
-      off_t size = lseek(fd, 0, SEEK_END);
-      if (size <= 0)
-         continue;
-
-      if (device->dispatch_table.GetMemoryFdPropertiesKHR(
-             device_h, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd,
-             &fd_props) == VK_SUCCESS) {
-         dma_buf = fd;
-         dma_buf_size = size;
-         break;
-      }
-   }
-
-   if (dma_buf < 0 || dma_buf_size <= 0)
-      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
-   pProperties->allocationSize = (VkDeviceSize)dma_buf_size;
    pProperties->memoryTypeBits = fd_props.memoryTypeBits;
 
    return VK_SUCCESS;
@@ -1421,7 +1438,18 @@ vk_android_get_ahb_image_properties(
                        "format (%u) unsupported for AHB", info->format);
    }
 
-   const uint64_t ahb_usage = vk_image_format_info_to_ahb_usage(info);
+   uint64_t ahb_usage = vk_image_format_info_to_ahb_usage(info);
+   /* Phase 8.5: an Android 14+ platform loader derives the swapchain's
+    * producer gralloc usage from THIS query (VkAndroidHardwareBufferUsageANDROID
+    * chained into GetPhysicalDeviceImageFormatProperties2), and only falls back
+    * to vkGetSwapchainGrallocUsage*ANDROID when it fails -- measured by
+    * disassembling getProducerUsage() in the device's libvulkan. So the
+    * fallback-gralloc CPU usage (linear buffers, see
+    * vk_android_get_anb_layout()) has to be requested here too. Probe with the
+    * bits included so gralloc is asked about the combination we report. */
+   if (vk_android_anb_linear_fix_active())
+      ahb_usage |= AHARDWAREBUFFER_USAGE_CPU_READ_RARELY |
+                   AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY;
    if (!vk_ahb_probe_format(ahb_format, ahb_usage)) {
       return vk_errorf(pdevice, VK_ERROR_FORMAT_NOT_SUPPORTED,
                        "ahb_format (%u) ahb_usage (0x%" PRIx64 ") unsupported",
@@ -1470,14 +1498,185 @@ vk_android_get_ahb_buffer_properties(
    };
 }
 
-bool vk_android_rp_attachment_has_external_format(
+bool
+vk_android_rp_attachment_has_external_format(
    const VkAttachmentDescription2 *desc)
 {
-   const VkExternalFormatANDROID *format_info =
-      vk_find_struct_const(desc->pNext,
-                           EXTERNAL_FORMAT_ANDROID);
-   return (desc->format == VK_FORMAT_UNDEFINED) &&
-          (format_info != NULL);
+   return desc->format == VK_FORMAT_UNDEFINED &&
+          vk_android_get_external_format(desc->pNext) != VK_FORMAT_UNDEFINED;
+}
+
+VkFormat
+vk_android_get_external_format(const void *pnext)
+{
+   const VkExternalFormatANDROID *info =
+      vk_find_struct_const(pnext, EXTERNAL_FORMAT_ANDROID);
+   return info ? (VkFormat)info->externalFormat : VK_FORMAT_UNDEFINED;
+}
+
+static bool
+subpass_uses_efr(const VkRenderPassCreateInfo2 *info, uint32_t s)
+{
+   const VkSubpassDescription2 *subpass = &info->pSubpasses[s];
+   if (!subpass->pResolveAttachments || subpass->colorAttachmentCount != 1)
+      return false;
+
+   const VkAttachmentReference2 *resolve_ref =
+      &subpass->pResolveAttachments[0];
+   return resolve_ref->attachment != VK_ATTACHMENT_UNUSED &&
+          vk_android_rp_attachment_has_external_format(
+             &info->pAttachments[resolve_ref->attachment]);
+}
+
+bool
+vk_android_is_efr_rp(struct vk_device *device,
+                     const VkRenderPassCreateInfo2 *info)
+{
+   const struct vk_properties *props = &device->physical->properties;
+   if (props->nullColorAttachmentWithExternalFormatResolve != VK_TRUE)
+      return false;
+
+   for (uint32_t s = 0; s < info->subpassCount; s++) {
+      if (subpass_uses_efr(info, s))
+         return true;
+   }
+
+   return false;
+}
+
+VkResult
+vk_android_create_efr_rp(struct vk_device *device,
+                         const VkRenderPassCreateInfo2 *info,
+                         const VkAllocationCallbacks *alloc,
+                         VkRenderPass *out_rp_handle)
+{
+   uint32_t efr_subpass_count = 0;
+   for (uint32_t s = 0; s < info->subpassCount; s++) {
+      if (subpass_uses_efr(info, s))
+         efr_subpass_count++;
+   }
+
+   STACK_ARRAY(VkAttachmentDescription2, attachments, info->attachmentCount);
+   STACK_ARRAY(VkSubpassDescription2, subpasses, info->subpassCount);
+   STACK_ARRAY(VkAttachmentReference2, color_refs, efr_subpass_count);
+
+   VkRenderPassCreateInfo2 local_info = *info;
+   local_info.pAttachments = attachments;
+   local_info.pSubpasses = subpasses;
+
+   typed_memcpy(attachments, info->pAttachments, info->attachmentCount);
+   for (uint32_t a = 0; a < info->attachmentCount; a++) {
+      VkAttachmentDescription2 *att = &attachments[a];
+      if (vk_android_rp_attachment_has_external_format(att)) {
+         VkFormat external_format = vk_android_get_external_format(att->pNext);
+         att->format = vk_external_format_to_efr_format(external_format);
+      }
+   }
+
+   VkAttachmentReference2 *color_ref_ptr = color_refs;
+
+   typed_memcpy(subpasses, info->pSubpasses, info->subpassCount);
+   for (uint32_t s = 0; s < info->subpassCount; s++) {
+      if (!subpass_uses_efr(info, s))
+         continue;
+
+      VkSubpassDescription2 *subpass = &subpasses[s];
+      assert(subpass->colorAttachmentCount == 1);
+      assert(subpass->pResolveAttachments);
+
+      *color_ref_ptr = subpass->pResolveAttachments[0];
+      subpass->pColorAttachments = color_ref_ptr++;
+      subpass->pResolveAttachments = NULL;
+   }
+
+   VkResult result = device->dispatch_table.CreateRenderPass2(
+      vk_device_to_handle(device), &local_info, alloc, out_rp_handle);
+
+   STACK_ARRAY_FINISH(attachments);
+   STACK_ARRAY_FINISH(subpasses);
+   STACK_ARRAY_FINISH(color_refs);
+
+   return result;
+}
+
+bool
+vk_android_is_efr_rendering_info(const VkRenderingInfo *info)
+{
+   /* implies nullColorAttachmentWithExternalFormatResolve == VK_TRUE */
+   assert(info);
+   return info->colorAttachmentCount == 1 &&
+          info->pColorAttachments[0].imageView == VK_NULL_HANDLE &&
+          info->pColorAttachments[0].resolveMode ==
+             VK_RESOLVE_MODE_EXTERNAL_FORMAT_DOWNSAMPLE_BIT_ANDROID;
+}
+
+const VkRenderingInfo *
+vk_android_get_efr_rendering_info(const VkRenderingInfo *info,
+                                  VkRenderingInfo *local_info,
+                                  VkRenderingAttachmentInfo *local_color_att)
+{
+   *local_color_att = info->pColorAttachments[0];
+   local_color_att->imageView = local_color_att->resolveImageView;
+   local_color_att->imageLayout = local_color_att->resolveImageLayout;
+   local_color_att->resolveImageView = VK_NULL_HANDLE;
+   local_color_att->resolveMode = VK_RESOLVE_MODE_NONE;
+
+   *local_info = *info;
+   local_info->pColorAttachments = local_color_att;
+   return local_info;
+}
+
+bool
+vk_android_is_efr_inheritance_rendering_info(
+   const VkCommandBufferInheritanceInfo *info,
+   const VkCommandBufferInheritanceRenderingInfo *r_info)
+{
+   /* implies nullColorAttachmentWithExternalFormatResolve == VK_TRUE */
+   assert(info && r_info);
+   return r_info->colorAttachmentCount == 1 &&
+          r_info->pColorAttachmentFormats[0] == VK_FORMAT_UNDEFINED &&
+          vk_android_get_external_format(info->pNext) != VK_FORMAT_UNDEFINED;
+}
+
+const VkCommandBufferInheritanceRenderingInfo *
+vk_android_get_efr_inheritance_rendering_info(
+   const VkCommandBufferInheritanceInfo *info,
+   const VkCommandBufferInheritanceRenderingInfo *r_info,
+   VkCommandBufferInheritanceRenderingInfo *local_info,
+   VkFormat *local_color_format)
+{
+   VkFormat external_format = vk_android_get_external_format(info->pNext);
+   *local_color_format = vk_external_format_to_efr_format(external_format);
+   *local_info = *r_info;
+   local_info->pColorAttachmentFormats = local_color_format;
+   return local_info;
+}
+
+bool
+vk_android_is_efr_pipeline_rendering_info(
+   const VkGraphicsPipelineCreateInfo *info,
+   const VkPipelineRenderingCreateInfo *r_info)
+{
+   /* implies nullColorAttachmentWithExternalFormatResolve == VK_TRUE */
+   assert(info && r_info);
+   return r_info->colorAttachmentCount == 1 &&
+          r_info->pColorAttachmentFormats[0] == VK_FORMAT_UNDEFINED &&
+          vk_android_get_external_format(info->pNext) != VK_FORMAT_UNDEFINED;
+}
+
+const VkPipelineRenderingCreateInfo *
+vk_android_get_efr_pipeline_rendering_info(
+   const VkGraphicsPipelineCreateInfo *info,
+   const VkPipelineRenderingCreateInfo *r_info,
+   VkPipelineRenderingCreateInfo *local_info,
+   VkFormat *local_color_format)
+{
+   VkFormat external_format = vk_android_get_external_format(info->pNext);
+   *local_color_format = vk_external_format_to_efr_format(external_format);
+
+   *local_info = *r_info;
+   local_info->pColorAttachmentFormats = local_color_format;
+   return local_info;
 }
 
 #endif /* ANDROID_API_LEVEL >= 26 */

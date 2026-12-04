@@ -138,13 +138,16 @@ enum pan_kmod_bo_flags {
    /* kbase CSF event memory monitored for cross-CSG synchronization. */
    PAN_KMOD_BO_FLAG_CSF_EVENT = BITFIELD_BIT(8),
 
-   /* kbase: leave the committed pages as the kernel hands them out instead
-    * of clearing them in user space. Pages come zeroed from the kernel and
-    * the device pool; only pages this context freed come back with their
-    * old contents, so a BO never sees another process's data.
-    */
-   PAN_KMOD_BO_FLAG_NO_ZERO = BITFIELD_BIT(9),
+   /* kbase: physical pages are added when the GPU first touches them
+    * (grow on GPU fault) instead of all at allocation. The first CPU
+    * mapping request (pan_kmod_bo_mmap) backs the whole buffer, since a
+    * CPU access to a page without backing is fatal. */
+   PAN_KMOD_BO_FLAG_LAZY_COMMIT = BITFIELD_BIT(9),
+
+   PAN_KMOD_BO_FLAG_TILER_HEAP = BITFIELD_BIT(10),
 };
+
+#define PAN_KMOD_TILER_HEAP_CHUNK_SIZE (2 * 1024 * 1024)
 
 /* Allowed group priority flags. */
 enum pan_kmod_group_allow_priority_flags {
@@ -543,12 +546,6 @@ struct pan_kmod_ops {
    /* Flush the pending BO map syncs. */
    int (*flush_bo_map_syncs)(struct pan_kmod_dev *dev);
 
-   /* Tell the kernel a CPU-side CSF event word changed, so a CSG evicted
-    * while waiting on it gets re-evaluated. Optional: NULL on backends that
-    * share one CSG and do not need the notification. Returns 0 or -1.
-    */
-   int (*cs_event_signal)(struct pan_kmod_dev *dev);
-
    /* Wait for a buffer object to be ready for read or read/write accesses. */
    bool (*bo_wait)(struct pan_kmod_bo *bo, int64_t timeout_ns,
                    bool for_read_only_access);
@@ -663,6 +660,7 @@ struct pan_kmod_dev {
    /* Pending BO syncs. */
    struct {
       bool user_cache_ops_pending;
+      int error;
       struct util_dynarray array;
       simple_mtx_t lock;
    } pending_bo_syncs;
@@ -868,16 +866,13 @@ void pan_kmod_queue_bo_map_sync(struct pan_kmod_bo *bo, uint64_t bo_offset,
                                 void *cpu_ptr, uint64_t range,
                                 enum pan_kmod_bo_sync_type type);
 
-void pan_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev);
+int pan_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev);
 
-/* Notify the kernel that a CPU write to CSF event memory may have satisfied
- * a SYNC_WAIT. Returns 0 when the backend has nothing to do or the signal
- * was delivered, -1 when the backend reports a failure.
- *
- * Not inline: at -O3 a static inline sees a NULL slot on every backend the
- * compiler can prove and deletes the call, so kbase never gets the ioctl.
- */
-int pan_kmod_cs_event_signal(struct pan_kmod_dev *dev);
+static inline int
+pan_kmod_bo_map_sync_error(struct pan_kmod_dev *dev)
+{
+   return p_atomic_read(&dev->pending_bo_syncs.error);
+}
 
 static inline void
 pan_kmod_set_bo_label(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo, const char *label)
@@ -952,7 +947,7 @@ pan_kmod_get_dummy_object(struct pan_kmod_vm *vm)
    simple_mtx_lock(&vm->sparse_dummy.lock);
 
    if (!vm->sparse_dummy.bo) {
-      struct pan_kmod_bo *bo = pan_kmod_bo_alloc(vm->dev, NULL, PAN_PGSIZE_2M,
+      struct pan_kmod_bo *bo = pan_kmod_bo_alloc(vm->dev, vm, PAN_PGSIZE_2M,
                                                  PAN_KMOD_BO_FLAG_NO_MMAP);
       if (!bo)
          goto dummy_exit;

@@ -5216,6 +5216,7 @@ void nir_shader_clear_pass_flags(nir_shader *shader);
 unsigned nir_shader_index_vars(nir_shader *shader, nir_variable_mode modes);
 unsigned nir_function_impl_index_vars(nir_function_impl *impl);
 
+void nir_print_shader_dbg(nir_shader *shader, FILE *fp);
 void nir_print_shader(nir_shader *shader, FILE *fp);
 void nir_print_function_body(nir_function_impl *impl, FILE *fp);
 void nir_print_shader_annotated(nir_shader *shader, FILE *fp, struct hash_table *errors);
@@ -5395,7 +5396,7 @@ extern simple_mtx_t nir_print_lock;
       if (should_print_nir(nir)) {                                                       \
          if ((nir)->nir_pass_recursed)                                                   \
             printf("%s (finished)\n", #pass);                                            \
-         nir_print_shader(nir, stdout);                                                  \
+         nir_print_shader_dbg(nir, stdout);                                              \
       }                                                                                  \
       nir_metadata_check_validation_flag(nir);                                           \
       nir_validate_progress_finish(nir, &blob_before, true, when);                       \
@@ -5986,7 +5987,6 @@ typedef struct nir_load_store_vectorize_options {
 } nir_load_store_vectorize_options;
 
 bool nir_opt_load_store_vectorize(nir_shader *shader, const nir_load_store_vectorize_options *options);
-bool nir_opt_vectorize_robust_ssbo_loads(nir_shader *shader);
 bool nir_opt_load_store_update_alignments(nir_shader *shader);
 
 typedef bool (*nir_lower_shader_calls_should_remat_func)(nir_instr *instr, void *data);
@@ -6412,6 +6412,12 @@ typedef struct nir_lower_tex_options {
    unsigned saturate_s;
    unsigned saturate_t;
    unsigned saturate_r;
+
+   /* Bitmask of samplers whose txl LOD <= 0.5 is replaced with 0.0, moving
+    * the magnification switch-over point from a lambda of 0 to the 0.5 that
+    * ES 2.0 and GL up to 3.0 ask for.
+    */
+   unsigned lower_txl_mag_switchover;
 
    /* Bitmask of textures that need swizzling.
     *

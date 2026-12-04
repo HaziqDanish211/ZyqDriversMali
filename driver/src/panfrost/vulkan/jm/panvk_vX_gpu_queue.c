@@ -9,12 +9,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "../../lib/pan_trace_gate.h"
 #include "genxml/gen_macros.h"
 
 #include "decode.h"
-
-#include "kmod/kbase_kmod.h"
 
 #include "panvk_cmd_buffer.h"
 #include "panvk_device.h"
@@ -26,110 +23,1641 @@
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
 #include "panvk_queue.h"
-#include "util/os_time.h"
 
-#include "vk_framebuffer.h"
+#include "vk_drm_syncobj.h"
 #include "vk_sync.h"
+#include "vk_framebuffer.h"
 
-/* ---- P4 trace ---- */
-#include <stdio.h>
+#include "drm-uapi/panfrost_drm.h"
+#include "drm-uapi/mali_kbase_ioctl.h"
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <sys/mman.h>
 #include <unistd.h>
-
-/* ---- PANVK_TRACE gate: debug fprintf(stderr) only when PANVK_TRACE=1 ---- */
+#include "util/cnd_monotonic.h"
+#include "util/libsync.h"
+#include "util/os_time.h"
+#include "util/timespec.h"
+#include "pan_v9_trace.h"
+#include "pan_props.h"
+#include "pan_desc.h"
+#include "panfrost/lib/pan_env.h"
+#include "panvk_mem_prof.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#ifdef PANVK_TRACE_BUILD
-static inline int panvk_trace_on_(void) { static int v = -1; if (v < 0) { const char *e = getenv("PANVK_TRACE"); v = (e && e[0] == '1'); } return v; }
+#include <string.h>
+#ifdef HAVE_PAN_KMOD_KBASE
+#include "kmod/kbase_kmod.h"
 #else
-#define panvk_trace_on_() 0
-#endif
-#define fprintf(f, ...) (((f) == stderr && !panvk_trace_on_()) ? 0 : fprintf(f, __VA_ARGS__))
-/* ---- end gate ---- */
-#define P4_WAIT(d, a, t) ({ uint64_t _p4a = (a); long long _p4t = (t); \
-   (void)0; \
-   __auto_type _p4r = kbase_kmod_wait_atom((d), _p4a, _p4t); \
-   (void)0; \
-   _p4r; })
-/* ---- end P4 ---- */
-
-/* kbase job atoms don't support GPU-side pre_dep chaining the way DRM
- * syncobjs do (kbase_kmod_job_submit() always leaves pre_dep unset), so
- * ordering between the vertex/tiler job and the fragment job within one
- * batch is enforced with a CPU-side wait here. Ordering against *other*
- * queue submissions is instead handled lazily: we never block here, we
- * just record the atom numbers and hand them to panvk_kbase_sync_set_pending()
- * so a future vk_sync_wait() on queue->sync (or a signal semaphore) does
- * the actual blocking, off the submission's critical path. */
-
-/* v67b: vertex/tiler work overlaps the previous pass (PANVK_OVERLAP=0: off) */
-#include <stdlib.h>
-static __attribute__((unused)) bool
-panvk_overlap_enabled(void)
+static inline void
+kbase_kmod_describe_va(uint64_t va, char *buf, size_t size)
 {
-   static int on = -1;
-   if (on < 0) {
-      const char *e = getenv("PANVK_OVERLAP");
-      on = !(e && e[0] == '0');
+   snprintf(buf, size, "?");
+}
+static inline int
+kbase_kmod_va_check(uint64_t va, uint64_t len, void *out, bool *growable,
+                    uint64_t *bo_va, uint64_t *bo_size)
+{
+   return -3;
+}
+struct kbase_kmod_mem_stats {
+   uint64_t growable_commit_bytes;
+};
+static inline void
+kbase_kmod_mem_stats(struct kbase_kmod_mem_stats *out)
+{
+}
+#endif
+
+struct panvk_kbase_event_v2 {
+   uint32_t event_code;
+   uint8_t atom_number;
+   uint8_t padding[3];
+   uint64_t udata[2];
+};
+
+
+/*
+ * Dumps the first bytes of the tiler heap so a caller can diff the contents
+ * before/after a submit and tell whether the tiler wrote anything at all.
+ *
+ * The heap is allocated with PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT, which makes
+ * kbase pass commit_pages=0 (see kbase_kmod.c), so the mapping exists but has
+ * no pages behind it until the GPU faults them in. Dereferencing addr.host
+ * directly therefore SIGSEGVs whenever the tiler did *not* write - which is
+ * exactly the case we are trying to observe. Reading through /proc/self/mem
+ * instead turns that into an EIO/EFAULT return value we can report.
+ *
+ * mincore() is only used as a hint: on some kernels it does not report
+ * residency for device mappings, so a "not resident" answer there is not
+ * treated as conclusive - the pread is what decides.
+ */
+/*
+ * Where the heap dump and submit results go.
+ *
+ * stderr is not usable under a Winlator/Ludashi-style container: nothing
+ * collects it, so the output is simply lost. Set PANVK_HEAP_LOG to a writable
+ * path to capture it instead, e.g.
+ *
+ *    PANVK_HEAP_LOG=/sdcard/Download/panvk-heap.log
+ *
+ * Unset (or unopenable) means fall back to stderr, which keeps the behaviour
+ * of the original patch. The file is opened once, appended to, and line
+ * buffered so a crash mid-run still leaves the lines already written.
+ */
+static FILE *
+panvk_debug_log_file(void)
+{
+   static FILE *log_file = NULL;
+   static bool tried = false;
+
+   if (!tried) {
+      tried = true;
+      const char *path = getenv("PANVK_HEAP_LOG");
+
+      if (path && path[0]) {
+         log_file = fopen(path, "ae");
+         if (log_file) {
+            setvbuf(log_file, NULL, _IOLBF, 0);
+            fprintf(log_file, "[PANVK_DEBUG_HEAP] --- log dibuka, pid=%d ---\n",
+                    (int)getpid());
+         } else {
+            fprintf(stderr,
+                    "[PANVK_DEBUG_HEAP] gagal membuka PANVK_HEAP_LOG=%s: %s,"
+                    " jatuh ke stderr\n",
+                    path, strerror(errno));
+         }
+      }
    }
-   return on;
-}
 
-/* Dependency type on an earlier GPU atom of this queue. Within one
- * vkQueueSubmit it is DATA, so a GPU fault fails the rest of the submit and
- * reaches its fences and exported sync_files (only the last
- * PANVK_KBASE_SYNC_TARGET_COUNT batch atoms are waited on). Atoms of
- * earlier submits and semaphore waits stay ORDER: a fault there must not
- * fail unrelated later work. From bmdhacks/malisx2 (MIT). */
-static uint8_t
-dep_type(const struct panvk_gpu_queue *queue, uint64_t atom)
-{
-#if PAN_ARCH == 9
-   if (atom && atom < 256 && BITSET_TEST(queue->submit_atoms, atom))
-      return BASE_JD_DEP_TYPE_DATA;
-#endif
-   return BASE_JD_DEP_TYPE_ORDER;
+   return log_file ? log_file : stderr;
 }
 
 static void
-note_submitted(struct panvk_gpu_queue *queue, uint64_t atom)
+panvk_debug_dump_tiler_heap(struct panvk_device *dev, const char *label)
 {
-#if PAN_ARCH == 9
-   if (atom && atom < 256)
-      BITSET_SET(queue->submit_atoms, atom);
-#endif
+   FILE *out = panvk_debug_log_file();
+
+   if (!dev->tiler_heap || !dev->tiler_heap->addr.host) {
+      fprintf(out, "[PANVK_DEBUG_HEAP] %s: tiler_heap belum ada/belum ke-mmap\n",
+              label);
+      return;
+   }
+
+   void *host = dev->tiler_heap->addr.host;
+   const size_t dump_len = 64;
+
+   fprintf(out,
+           "[PANVK_DEBUG_HEAP] %s bo->flags=0x%x dev=0x%" PRIx64
+           " size=%zu host=%p",
+           label, dev->tiler_heap->bo->flags, dev->tiler_heap->addr.dev,
+           (size_t)pan_kmod_bo_size(dev->tiler_heap->bo), host);
+
+   unsigned char resident = 0;
+   long page_size = sysconf(_SC_PAGESIZE);
+   if (page_size > 0 &&
+       mincore((void *)((uintptr_t)host & ~(uintptr_t)(page_size - 1)),
+               page_size, &resident) == 0) {
+      fprintf(out, " mincore=%s", (resident & 1) ? "resident" : "absent");
+   } else {
+      fprintf(out, " mincore=unavailable");
+   }
+
+   /* Safe read: never dereference host directly, see comment above. */
+   uint8_t buf[64];
+   int mem_fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+   if (mem_fd < 0) {
+      fprintf(out, " -- open(/proc/self/mem) gagal: %s\n", strerror(errno));
+      return;
+   }
+
+   ssize_t n = pread(mem_fd, buf, dump_len, (off_t)(uintptr_t)host);
+   int saved_errno = errno;
+   close(mem_fd);
+
+   if (n < 0) {
+      /* EIO here means the page is mapped but not backed: the GPU never
+       * faulted it in, i.e. nothing wrote to the heap. */
+      fprintf(out, " -- UNREADABLE (%s) => halaman belum ter-commit,"
+                      " tiler tidak menulis apa pun\n",
+              strerror(saved_errno));
+      return;
+   }
+
+   bool all_zero = true;
+   for (ssize_t i = 0; i < n; i++) {
+      if (buf[i] != 0) {
+         all_zero = false;
+         break;
+      }
+   }
+
+   fprintf(out, " first%zd%s:", n, all_zero ? " (ALL ZERO)" : "");
+   for (ssize_t i = 0; i < n; i++)
+      fprintf(out, " %02x", buf[i]);
+   fprintf(out, "\n");
 }
 
-/* A timestamp must follow the fragment work of the previous batches, so such
- * a batch never takes the PANVK_OVERLAP path. */
-static inline bool
-batch_has_timestamps(const struct panvk_batch *batch)
+/*
+ * Reads back every job header in the batch AFTER the GPU ran it.
+ *
+ * Job Header (v9.xml) starts with the fields the GPU itself writes:
+ *
+ *   Exception Status       word 0
+ *   First Incomplete Task  word 1
+ *   Fault Pointer          word 2..3
+ *
+ * The pre-submit dump always shows these as zero because nothing has run yet,
+ * so a job that is silently rejected by the GPU looks identical to one that
+ * succeeded. Reading them back after the wait is the only way to tell apart
+ * "the GPU ran this and wrote nothing" from "the GPU refused this".
+ *
+ * Exception Status is a BASE_JD_EVENT_* code. Verified against the r54p1 UAPI
+ * header (jm/mali_base_jm_kernel.h):
+ *
+ *   BASE_JD_EVENT_NOT_STARTED = 0x00
+ *   BASE_JD_EVENT_DONE        = 0x01   <- success
+ *   BASE_JD_EVENT_STOPPED     = 0x03
+ *   BASE_JD_EVENT_TERMINATED  = 0x04
+ *   BASE_JD_EVENT_ACTIVE      = 0x08
+ *   ...RANGE_HW_FAULT_OR_SW_ERROR_START = 0x40
+ *
+ * So 0x01 is *success*, and anything below 0x40 is non-fatal. Only >= 0x40 is
+ * an actual fault. Do not treat "non-zero" as an error here - an earlier
+ * version of this print did and sent the investigation down a dead end.
+ *
+ * batch->jobs holds the CPU pointers of every job descriptor in the batch,
+ * which is exactly what we need - these are pool allocations, still mapped.
+ */
+#define PANVK_JD_EVENT_NOT_STARTED 0x00
+#define PANVK_JD_EVENT_DONE        0x01
+#define PANVK_JD_EVENT_FAULT_START 0x40
+
+static const char *
+panvk_jd_event_str(uint32_t code)
 {
-   return batch->timestamps || batch->after_frag;
+   switch (code) {
+   case PANVK_JD_EVENT_NOT_STARTED:
+      return "NOT_STARTED";
+   case PANVK_JD_EVENT_DONE:
+      return "DONE";
+   case 0x03:
+      return "STOPPED";
+   case 0x04:
+      return "TERMINATED";
+   case 0x08:
+      return "ACTIVE";
+   default:
+      return code >= PANVK_JD_EVENT_FAULT_START ? "FAULT" : "non-fatal";
+   }
 }
 
-/* Reset a batch that has already been issued. flush = clean the descriptor
- * pool after it; a caller that resets several batches can pass false and
- * flush once after the last one. */
 static void
-panvk_reset_issued_batch(struct panvk_cmd_buffer *cmdbuf,
-                         struct panvk_batch *batch, bool flush)
+panvk_debug_dump_job_status(struct panvk_cmd_buffer *cmdbuf,
+                            struct panvk_batch *batch, const char *label)
 {
-   {
-      util_dynarray_foreach(&batch->jobs, void *, job)
+   FILE *out = panvk_debug_log_file();
+   unsigned idx = 0;
+
+   /* The descriptor pool is CPU-cached, so invalidate before reading back
+    * anything the GPU may have written. */
+   panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
+
+   util_dynarray_foreach(&batch->jobs, void *, job) {
+      const uint8_t *bytes = *job;
+      uint32_t exception_status, first_incomplete_task, word4, word5;
+      uint64_t fault_pointer, next_job;
+
+      memcpy(&exception_status, bytes + 0, sizeof(exception_status));
+      memcpy(&first_incomplete_task, bytes + 4, sizeof(first_incomplete_task));
+      memcpy(&fault_pointer, bytes + 8, sizeof(fault_pointer));
+      memcpy(&word4, bytes + 16, sizeof(word4));
+      /* Job Header, v9.xml: Index is word 4 bits 16..31, Dependency 1 and 2 are
+       * word 5 low and high halves, Next is the 64-bit word 6. Reading these
+       * back tells us the dependency graph the hardware was actually given,
+       * which the job type alone does not. */
+      memcpy(&word5, bytes + 20, sizeof(word5));
+      memcpy(&next_job, bytes + 24, sizeof(next_job));
+
+      fprintf(out,
+              "[PANVK_DEBUG_JOBSTATUS] %s job[%u] type=%u"
+              " index=%u dep1=%u dep2=%u next=0x%" PRIx64
+              " exception_status=0x%02x (%s) first_incomplete_task=%u"
+              " fault_pointer=0x%" PRIx64 "%s\n",
+              label, idx, (word4 >> 1) & BITFIELD_MASK(7),
+              (word4 >> 16) & 0xffff, word5 & 0xffff, (word5 >> 16) & 0xffff,
+              next_job, exception_status,
+              panvk_jd_event_str(exception_status), first_incomplete_task,
+              fault_pointer,
+              exception_status >= PANVK_JD_EVENT_FAULT_START
+                 ? "  <== GPU FAULT"
+                 : "");
+      idx++;
+   }
+}
+
+/* ---- kbase JM submission: kernel-side chaining (8.9), async completion (8.15)
+ *
+ * 8.9: the atoms of a vkQueueSubmit are queued with a DATA dependency on the
+ * previous atom -- the order of the old submit-and-wait loop, enforced by
+ * kbase -- and go to the kernel in one JOB_SUBMIT. Only the last atom reports
+ * success; a failed atom reports itself and cancels its dependents.
+ *
+ * 8.15: vkQueueSubmit no longer waits for its atoms. Each JOB_SUBMIT is a
+ * submission with a seqno; whichever thread needs progress (a CPU wait, a
+ * status query, an allocation short of atom numbers) reads the kbase
+ * completion events, one reader at a time, and advances completed_seqno (a
+ * dedicated event thread cost ~0.1-0.25 ms per wait in two wake-ups,
+ * measured). A fence or semaphore signalled by a
+ * submit is pending on its seqno: a CPU wait blocks on completed_seqno, and a
+ * SYNC_FD export submits a FENCE_TRIGGER soft atom that depends on the
+ * submission's last atom -- a real sync_file, signalled by kbase. A waited-on
+ * imported sync_file becomes a FENCE_WAIT soft atom that the first job atom
+ * depends on, so the GPU waits for it instead of the CPU. Every submission's
+ * first atom depends (ORDER) on the previous submission's last atom: work on
+ * the queue still runs in submission order, a wait on our own earlier work
+ * needs nothing, and the shared tiler heap stays serialised.
+ *
+ * Kernel behaviour relied on (a16w_jm r54p1 source, and fenceprobe on the
+ * RS4): an atom number can be reused once its event has been read, or at once
+ * if the event was suppressed on success; a dependency on a completed atom is
+ * met if that atom ended DONE; an ORDER dependency does not pass a failure on;
+ * the FENCE_TRIGGER fd is written back during the JOB_SUBMIT ioctl.
+ *
+ * PANVK_KBASE_WAIT_SUBMIT=1 restores the 8.14 behaviour: waits on the CPU
+ * before, the submit waits for its atoms, signals on the CPU, exports as a CPU
+ * wait + -1. PANVK_KBASE_CPU_FENCE_WAIT=1 waits for imported sync_files on
+ * the CPU; PANVK_KBASE_CPU_FENCE_EXPORT=1 exports as a CPU wait + -1.
+ * PANVK_KBASE_SYNC_SUBMIT=1 (8.9's per-chain control) implies WAIT_SUBMIT.
+ * Negative controls, broken on purpose: PANVK_KBASE_CTRL_NO_FENCE_WAIT_DEP=1
+ * (work does not wait for imported sync_files), PANVK_KBASE_CTRL_EXPORT_EARLY=1
+ * (an export claims the work is done: -1, without waiting). */
+#define PANVK_KBASE_MAX_CHAIN 120
+#define PANVK_KBASE_ATOM_STRIDE 64 /* base_jd_atom_v2 + MTK BM_2 frame_nr */
+/* The job atoms of one submission, plus a FENCE_WAIT and a DEP atom. */
+#define PANVK_KBASE_MAX_SUB_ATOMS (PANVK_KBASE_MAX_CHAIN + 2)
+/* Each submission in flight holds at least one of the 255 atom numbers. */
+#define PANVK_KBASE_MAX_SUBS 255
+/* From the kbase JM UAPI, mali_base_jm_kernel.h (r54p1). */
+#define BASE_JD_DEP_TYPE_DATA (1U << 0)
+#define BASE_JD_DEP_TYPE_ORDER (1U << 1)
+#define BASE_JD_REQ_DEP 0U
+#define BASE_JD_REQ_PERMON (1U << 7)
+#define BASE_JD_REQ_SOFT_JOB (1U << 9)
+#define BASE_JD_REQ_SOFT_FENCE_TRIGGER (BASE_JD_REQ_SOFT_JOB | 0x2)
+#define BASE_JD_REQ_SOFT_FENCE_WAIT (BASE_JD_REQ_SOFT_JOB | 0x3)
+#define BASE_JD_REQ_EVENT_ONLY_ON_FAILURE (1U << 12)
+#define BASE_JD_EVENT_DONE 0x1
+#define BASE_JD_EVENT_JOB_CANCELLED 0x4002
+
+/* struct base_fence, mali_base_kernel.h */
+struct panvk_kbase_base_fence {
+   int fd;
+   int stream_fd;
+};
+
+struct panvk_kbase_job {
+   uint64_t jc;
+   uint32_t core_req;
+   bool overlap_second;
+   /* PANVK_FAULT_REPORT: what the atom carries (0076). */
+   struct panvk_cmd_buffer *cmdbuf;
+   struct panvk_batch *batch;
+   unsigned batch_idx;
+};
+
+/* PANVK_FAULT_REPORT: what each atom number carries while in flight. */
+struct panvk_kbase_atom_info {
+   struct panvk_cmd_buffer *cmdbuf;
+   struct panvk_batch *batch;
+   uint32_t core_req;
+   unsigned batch_idx;
+};
+
+/* The job atoms of the vkQueueSubmit being built, not yet in the kernel. */
+struct panvk_kbase_chain {
+   struct panvk_kbase_job jobs[PANVK_KBASE_MAX_CHAIN];
+   struct panvk_batch *batches[PANVK_KBASE_MAX_CHAIN];
+   unsigned nr_jobs, nr_batches;
+   /* Merged imported sync_files the next submission waits for, or -1. */
+   int wait_fd;
+};
+
+struct panvk_kbase_sub {
+   uint64_t seqno;
+   uint8_t last; /* the atom whose event completes the submission */
+   bool done;
+   int fence_fd; /* out-fence made by an export, -1 until then */
+   uint64_t submit_ns; /* PANVK_FRAME_PROF */
+   uint16_t nr_atoms;
+   uint8_t atoms[PANVK_KBASE_MAX_SUB_ATOMS];
+};
+
+enum panvk_kbase_atom_use {
+   PANVK_KBASE_ATOM_FREE = 0,
+   PANVK_KBASE_ATOM_SUB, /* in a submission, freed when it completes */
+   PANVK_KBASE_ATOM_AUX, /* an export's FENCE_TRIGGER, freed by its event */
+};
+
+struct panvk_kbase_jm {
+   int fd;
+   /* Protects everything below, and is held across JOB_SUBMIT so that seqno
+    * order is kernel submission order. The reader polls and reads without
+    * it. */
+   mtx_t mtx;
+   struct u_cnd_monotonic cnd; /* completions processed, or reader done */
+   uint64_t last_seqno;
+   uint64_t completed_seqno;
+   struct panvk_kbase_sub subs[PANVK_KBASE_MAX_SUBS]; /* ring, oldest first */
+   unsigned head, count;
+   uint8_t atom_use[256];
+   unsigned nr_free, cursor;
+   bool lost;
+   bool reading; /* a thread is polling/reading the kbase fd */
+   /* Only touched by the submitting thread (queue access is synchronised). */
+   struct panvk_kbase_chain chain;
+   bool wait_submit, cpu_fence_wait, cpu_fence_export;
+   bool ctrl_no_fence_wait_dep, ctrl_export_early;
+   /* Read once at creation (were read on every submit). */
+   bool chain_enabled, no_signal;
+   bool overlap_enabled;
+   struct {
+      struct panvk_priv_bo *heap, *tls, *wls;
+   } overlap_banks[2];
+   /* Counted always, printed at destroy with PANVK_KBASE_FENCE_TRACE=1:
+    * waits by payload, FENCE_WAIT atoms, exports by outcome. */
+   bool trace;
+   struct {
+      uint64_t wait_none, wait_own, wait_file, wait_cpu, fence_wait_atoms;
+      uint64_t export_new, export_dup, export_done, export_cpu;
+   } stats;
+
+   /* FourFectVK diagnostics (0076/0077), all under mtx. */
+   struct panvk_device *dev;
+   uint64_t t0_ns, fail_print_ns;
+   unsigned errors;
+   bool fault_report, audit_all;
+   unsigned fault_reports, fault_audits;
+   unsigned audit_batches, audit_suspect_batches, audit_lines;
+   struct panvk_kbase_atom_info atom_info[256];
+   /* PANVK_FRAME_PROF: end of the GPU busy time counted so far. */
+   uint64_t busy_end_ns;
+};
+
+static bool
+panvk_kbase_chain_enabled(void)
+{
+   /* The trace/dump paths decode each chain right after it ran. */
+   return !pan_env_flag("PANVK_KBASE_SYNC_SUBMIT") && !pan_v9_trace_enabled() &&
+          !getenv("PANVK_HEAP_LOG") && !PANVK_DEBUG(TRACE) && !PANVK_DEBUG(DUMP);
+}
+
+static void
+panvk_kbase_atom(uint8_t *a, uint8_t num, uint64_t jc, uint32_t core_req,
+                 uint8_t dep0, uint8_t type0, uint8_t dep1, uint8_t type1)
+{
+   memset(a, 0, PANVK_KBASE_ATOM_STRIDE);
+   memcpy(a + 0, &jc, 8);
+   a[36] = dep0;                /* pre_dep[0].atom_id */
+   a[37] = dep0 ? type0 : 0;    /* pre_dep[0].dependency_type */
+   a[38] = dep1;                /* pre_dep[1] */
+   a[39] = dep1 ? type1 : 0;
+   a[40] = num;                 /* atom_number */
+   memcpy(a + 44, &core_req, 4);
+}
+
+static void
+panvk_kbase_free_atoms(struct panvk_kbase_jm *k, unsigned n,
+                       const uint8_t *nums)
+{
+   for (unsigned i = 0; i < n; i++) {
+      assert(k->atom_use[nums[i]] != PANVK_KBASE_ATOM_FREE);
+      k->atom_use[nums[i]] = PANVK_KBASE_ATOM_FREE;
+   }
+   k->nr_free += n;
+}
+
+static struct panvk_kbase_sub *
+panvk_kbase_find_sub(struct panvk_kbase_jm *k, uint8_t atom)
+{
+   for (unsigned i = 0; i < k->count; i++) {
+      struct panvk_kbase_sub *sub =
+         &k->subs[(k->head + i) % PANVK_KBASE_MAX_SUBS];
+      for (unsigned j = 0; j < sub->nr_atoms; j++) {
+         if (sub->atoms[j] == atom)
+            return sub;
+      }
+   }
+   return NULL;
+}
+
+/* PATCH: PANVK_FAULT_REPORT=1. Prints, for a failed atom, the batch it
+ * carried: which chain, the job types, the status the GPU wrote back into
+ * each job header and the fault pointer, plus what the fault pointer is
+ * (live GPU memory, a quarantined freed BO with PANVK_DBG_FREE_DELAY_MS,
+ * or nothing). The command buffer is still pending, so its descriptors are
+ * alive. Caller holds k->mtx. */
+static const char *
+panvk_job_type_str(unsigned t)
+{
+   switch (t) {
+   case 0: return "not-started";
+   case 1: return "null";
+   case 2: return "write-value";
+   case 3: return "cache-flush";
+   case 4: return "compute";
+   case 7: return "tiler";
+   case 9: return "fragment";
+   case 10: return "indexed-vertex";
+   case 11: return "malloc-vertex";
+   case 12: return "fullscreen";
+   default: return "?";
+   }
+}
+
+/* PATCH 0077: pointer audit of a failed batch. kbase kills the context's
+ * jobs on an MMU fault without telling userspace the address (dmesg only),
+ * and a killed job never writes its status, so the job headers say
+ * nothing. Instead, every GPU address the failed chain follows (job
+ * descriptors -> draw/shader descriptors -> resource tables -> buffer,
+ * texture and plane descriptors -> memory; framebuffer -> render targets,
+ * tiler heap) is checked against the live BOs: an address in no BO, in a
+ * freed BO or running past the end of its BO is printed, and the growable
+ * (grow-on-fault) BOs that are used are listed with how much the kernel has
+ * backed. Descriptor memory is read through the BO's CPU mapping; growable
+ * BOs are never read. */
+struct fault_audit {
+   unsigned checked, outside, freed, past_end, sink, shown;
+   unsigned show_max;
+   unsigned occl_len, jobs_skipped;
+   unsigned nseen;
+   uint64_t seen[256];
+   unsigned ngrow;
+   struct {
+      uint64_t bo, size, max_end;
+      unsigned refs;
+   } grow[16];
+};
+
+static uint32_t
+fa_rd32(const uint8_t *p)
+{
+   uint32_t v;
+   memcpy(&v, p, 4);
+   return v;
+}
+
+static uint64_t
+fa_rd64(const uint8_t *p)
+{
+   uint64_t v;
+   memcpy(&v, p, 8);
+   return v;
+}
+
+/* True the first time a table address is seen (tables are shared by
+ * many draws). */
+static bool
+fa_first(struct fault_audit *a, uint64_t va)
+{
+   for (unsigned i = 0; i < a->nseen; i++)
+      if (a->seen[i] == va)
+         return false;
+   if (a->nseen < ARRAY_SIZE(a->seen))
+      a->seen[a->nseen++] = va;
+   return true;
+}
+
+static void
+fa_ptr(struct fault_audit *a, unsigned job, const char *what, uint64_t va,
+       uint64_t len)
+{
+   if (!va)
+      return;
+   a->checked++;
+   if ((va >> 60) == 0x8) {
+      /* Memory sink of null dynamic buffers: never dereferenced as long
+       * as the size is 0. */
+      a->sink++;
+      if (!len)
+         return;
+   }
+
+   bool growable = false;
+   uint64_t bo = 0, bo_size = 0;
+   int r = kbase_kmod_va_check(va, len ? len : 1, NULL, &growable, &bo,
+                               &bo_size);
+   if (r == 0) {
+      if (growable) {
+         unsigned i;
+         for (i = 0; i < a->ngrow; i++)
+            if (a->grow[i].bo == bo)
+               break;
+         if (i == a->ngrow && a->ngrow < ARRAY_SIZE(a->grow)) {
+            a->grow[i].bo = bo;
+            a->grow[i].size = bo_size;
+            a->grow[i].max_end = 0;
+            a->grow[i].refs = 0;
+            a->ngrow++;
+         }
+         if (i < a->ngrow) {
+            a->grow[i].refs++;
+            a->grow[i].max_end =
+               MAX2(a->grow[i].max_end, va - bo + (len ? len : 1));
+         }
+      }
+      return;
+   }
+   if (r == -3)
+      return;
+
+   if (r == -1)
+      a->freed++;
+   else if (r == -4)
+      a->past_end++;
+   else
+      a->outside++;
+
+   if (a->shown++ < a->show_max) {
+      char where[160];
+      kbase_kmod_describe_va(va, where, sizeof(where));
+      mesa_loge("panvk-fault:   SUSPECT job[%u] %s 0x%" PRIx64 " +0x%" PRIx64
+                ": %s%s", job, what, va, len, where,
+                r == -4 ? " (runs past the end of the BO)" : "");
+   }
+}
+
+static bool
+fa_read(uint64_t va, void *out, size_t len)
+{
+   return va && (va >> 60) != 0x8 &&
+          kbase_kmod_va_check(va, len, out, NULL, NULL, NULL) == 0;
+}
+
+static void
+fa_desc(struct fault_audit *a, unsigned job, const uint8_t *d)
+{
+   switch (d[0] & 0xf) {
+   case 2: { /* Texture */
+      unsigned levels = ((fa_rd32(d + 8) >> 16) & 0x1f) + 1;
+      unsigned layers = (fa_rd32(d + 24) & 0xffff) + 1;
+      uint64_t surfaces = fa_rd64(d + 16);
+      uint64_t n = MIN2((uint64_t)levels * layers, 4096);
+      fa_ptr(a, job, "texture surfaces", surfaces, n * 32);
+      uint8_t pl[32];
+      for (uint64_t i = 0; i < n; i += (n > 1 ? n - 1 : 1)) {
+         if (!fa_read(surfaces + i * 32, pl, 32))
+            break;
+         fa_ptr(a, job, "texture plane", fa_rd64(pl + 8), fa_rd32(pl + 4));
+      }
+      break;
+   }
+   case 8: /* Shader program */
+      fa_ptr(a, job, "shader binary", fa_rd64(d + 8), 4);
+      break;
+   case 9: /* Buffer */
+      fa_ptr(a, job, "buffer", fa_rd64(d + 8), fa_rd32(d + 4));
+      break;
+   case 10: /* Plane */
+      fa_ptr(a, job, "plane", fa_rd64(d + 8), fa_rd32(d + 4));
+      break;
+   default:
+      break;
+   }
+}
+
+static void
+fa_res_table(struct fault_audit *a, unsigned job, uint64_t res)
+{
+   const uint64_t tab = res & ~0x3full;
+   const unsigned count = res & 0x3f;
+
+   if (!tab || !fa_first(a, res))
+      return;
+   fa_ptr(a, job, "resource table", tab, count * 16);
+   for (unsigned i = 0; i < count; i++) {
+      uint8_t e[16];
+      if (!fa_read(tab + i * 16, e, 16))
+         continue;
+      uint64_t addr = fa_rd64(e) & BITFIELD64_MASK(56);
+      uint64_t size = fa_rd64(e + 8);
+      if (!addr || !size || !fa_first(a, addr))
+         continue;
+      fa_ptr(a, job, "descriptor table", addr, size);
+      uint64_t n = MIN2(size / 32, 1024);
+      for (uint64_t k = 0; k < n; k++) {
+         uint8_t d[32];
+         if (!fa_read(addr + k * 32, d, 32))
+            break;
+         fa_desc(a, job, d);
+      }
+   }
+}
+
+/* Shader Environment, 64 bytes. Returns the shader binary address. */
+static uint64_t
+fa_shader_env(struct fault_audit *a, unsigned job, const char *what,
+              const uint8_t *env)
+{
+   uint64_t prog = fa_rd64(env + 40), tls = fa_rd64(env + 48);
+   uint64_t fau = fa_rd64(env + 56), binary = 0;
+   unsigned fau_count = fa_rd32(env + 4) & 0xff;
+   char w[48];
+
+   snprintf(w, sizeof(w), "%s shader program", what);
+   fa_ptr(a, job, w, prog, 32);
+   uint8_t sp[32];
+   if (fa_read(prog, sp, 32)) {
+      binary = fa_rd64(sp + 8);
+      snprintf(w, sizeof(w), "%s shader binary", what);
+      fa_ptr(a, job, w, binary, 4);
+   }
+   if (tls && fa_first(a, tls)) {
+      fa_ptr(a, job, "local storage", tls, 32);
+      uint8_t ls[32];
+      if (fa_read(tls, ls, 32)) {
+         /* Packed address mode (what pan_emit_tls uses on v9) stores the
+          * base shifted right by 8. */
+         uint64_t tls_base = fa_rd64(ls + 8) & BITFIELD64_MASK(48);
+         if ((fa_rd32(ls + 12) >> 28) == 1)
+            tls_base <<= 8;
+         fa_ptr(a, job, "TLS", tls_base, 1);
+         fa_ptr(a, job, "WLS", fa_rd64(ls + 16), 1);
+      }
+   }
+   snprintf(w, sizeof(w), "%s FAU", what);
+   fa_ptr(a, job, w, fau, fau_count * 8);
+   fa_res_table(a, job, fa_rd64(env + 32));
+   return binary;
+}
+
+/* Draw descriptor (DCD), 128 bytes: fragment side of a draw. */
+static void
+fa_draw(struct fault_audit *a, unsigned job, const uint8_t *draw)
+{
+   uint64_t binary = fa_shader_env(a, job, "fragment", draw + 64);
+   uint64_t blend = fa_rd64(draw + 48);
+   unsigned blend_count = blend & 0xf;
+
+   blend &= ~0xfull;
+   fa_ptr(a, job, "depth/stencil descriptor", fa_rd64(draw + 40), 32);
+   /* One 64-bit counter per shader core ID (query pool layout). */
+   fa_ptr(a, job, "occlusion", fa_rd64(draw + 56), a->occl_len);
+   fa_ptr(a, job, "blend descriptors", blend, blend_count * 16);
+   for (unsigned i = 0; i < blend_count; i++) {
+      uint8_t b[16];
+      if (!fa_read(blend + i * 16, b, 16))
+         break;
+      uint32_t pc = fa_rd32(b + 12) & ~0xfu;
+      if ((fa_rd32(b + 8) & 3) == 0 && pc && binary)
+         fa_ptr(a, job, "blend shader", (binary & ~0xffffffffull) | pc, 4);
+   }
+}
+
+static void
+fa_framebuffer(struct fault_audit *a, unsigned job, const uint8_t *frag_job)
+{
+   uint64_t fbd = fa_rd64(frag_job + 40) & ~0x3full;
+   uint8_t p[128];
+
+   fa_ptr(a, job, "framebuffer descriptor", fbd, 128);
+   if (!fa_read(fbd, p, 128))
+      return;
+
+   unsigned rt_count = ((fa_rd32(p + 44) >> 19) & 0xf) + 1;
+   bool has_zs = (fa_rd32(p + 48) >> 21) & 1;
+   uint64_t dcds = fa_rd64(p + 24), tiler = fa_rd64(p + 56);
+   uint32_t modes = fa_rd32(p);
+
+   fa_ptr(a, job, "sample locations", fa_rd64(p + 16), 8);
+   fa_ptr(a, job, "tile enable map", fa_rd64(frag_job + 48), 1);
+   for (unsigned i = 0; i < 3; i++) {
+      uint8_t dcd[128];
+      if (((modes >> (3 * i)) & 7) && fa_read(dcds + i * 128, dcd, 128))
+         fa_draw(a, job, dcd);
+   }
+
+   /* The tiler updates the polygon list pointer (flags in the top bits)
+    * and the heap's bottom/top while it runs: only the 48-bit address and
+    * the CPU-written base + size are checked. */
+   uint8_t t[32];
+   fa_ptr(a, job, "tiler context", tiler, 32);
+   if (fa_read(tiler, t, 32)) {
+      fa_ptr(a, job, "polygon list", fa_rd64(t) & BITFIELD64_MASK(48), 1);
+      uint64_t heap = fa_rd64(t + 24);
+      uint8_t h[32];
+      fa_ptr(a, job, "tiler heap descriptor", heap, 32);
+      if (fa_read(heap, h, 32))
+         fa_ptr(a, job, "tiler heap", fa_rd64(h + 8), fa_rd32(h + 4));
+   }
+
+   uint64_t rts = fbd + 128;
+   if (has_zs) {
+      uint8_t z[64];
+      fa_ptr(a, job, "ZS/CRC extension", rts, 64);
+      if (fa_read(rts, z, 64)) {
+         fa_ptr(a, job, "depth target", fa_rd64(z + 32), 1);
+         fa_ptr(a, job, "stencil target", fa_rd64(z + 48), 1);
+      }
+      rts += 64;
+   }
+   for (unsigned i = 0; i < rt_count; i++) {
+      uint8_t rt[64];
+      if (!fa_read(rts + i * 64, rt, 64))
+         break;
+      fa_ptr(a, job, "render target", fa_rd64(rt + 32), 1);
+   }
+}
+
+/* quiet: PANVK_FAULT_AUDIT_ALL, prints SUSPECT lines only (show_max of
+ * them). Returns the number of suspect addresses. */
+static unsigned
+panvk_fault_audit(struct panvk_kbase_jm *k, struct panvk_batch *batch,
+                  bool frag, bool quiet, unsigned show_max)
+{
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(k->dev->vk.physical);
+   struct fault_audit *a = calloc(1, sizeof(*a));
+   if (!a)
+      return 0;
+   a->show_max = show_max;
+   a->occl_len = 8 * pan_query_core_id_range(&phys_dev->kmod.dev->props);
+
+   unsigned idx = 0;
+   util_dynarray_foreach(&batch->jobs, void *, job) {
+      const uint8_t *j = *job;
+      unsigned type = (fa_rd32(j + 16) >> 1) & BITFIELD_MASK(7);
+
+      /* Bounded: this runs with k->mtx held. */
+      if (idx >= 512) {
+         a->jobs_skipped++;
+         idx++;
+         continue;
+      }
+
+      if (type == 11) { /* malloc vertex */
+         fa_draw(a, idx, j + 128);
+         if (!frag) {
+            fa_shader_env(a, idx, "position", j + 256);
+            fa_shader_env(a, idx, "varying", j + 320);
+         }
+      } else if (type == 9 && frag) {
+         fa_framebuffer(a, idx, j);
+      } else if (type == 4 && !frag) {
+         fa_shader_env(a, idx, "compute", j + 64);
+      }
+      idx++;
+   }
+
+   const unsigned suspects = a->outside + a->freed + a->past_end;
+   if (quiet) {
+      free(a);
+      return suspects;
+   }
+
+   mesa_loge("panvk-fault:   audit: %u GPU addresses checked: %u in no BO, "
+             "%u in freed BOs, %u past the end of their BO, %u null-buffer "
+             "sink%s", a->checked, a->outside, a->freed, a->past_end, a->sink,
+             a->jobs_skipped ? " (first 512 jobs only)" : "");
+   for (unsigned i = 0; i < a->ngrow; i++) {
+      char where[160];
+      kbase_kmod_describe_va(a->grow[i].bo + a->grow[i].max_end - 1, where,
+                             sizeof(where));
+      mesa_loge("panvk-fault:   growable BO 0x%" PRIx64 " +0x%" PRIx64
+                ": %u refs up to offset 0x%" PRIx64 " (%s)", a->grow[i].bo,
+                a->grow[i].size, a->grow[i].refs, a->grow[i].max_end, where);
+   }
+   free(a);
+   return suspects;
+}
+
+static uint64_t
+fa_mem_available_mb(void)
+{
+   FILE *f = fopen("/proc/meminfo", "r");
+   char line[128];
+   uint64_t kb = 0;
+
+   if (!f)
+      return 0;
+   while (fgets(line, sizeof(line), f)) {
+      if (sscanf(line, "MemAvailable: %" SCNu64, &kb) == 1)
+         break;
+   }
+   fclose(f);
+   return kb / 1024;
+}
+
+static void
+panvk_fault_report_batch(struct panvk_kbase_jm *k,
+                         struct panvk_cmd_buffer *cmdbuf,
+                         struct panvk_batch *batch, bool frag)
+{
+   struct kbase_kmod_mem_stats ms = {0};
+   kbase_kmod_mem_stats(&ms);
+   mesa_loge("panvk-fault:   t=%.1fs since device creation, MemAvailable %"
+             PRIu64 " MB, growable BOs backed %" PRIu64 " MB",
+             (os_time_get_nano() - k->t0_ns) / 1e9,
+             fa_mem_available_mb(), ms.growable_commit_bytes >> 20);
+
+   if (!cmdbuf || !batch)
+      return;
+
+   panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
+
+   unsigned counts[16] = {0}, done = 0, not_run = 0, shown = 0, idx = 0;
+   util_dynarray_foreach(&batch->jobs, void *, job) {
+      const uint8_t *bytes = *job;
+      uint32_t status, word4;
+      uint64_t fault_ptr;
+
+      memcpy(&status, bytes + 0, sizeof(status));
+      memcpy(&fault_ptr, bytes + 8, sizeof(fault_ptr));
+      memcpy(&word4, bytes + 16, sizeof(word4));
+      unsigned type = (word4 >> 1) & BITFIELD_MASK(7);
+      counts[type & 15]++;
+
+      if ((status & 0xff) == 0x01) {
+         done++;
+      } else if ((status & 0xff) == 0) {
+         not_run++;
+      } else if (shown++ < 8) {
+         char what[160];
+         kbase_kmod_describe_va(fault_ptr, what, sizeof(what));
+         mesa_loge("panvk-fault:   job[%u] %s status 0x%02x (%s) "
+                   "first_incomplete_task %u fault_ptr 0x%" PRIx64 " (%s)",
+                   idx, panvk_job_type_str(type), status & 0xff,
+                   panvk_jd_event_str(status & 0xff),
+                   *(const uint32_t *)(bytes + 4), fault_ptr, what);
+      }
+      idx++;
+   }
+
+   mesa_loge("panvk-fault:   %u jobs: %u done, %u not run, %u other | "
+             "compute %u, malloc-vertex %u, indexed-vertex %u, tiler %u, "
+             "fragment %u, write-value %u, null %u", idx, done, not_run,
+             idx - done - not_run, counts[4], counts[11], counts[10],
+             counts[7], counts[9], counts[2], counts[1]);
+
+   /* The first fault is the one that matters, the rest are its fallout. */
+   if (k->fault_audits++ < 3)
+      panvk_fault_audit(k, batch, frag, false, 12);
+}
+
+static void
+panvk_kbase_fault_report(struct panvk_kbase_jm *k, uint8_t atom,
+                         uint64_t seqno, uint32_t event_code)
+{
+   const struct panvk_kbase_atom_info *ai = &k->atom_info[atom];
+   const bool frag = ai->core_req == 0x01;
+
+   mesa_loge("panvk-fault: event 0x%x (%s) atom %u submission %" PRIu64
+             " %s chain, cmdbuf %p batch %u", event_code,
+             panvk_jd_event_str(event_code), atom, seqno,
+             !ai->batch ? "no job" : frag ? "fragment" : "vertex/tiler/compute",
+             (void *)ai->cmdbuf, ai->batch_idx);
+   panvk_fault_report_batch(k, ai->cmdbuf, ai->batch, frag);
+}
+
+/* A failed atom. kbase kills every job of the context after an MMU fault,
+ * so one fault is followed by many failures: the first 16 are printed, then
+ * one summary line per second, so a log shows whether they keep coming
+ * without slowing the game down (0077). Caller holds k->mtx. */
+static void
+panvk_kbase_report_failure(struct panvk_kbase_jm *k, uint8_t atom,
+                           uint64_t seqno, uint32_t event_code)
+{
+   const uint64_t now = os_time_get_nano();
+
+   if (k->errors >= 16 && now - k->fail_print_ns >= 1000000000ull) {
+      k->fail_print_ns = now;
+      mesa_loge("panvk: %u GPU job chains failed so far (t=%.1fs, last "
+                "event 0x%x submission %" PRIu64 ")", k->errors + 1,
+                (now - k->t0_ns) / 1e9, event_code, seqno);
+   }
+   if (k->errors++ < 16)
+      mesa_loge("panvk: kbase atom %u of submission %" PRIu64
+                " failed: event 0x%x (%s; PANVK_FAULT_REPORT=1 shows what it "
+                "carried)", atom, seqno, event_code,
+                panvk_jd_event_str(event_code));
+   if (k->fault_report && k->fault_reports++ < 64)
+      panvk_kbase_fault_report(k, atom, seqno, event_code);
+}
+
+/* Caller holds k->mtx. */
+static void
+panvk_kbase_handle_event(struct panvk_kbase_jm *k,
+                         const struct panvk_kbase_event_v2 *ev)
+{
+   const uint8_t atom = ev->atom_number;
+
+   if (k->atom_use[atom] == PANVK_KBASE_ATOM_AUX) {
+      if (ev->event_code != BASE_JD_EVENT_DONE) {
+         mesa_loge("panvk: kbase out-fence atom %u: event 0x%x", atom,
+                   ev->event_code);
+         k->lost = true;
+         vk_device_set_lost(&k->dev->vk, "kbase out-fence failed: 0x%x",
+                            ev->event_code);
+      }
+      panvk_kbase_free_atoms(k, 1, &atom);
+      return;
+   }
+
+   struct panvk_kbase_sub *sub = panvk_kbase_find_sub(k, atom);
+   if (!sub) {
+      mesa_loge("panvk: kbase event 0x%x for unknown atom %u", ev->event_code,
+                atom);
+      return;
+   }
+
+   if (ev->event_code != BASE_JD_EVENT_DONE &&
+       !(k->atom_info[atom].core_req == BASE_JD_REQ_SOFT_FENCE_WAIT &&
+         ev->event_code == BASE_JD_EVENT_JOB_CANCELLED)) {
+      panvk_kbase_report_failure(k, atom, sub->seqno, ev->event_code);
+      k->lost = true;
+      vk_device_set_lost(&k->dev->vk, "kbase atom %u failed: 0x%x", atom,
+                         ev->event_code);
+   }
+   if (atom == sub->last)
+      sub->done = true;
+
+   /* Submissions complete in order: retire the finished ones. */
+   const uint64_t now = k->dev->frame_prof.enabled ? os_time_get_nano() : 0;
+   while (k->count && k->subs[k->head].done) {
+      struct panvk_kbase_sub *s = &k->subs[k->head];
+      if (now) {
+         /* GPU busy = union of [submit, completion seen] (FRAME_PROF). */
+         const uint64_t start = MAX2(s->submit_ns, k->busy_end_ns);
+         if (s->submit_ns && now > start)
+            p_atomic_add(&k->dev->frame_prof.gpu_busy_ns, now - start);
+         k->busy_end_ns = MAX2(k->busy_end_ns, now);
+      }
+      panvk_kbase_free_atoms(k, s->nr_atoms, s->atoms);
+      if (s->fence_fd >= 0)
+         close(s->fence_fd);
+      k->completed_seqno = s->seqno;
+      k->head = (k->head + 1) % PANVK_KBASE_MAX_SUBS;
+      k->count--;
+   }
+}
+
+/* Make progress on completions: wait (until abs_timeout_ns) for kbase events,
+ * read and process them. One thread reads at a time, the others wait for its
+ * broadcast. Caller holds k->mtx, which is dropped while polling. Returns
+ * false if nothing happened before the timeout. */
+static bool
+panvk_kbase_progress_locked(struct panvk_kbase_jm *k, uint64_t abs_timeout_ns)
+{
+   if (k->reading) {
+      if (!abs_timeout_ns)
+         return false;
+      struct timespec ts;
+      timespec_from_nsec(&ts, abs_timeout_ns);
+      return u_cnd_monotonic_timedwait(&k->cnd, &k->mtx, &ts) != thrd_timedout;
+   }
+
+   k->reading = true;
+   mtx_unlock(&k->mtx);
+
+   struct pollfd pfd = {.fd = k->fd, .events = POLLIN};
+   int ret;
+   do {
+      struct timespec rel, *timeout = NULL;
+      if (abs_timeout_ns != OS_TIMEOUT_INFINITE) {
+         uint64_t now = os_time_get_nano();
+         timespec_from_nsec(&rel, abs_timeout_ns > now ? abs_timeout_ns - now : 0);
+         timeout = &rel;
+      }
+      ret = ppoll(&pfd, 1, timeout, NULL);
+   } while (ret < 0 && errno == EINTR);
+
+   /* poll() said there are events and nobody else reads: read() returns
+    * every pending event that fits without blocking. */
+   struct panvk_kbase_event_v2 ev[32];
+   ssize_t len = 0;
+   bool failed = ret < 0;
+   if (ret > 0 && (pfd.revents & POLLIN)) {
+      len = read(k->fd, ev, sizeof(ev));
+      failed = len <= 0;
+   } else if (ret > 0) {
+      failed = true; /* POLLERR / POLLHUP / POLLNVAL */
+   }
+   if (failed)
+      mesa_loge("panvk: kbase event poll/read failed: %s", strerror(errno));
+
+   mtx_lock(&k->mtx);
+   for (unsigned i = 0; len > 0 && i < len / sizeof(ev[0]); i++)
+      panvk_kbase_handle_event(k, &ev[i]);
+   if (failed)
+      k->lost = true;
+   k->reading = false;
+   u_cnd_monotonic_broadcast(&k->cnd);
+   return ret != 0;
+}
+
+/* Caller holds k->mtx. May wait (dropping it) for completions to free
+ * numbers. */
+static VkResult
+panvk_kbase_alloc_atoms(struct panvk_kbase_jm *k, unsigned n, uint8_t *nums,
+                        enum panvk_kbase_atom_use use)
+{
+   assert(n > 0 && n < 256);
+   while (k->nr_free < n) {
+      if (k->lost)
+         return VK_ERROR_DEVICE_LOST;
+      panvk_kbase_progress_locked(k, OS_TIMEOUT_INFINITE);
+   }
+
+   if (k->lost)
+      return VK_ERROR_DEVICE_LOST;
+
+   for (unsigned i = 0; i < n; i++) {
+      while (k->atom_use[k->cursor] != PANVK_KBASE_ATOM_FREE)
+         k->cursor = k->cursor % 255 + 1;
+      nums[i] = k->cursor;
+      k->atom_use[k->cursor] = use;
+      k->cursor = k->cursor % 255 + 1;
+   }
+   k->nr_free -= n;
+   return VK_SUCCESS;
+}
+
+/* Submit n job atoms (and/or a wait for wait_fd) as one submission. Caller
+ * holds k->mtx. *seqno is the new submission's, or the newest one's when
+ * there is nothing to submit. */
+static VkResult
+panvk_kbase_submit_locked(struct panvk_kbase_jm *k,
+                          const struct panvk_kbase_job *jobs, unsigned n,
+                          int wait_fd, uint64_t *seqno)
+{
+   if (k->lost)
+      return VK_ERROR_DEVICE_LOST;
+
+   if (!n && wait_fd < 0) {
+      *seqno = k->last_seqno;
+      return VK_SUCCESS;
+   }
+
+   const unsigned nr_atoms = n + (wait_fd >= 0) + (n == 0);
+   uint8_t nums[PANVK_KBASE_MAX_SUB_ATOMS];
+   VkResult result =
+      panvk_kbase_alloc_atoms(k, nr_atoms, nums, PANVK_KBASE_ATOM_SUB);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* The previous submission's last atom, while it is still in flight. */
+   const uint8_t prev =
+      k->count
+         ? k->subs[(k->head + k->count - 1) % PANVK_KBASE_MAX_SUBS].last
+         : 0;
+   uint8_t atoms[PANVK_KBASE_MAX_SUB_ATOMS][PANVK_KBASE_ATOM_STRIDE];
+   struct panvk_kbase_base_fence wait_fence = {.fd = wait_fd, .stream_fd = -1};
+   uint8_t wait_atom = 0;
+   unsigned a = 0;
+
+   if (wait_fd >= 0) {
+      k->stats.fence_wait_atoms++;
+      wait_atom = nums[a];
+      k->atom_info[nums[a]] = (struct panvk_kbase_atom_info){
+         .core_req = BASE_JD_REQ_SOFT_FENCE_WAIT,
+      };
+      panvk_kbase_atom(atoms[a], nums[a], (uintptr_t)&wait_fence,
+                       BASE_JD_REQ_SOFT_FENCE_WAIT |
+                          BASE_JD_REQ_EVENT_ONLY_ON_FAILURE,
+                       0, 0, 0, 0);
+      a++;
+   }
+
+   /* ORDER on the previous submission and on the wait: a failure there does
+    * not cancel this work (an errored fence was waited for like a signalled
+    * one before 8.15, too). */
+   for (unsigned i = 0; i < n; i++, a++) {
+      uint32_t core_req = jobs[i].core_req;
+      if (core_req == 0x16 && jobs[i].batch && jobs[i].batch->has_timestamp)
+         core_req |= BASE_JD_REQ_PERMON;
+      k->atom_info[nums[a]] = (struct panvk_kbase_atom_info){
+         .cmdbuf = jobs[i].cmdbuf, .batch = jobs[i].batch,
+         .core_req = jobs[i].core_req, .batch_idx = jobs[i].batch_idx};
+      if (i + 1 < n)
+         core_req |= BASE_JD_REQ_EVENT_ONLY_ON_FAILURE;
+      if (i == 0)
+         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, prev,
+                          BASE_JD_DEP_TYPE_ORDER,
+                          k->ctrl_no_fence_wait_dep ? 0 : wait_atom,
+                          BASE_JD_DEP_TYPE_ORDER);
+      else if (jobs[i].overlap_second) {
+         assert(i >= 2 && jobs[i].core_req == 0x16 &&
+                jobs[i - 1].core_req == 0x01 &&
+                jobs[i - 2].core_req == 0x16);
+         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, nums[a - 2],
+                          BASE_JD_DEP_TYPE_DATA, 0, 0);
+      } else if (jobs[i - 1].overlap_second) {
+         assert(i >= 3 && jobs[i].core_req == 0x01);
+         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, nums[a - 1],
+                          BASE_JD_DEP_TYPE_DATA, nums[a - 2],
+                          BASE_JD_DEP_TYPE_DATA);
+      } else
+         panvk_kbase_atom(atoms[a], nums[a], jobs[i].jc, core_req, nums[a - 1],
+                          BASE_JD_DEP_TYPE_DATA, 0, 0);
+   }
+
+   if (!n) {
+      k->atom_info[nums[a]] = (struct panvk_kbase_atom_info){0};
+      /* Only a wait: a dependency-only atom completes the submission. */
+      panvk_kbase_atom(atoms[a], nums[a], 0, BASE_JD_REQ_DEP, prev,
+                       BASE_JD_DEP_TYPE_ORDER, wait_atom,
+                       BASE_JD_DEP_TYPE_ORDER);
+      a++;
+   }
+   assert(a == nr_atoms);
+
+   struct kbase_ioctl_job_submit submit = {
+      .addr = (uint64_t)(uintptr_t)atoms,
+      .nr_atoms = nr_atoms,
+      .stride = PANVK_KBASE_ATOM_STRIDE,
+   };
+   if (ioctl(k->fd, KBASE_IOCTL_JOB_SUBMIT, &submit)) {
+      /* Some atoms may be in the kernel: keep their numbers, give up. */
+      mesa_loge("panvk: kbase JOB_SUBMIT of %u atoms failed: %s", nr_atoms,
+                strerror(errno));
+      k->lost = true;
+      u_cnd_monotonic_broadcast(&k->cnd);
+      return VK_ERROR_DEVICE_LOST;
+   }
+
+   assert(k->count < PANVK_KBASE_MAX_SUBS);
+   struct panvk_kbase_sub *sub =
+      &k->subs[(k->head + k->count) % PANVK_KBASE_MAX_SUBS];
+   k->count++;
+   *sub = (struct panvk_kbase_sub){
+      .seqno = ++k->last_seqno,
+      .last = nums[nr_atoms - 1],
+      .fence_fd = -1,
+      .nr_atoms = nr_atoms,
+      .submit_ns = k->dev->frame_prof.enabled ? os_time_get_nano() : 0,
+   };
+   memcpy(sub->atoms, nums, nr_atoms);
+   *seqno = sub->seqno;
+   return VK_SUCCESS;
+}
+
+static VkResult
+panvk_kbase_wait_seqno(struct panvk_kbase_jm *k, uint64_t seqno,
+                       uint64_t abs_timeout_ns)
+{
+   VkResult result = VK_SUCCESS;
+   const uint64_t t0 = k->dev->frame_prof.enabled ? os_time_get_nano() : 0;
+   bool waited = false;
+
+   mtx_lock(&k->mtx);
+   while (k->completed_seqno < seqno) {
+      waited = true;
+      if (k->lost) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
+      }
+      if (!panvk_kbase_progress_locked(k, abs_timeout_ns) &&
+          k->completed_seqno < seqno) {
+         result = VK_TIMEOUT;
+         break;
+      }
+   }
+   if (k->lost)
+      result = VK_ERROR_DEVICE_LOST;
+   mtx_unlock(&k->mtx);
+   if (t0 && waited)
+      p_atomic_add(&k->dev->frame_prof.wait_ns, os_time_get_nano() - t0);
+   return result;
+}
+
+#if PAN_ARCH == 9
+#define PANVK_OVERLAP_SCRATCH_LIMIT (16u * 1024u * 1024u)
+
+static bool
+panvk_kbase_overlap_eligible(const struct panvk_cmd_buffer *cmdbuf,
+                              const struct panvk_batch *batch)
+{
+   if (cmdbuf->state.uses_poly_heap || !batch->vtc_jc.first_tiler ||
+       !batch->vtc_jc.first_job || !batch->frag_jc.first_job ||
+       !batch->tiler.heap_desc.cpu || batch->fb.layer_count != 1 ||
+       batch->tls_total_size > PANVK_OVERLAP_SCRATCH_LIMIT ||
+       batch->wls_total_size > PANVK_OVERLAP_SCRATCH_LIMIT ||
+       util_dynarray_num_elements(&batch->event_ops,
+                                  struct panvk_cmd_event_op))
+      return false;
+
+   util_dynarray_foreach(&batch->jobs, void *, job) {
+      unsigned type = (fa_rd32((const uint8_t *)*job + 16) >> 1) & 0x7f;
+      if (type != MALI_JOB_TYPE_MALLOC_VERTEX && type != MALI_JOB_TYPE_FRAGMENT)
+         return false;
+   }
+
+   return true;
+}
+
+static VkResult
+panvk_kbase_reserve_overlap_bo(struct panvk_kbase_jm *k,
+                                struct panvk_priv_bo **bo, unsigned size)
+{
+   if (!size || (*bo && pan_kmod_bo_size((*bo)->bo) >= size))
+      return VK_SUCCESS;
+
+   struct panvk_priv_bo *new_bo = NULL;
+   VkResult result = panvk_priv_bo_create(
+      k->dev, ALIGN_POT(size, 4096), PAN_KMOD_BO_FLAG_NO_MMAP,
+      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &new_bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   panvk_priv_bo_unref(*bo);
+   *bo = new_bo;
+   return VK_SUCCESS;
+}
+
+static VkResult
+panvk_kbase_prepare_overlap(struct panvk_kbase_jm *k,
+                             const struct vk_queue_submit *submit)
+{
+   unsigned tls_size = 0, wls_size = 0;
+   bool any = false;
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      struct panvk_batch *previous = NULL;
+      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         batch->overlap_bank = 0;
+         if (!panvk_kbase_overlap_eligible(cmdbuf, batch)) {
+            previous = NULL;
+            continue;
+         }
+         if (previous && previous->sync_epoch == batch->sync_epoch) {
+            previous->overlap_bank = 1;
+            batch->overlap_bank = 2;
+            tls_size = MAX3(tls_size, previous->tls_total_size,
+                            batch->tls_total_size);
+            wls_size = MAX3(wls_size, previous->wls_total_size,
+                            batch->wls_total_size);
+            previous = NULL;
+            any = true;
+         } else {
+            previous = batch;
+         }
+      }
+   }
+   if (!any)
+      return VK_SUCCESS;
+
+   bool grow = false;
+   for (unsigned i = 0; i < 2; i++) {
+      grow |= !k->overlap_banks[i].heap;
+      grow |= tls_size && (!k->overlap_banks[i].tls ||
+         pan_kmod_bo_size(k->overlap_banks[i].tls->bo) < tls_size);
+      grow |= wls_size && (!k->overlap_banks[i].wls ||
+         pan_kmod_bo_size(k->overlap_banks[i].wls->bo) < wls_size);
+   }
+   if (!grow)
+      return VK_SUCCESS;
+
+   mtx_lock(&k->mtx);
+   uint64_t seqno = k->last_seqno;
+   mtx_unlock(&k->mtx);
+   VkResult result = panvk_kbase_wait_seqno(k, seqno, OS_TIMEOUT_INFINITE);
+   if (result != VK_SUCCESS)
+      return result;
+
+   for (unsigned i = 0; i < 2; i++) {
+      if (!k->overlap_banks[i].heap) {
+         if (!i) {
+            k->overlap_banks[i].heap = panvk_priv_bo_ref(k->dev->tiler_heap);
+         } else {
+            result = panvk_priv_bo_create(
+               k->dev, pan_kmod_bo_size(k->dev->tiler_heap->bo),
+               k->dev->tiler_heap->bo->flags | PAN_KMOD_BO_FLAG_NO_MMAP,
+               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &k->overlap_banks[i].heap);
+            if (result != VK_SUCCESS)
+               goto serialized;
+         }
+      }
+      result = panvk_kbase_reserve_overlap_bo(
+         k, &k->overlap_banks[i].tls, tls_size);
+      if (result != VK_SUCCESS)
+         goto serialized;
+      result = panvk_kbase_reserve_overlap_bo(
+         k, &k->overlap_banks[i].wls, wls_size);
+      if (result != VK_SUCCESS)
+         goto serialized;
+   }
+   return VK_SUCCESS;
+
+serialized:
+   for (uint32_t i = 0; i < submit->command_buffer_count; i++) {
+      struct panvk_cmd_buffer *cmdbuf =
+         container_of(submit->command_buffers[i], struct panvk_cmd_buffer, vk);
+      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node)
+         batch->overlap_bank = 0;
+   }
+   return VK_SUCCESS;
+}
+
+static void
+panvk_kbase_bind_overlap_bank(struct panvk_kbase_jm *k,
+                               struct panvk_cmd_buffer *cmdbuf,
+                               struct panvk_batch *batch)
+{
+   struct pan_tls_info tls = batch->tlsinfo;
+   struct mali_tiler_heap_packed heap = batch->tiler.heap_templ;
+   if (batch->overlap_bank) {
+      unsigned i = batch->overlap_bank - 1;
+      struct panvk_priv_bo *bo = k->overlap_banks[i].heap;
+      if (tls.tls.size)
+         tls.tls.ptr = k->overlap_banks[i].tls->addr.dev;
+      if (tls.wls.size)
+         tls.wls.ptr = k->overlap_banks[i].wls->addr.dev;
+      pan_pack(&heap, TILER_HEAP, cfg) {
+         cfg.size = pan_kmod_bo_size(bo->bo);
+         cfg.base = bo->addr.dev;
+         cfg.bottom = cfg.base;
+         cfg.top = cfg.base + cfg.size;
+         if (bo->bo->flags & PAN_KMOD_BO_FLAG_TILER_HEAP)
+            cfg.top = cfg.base + MIN2(cfg.size, PAN_KMOD_TILER_HEAP_CHUNK_SIZE);
+      }
+   }
+   if (batch->tls.cpu)
+      GENX(pan_emit_tls)(&tls, batch->tls.cpu);
+   if (batch->tiler.heap_desc.cpu)
+      memcpy(batch->tiler.heap_desc.cpu, &heap, sizeof(heap));
+   panvk_pool_flush_maps(&cmdbuf->desc_pool);
+}
+#endif
+
+/* Submit what the chain holds, plus its pending wait, as one submission. */
+static VkResult
+panvk_kbase_flush(struct panvk_kbase_jm *k, struct panvk_kbase_chain *c,
+                  bool wait, uint64_t *out_seqno)
+{
+   uint64_t seqno = 0;
+
+   mtx_lock(&k->mtx);
+   VkResult result =
+      panvk_kbase_submit_locked(k, c->jobs, c->nr_jobs, c->wait_fd, &seqno);
+   mtx_unlock(&k->mtx);
+
+   /* kbase took its own reference to the fence during the ioctl. */
+   if (c->wait_fd >= 0)
+      close(c->wait_fd);
+   c->wait_fd = -1;
+
+   if (result == VK_SUCCESS) {
+      for (unsigned i = 0; i < c->nr_batches; i++)
+         c->batches[i]->kbase_seqno = seqno;
+   }
+   c->nr_jobs = 0;
+   c->nr_batches = 0;
+
+   if (result == VK_SUCCESS && wait)
+      result = panvk_kbase_wait_seqno(k, seqno, OS_TIMEOUT_INFINITE);
+   if (out_seqno)
+      *out_seqno = seqno;
+   return result;
+}
+
+/* One job chain as its own submission, waited for (the per-chain path). */
+static VkResult
+panvk_kbase_submit_one(struct panvk_kbase_jm *k, uint64_t jc,
+                       uint32_t core_req, struct panvk_cmd_buffer *cmdbuf,
+                       struct panvk_batch *batch, unsigned batch_idx,
+                       uint64_t *seqno)
+{
+   const struct panvk_kbase_job job = {.jc = jc, .core_req = core_req,
+                                       .cmdbuf = cmdbuf, .batch = batch,
+                                       .batch_idx = batch_idx};
+
+   mtx_lock(&k->mtx);
+   VkResult result = panvk_kbase_submit_locked(k, &job, 1, -1, seqno);
+   mtx_unlock(&k->mtx);
+   if (result != VK_SUCCESS)
+      return result;
+   return panvk_kbase_wait_seqno(k, *seqno, OS_TIMEOUT_INFINITE);
+}
+
+/* panvk_kbase_sync_wait_func for syncs signalled by a submission. */
+static VkResult
+panvk_kbase_sync_wait_cb(void *data,
+                         const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+                         uint64_t abs_timeout_ns)
+{
+   return panvk_kbase_wait_seqno(data, targets[0], abs_timeout_ns);
+}
+
+/* panvk_kbase_sync_export_func: a FENCE_TRIGGER atom after the submission,
+ * one per submission (later exports get a dup of the same sync_file). */
+static VkResult
+panvk_kbase_sync_export_cb(
+   void *data, const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+   int *sync_file)
+{
+   struct panvk_kbase_jm *k = data;
+   const uint64_t seqno = targets[0];
+   VkResult result = VK_SUCCESS;
+   bool cpu_wait = k->cpu_fence_export;
+
+   *sync_file = -1;
+   if (k->ctrl_export_early)
+      return VK_SUCCESS;
+
+   mtx_lock(&k->mtx);
+   if (k->lost) {
+      mtx_unlock(&k->mtx);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   while (!cpu_wait && k->completed_seqno < seqno) {
+      struct panvk_kbase_sub *sub =
+         &k->subs[(k->head + (seqno - k->subs[k->head].seqno)) %
+                  PANVK_KBASE_MAX_SUBS];
+      assert(k->count && sub->seqno == seqno);
+
+      if (sub->fence_fd < 0) {
+         uint8_t num;
+         result = panvk_kbase_alloc_atoms(k, 1, &num, PANVK_KBASE_ATOM_AUX);
+         if (result != VK_SUCCESS)
+            break;
+         /* The allocation may have waited: the submission may have completed,
+          * or another export may have made its fence. Look again. */
+         if (k->completed_seqno >= seqno || sub->fence_fd >= 0) {
+            panvk_kbase_free_atoms(k, 1, &num);
+            continue;
+         }
+
+         struct panvk_kbase_base_fence fence = {.fd = -1, .stream_fd = -1};
+         uint8_t atom[PANVK_KBASE_ATOM_STRIDE];
+         panvk_kbase_atom(atom, num, (uintptr_t)&fence,
+                          BASE_JD_REQ_SOFT_FENCE_TRIGGER, sub->last,
+                          BASE_JD_DEP_TYPE_DATA, 0, 0);
+         struct kbase_ioctl_job_submit submit = {
+            .addr = (uint64_t)(uintptr_t)atom,
+            .nr_atoms = 1,
+            .stride = PANVK_KBASE_ATOM_STRIDE,
+         };
+         if (ioctl(k->fd, KBASE_IOCTL_JOB_SUBMIT, &submit)) {
+            mesa_loge("panvk: kbase FENCE_TRIGGER submit failed: %s",
+                      strerror(errno));
+            k->lost = true;
+            u_cnd_monotonic_broadcast(&k->cnd);
+            result = VK_ERROR_DEVICE_LOST;
+            break;
+         }
+         if (fence.fd < 0) {
+            /* The atom completes (and frees its number) with an error. */
+            mesa_loge("panvk: kbase FENCE_TRIGGER gave no fd");
+            cpu_wait = true;
+            break;
+         }
+         sub->fence_fd = fence.fd;
+         k->stats.export_new++;
+      } else {
+         k->stats.export_dup++;
+      }
+
+      *sync_file = os_dupfd_cloexec(sub->fence_fd);
+      if (*sync_file < 0)
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      break;
+   }
+   if (cpu_wait)
+      k->stats.export_cpu++;
+   else if (*sync_file < 0 && result == VK_SUCCESS)
+      k->stats.export_done++;
+   mtx_unlock(&k->mtx);
+
+   if (cpu_wait && result == VK_SUCCESS)
+      result = panvk_kbase_wait_seqno(k, seqno, OS_TIMEOUT_INFINITE);
+   return result;
+}
+
+#if PAN_ARCH == 9
+static bool
+reissue_no_va_reset(void)
+{
+   static int v = -1;
+   if (v < 0)
+      v = pan_env_flag("PANVK_V9_NO_REISSUE_VA_RESET") != NULL;
+   return v;
+}
+#endif
+
+static bool
+panvk_kbase_chain_has_batch(const struct panvk_kbase_chain *c,
+                            const struct panvk_batch *batch)
+{
+   for (unsigned i = 0; i < c->nr_batches; i++) {
+      if (c->batches[i] == batch)
+         return true;
+   }
+   return false;
+}
+
+/* PANVK_FRAME_PROF_PASSES: job counts by header type, plus the batch key. */
+static void
+panvk_kbase_prof_pass(struct panvk_device *dev, const struct panvk_batch *batch,
+                      uint64_t vtc_ns, uint64_t frag_ns)
+{
+   uint32_t jobs[PANVK_FRAME_PROF_JOB_TYPES] = {0};
+
+   util_dynarray_foreach(&batch->jobs, void *, job) {
+      const uint8_t *j = *job;
+      unsigned type = (fa_rd32(j + 16) >> 1) & BITFIELD_MASK(7);
+      jobs[type < PANVK_FRAME_PROF_JOB_TYPES ? type : 0]++;
+   }
+   panvk_frame_prof_pass(dev, &batch->prof, jobs, vtc_ns, frag_ns);
+}
+
+static VkResult
+panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
+                         struct panvk_cmd_buffer *cmdbuf,
+                         struct panvk_batch *batch, uint32_t *bos,
+                         unsigned nr_bos, uint32_t *in_fences,
+                         unsigned nr_in_fences,
+                         struct panvk_kbase_chain *chain, unsigned batch_idx)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(dev->vk.physical);
+   struct panvk_kbase_jm *k = queue->kjm;
+   VkResult result;
+   int ret;
+
+   if (dev->frame_prof.enabled)
+      p_atomic_inc(&dev->frame_prof.batches);
+
+   /* Reset the batch if it's already been issued */
+   if (batch->issued) {
+      /* Never rewrite a batch that is still queued in the current chain, or
+       * that the GPU may still be running. */
+      if (chain && panvk_kbase_chain_has_batch(chain, batch)) {
+         result = panvk_kbase_flush(k, chain, false, NULL);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      result = panvk_kbase_wait_seqno(k, batch->kbase_seqno,
+                                      OS_TIMEOUT_INFINITE);
+      if (result != VK_SUCCESS)
+         return result;
+
+      util_dynarray_foreach(&batch->jobs, void *, job) {
          memset((*job), 0, 4 * 4);
-
+      }
 #if PAN_ARCH == 9
-      /* A MALLOC_VERTEX job writes the pointer and strides of the vertex
-       * packets it allocated into its own Draw vertex array (the CPU only
-       * sets Packet). Left in place, the next run of the same command buffer
-       * starts from that stale pointer and the job faults. Put back what
-       * the CPU wrote. */
-      util_dynarray_foreach(&batch->malloc_vertex_jobs, void *, job) {
-         struct mali_vertex_array_packed *va =
-            (void *)((uint8_t *)(*job) +
-                     pan_section_offset(MALLOC_VERTEX_JOB, DRAW) + 2 * 4);
-         pan_pack(va, VERTEX_ARRAY, cfg)
-            cfg.packet = true;
+      if (!reissue_no_va_reset()) {
+         util_dynarray_foreach(&batch->vertex_jobs, void *, job) {
+            uint32_t *va = (uint32_t *)((uint8_t *)(*job) +
+                                        pan_section_offset(MALLOC_VERTEX_JOB,
+                                                           DRAW)) + 2;
+            va[0] = 1;
+            va[1] = 0;
+            va[2] = 0;
+         }
       }
 #endif
 
@@ -144,206 +1672,199 @@ panvk_reset_issued_batch(struct panvk_cmd_buffer *cmdbuf,
             memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
       }
 
-      /* jm-v7 106: the indirect varying allocators start over. */
-      util_dynarray_foreach(&batch->vary_infos, uint32_t *, offset)
-         **offset = 0;
-
       /* We don't keep track of BO <-> job relationship, so let's just flush the
        * whole desc pool for now. */
-      if (flush)
-         panvk_pool_flush_maps(&cmdbuf->desc_pool);
+      panvk_pool_flush_maps(&cmdbuf->desc_pool);
    }
 
-   batch->issued = false;
-}
-
-static uint64_t
-panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
-                         struct panvk_cmd_buffer *cmdbuf,
-                         struct panvk_batch *batch, struct pan_kmod_bo **bos,
-                         unsigned nr_bos, uint64_t *out_frag_atom)
-{
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   struct panvk_physical_device *phys_dev =
-      to_panvk_physical_device(dev->vk.physical);
-   uint64_t vtc_atom = 0, frag_atom = 0;
-   (void)0;
-
-   /* Reset the batch if it's already been issued */
-   if (batch->issued)
-      panvk_reset_issued_batch(cmdbuf, batch, true);
+#if PAN_ARCH == 9
+   if (k->overlap_enabled)
+      panvk_kbase_bind_overlap_bank(k, cmdbuf, batch);
+#endif
 
    /* Flush pending synchronization requests before submitting the job, to
     * make sure things are GPU-visible. */
-   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+   if (pan_kmod_flush_bo_map_syncs(dev->kmod.dev))
+      return vk_device_set_lost(&dev->vk, "cache synchronization before submit failed");
 
+   /* PATCH 0077: PANVK_FAULT_AUDIT_ALL=1 checks every batch before it goes
+    * to the GPU (validation of the audit, very slow). */
+   if (k->audit_all) {
+      mtx_lock(&k->mtx);
+      unsigned sus = 0;
+      if (batch->vtc_jc.first_job)
+         sus += panvk_fault_audit(k, batch, false, true,
+                                  k->audit_lines < 40 ? 4 : 0);
+      if (batch->frag_jc.first_job)
+         sus += panvk_fault_audit(k, batch, true, true,
+                                  k->audit_lines < 40 ? 4 : 0);
+      k->audit_batches++;
+      if (sus) {
+         k->audit_suspect_batches++;
+         k->audit_lines += sus;
+      }
+      if ((k->audit_batches & 1023) == 0)
+         mesa_loge("panvk-audit: %u batches checked, %u with suspect "
+                   "addresses", k->audit_batches, k->audit_suspect_batches);
+      mtx_unlock(&k->mtx);
+   }
+
+   if (chain) {
+      if (chain->nr_jobs + 2 > PANVK_KBASE_MAX_CHAIN ||
+          chain->nr_batches + 1 > PANVK_KBASE_MAX_CHAIN) {
+         result = panvk_kbase_flush(k, chain, false, NULL);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+      bool overlap_second = batch->overlap_bank == 2 && chain->nr_jobs >= 2;
+      if (overlap_second) {
+         const struct panvk_kbase_job *last = &chain->jobs[chain->nr_jobs - 1];
+         overlap_second = last->cmdbuf == cmdbuf &&
+            last->batch->overlap_bank == 1 && last->core_req == 0x01 &&
+            last->batch->sync_epoch == batch->sync_epoch;
+      }
+      if (batch->vtc_jc.first_job)
+         chain->jobs[chain->nr_jobs++] = (struct panvk_kbase_job){
+            .jc = batch->vtc_jc.first_job, .core_req = 0x16,
+            .overlap_second = overlap_second,
+            .cmdbuf = cmdbuf, .batch = batch, .batch_idx = batch_idx};
+      if (batch->frag_jc.first_job)
+         chain->jobs[chain->nr_jobs++] = (struct panvk_kbase_job){
+            .jc = batch->frag_jc.first_job, .core_req = 0x01,
+            .cmdbuf = cmdbuf, .batch = batch, .batch_idx = batch_idx};
+      chain->batches[chain->nr_batches++] = batch;
+      batch->issued = true;
+      if (dev->frame_prof.passes)
+         panvk_kbase_prof_pass(dev, batch, 0, 0);
+      return VK_SUCCESS;
+   }
+
+   uint64_t prof_vtc_ns = 0, prof_frag_ns = 0;
+   /* SKIP: dump sebelum submit dipastikan SIGSEGV karena ALLOC_ON_FAULT (commit_pages=0), nggak informatif */
    if (batch->vtc_jc.first_job) {
-      uint32_t vtc_core_req = (BASE_JD_REQ_CS | BASE_JD_REQ_T | BASE_JD_REQ_V);
-      /* Without PERMON kbase leaves the GPU timestamp counter stopped. */
-      if (batch->timestamps)
-         vtc_core_req |= BASE_JD_REQ_PERMON;
-         if (unlikely(!queue->warmed_up)) {
-            /* The first vertex/tiler/compute chain must be submitted too
-             * (it can be a buffer upload the app relies on). Submit it
-             * synchronously, the same way the first fragment job is. */
-            if (queue->in_dep) {
-               kbase_kmod_wait_atom(dev->kmod.dev, queue->in_dep, -1);
-               queue->in_dep = 0;
-            }
-            kbase_kmod_job_submit_retry(dev->kmod.dev, batch->vtc_jc.first_job,
-                                        vtc_core_req, bos, nr_bos, NULL, 0, 5);
-            vtc_atom = 0; /* already waited for */
-            queue->warmed_up = true;
-         } else {
-            const bool v67_ov = panvk_overlap_enabled() && batch->frag_jc.first_job &&
-                                !queue->in_dep && queue->frag_warmed_up && /* v67b */
-                                !batch_has_timestamps(batch);
-            const uint64_t dep0 =
-                v67_ov ? queue->half_frag_atom[batch->heap_half & 1] : /* v67b */
-                (queue->last_any_atom ? queue->last_any_atom : queue->last_frag_atom);
-            vtc_atom = kbase_kmod_job_submit_dep(dev->kmod.dev, batch->vtc_jc.first_job, vtc_core_req, bos, nr_bos,
-                dep0, dep_type(queue, dep0),
-                v67_ov ? queue->last_vtc_atom : queue->in_dep,
-                v67_ov ? dep_type(queue, queue->last_vtc_atom) : BASE_JD_DEP_TYPE_ORDER,
-                batch->frag_jc.first_job != 0 && queue->frag_warmed_up);
-            assert(vtc_atom);
-            note_submitted(queue, vtc_atom);
-            queue->last_vtc_atom = vtc_atom; /* v67b */
-            queue->in_dep = 0;
-            queue->last_any_atom = vtc_atom;
-
-      if (PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC)) {
-         ASSERTED bool done =
-            P4_WAIT(dev->kmod.dev, vtc_atom, -1);
-         assert(done);
-            vtc_atom = 0; /* already waited+consumed above; don't wait again in wait_one() */
-
-         /* If we want to read the descriptors back, we need to invalidate the
-          * whole desc pool, otherwise we might end up with stale data. */
-         panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
-         pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+      const uint64_t pt0 = dev->frame_prof.enabled ? os_time_get_nano() : 0;
+      result = panvk_kbase_submit_one(k, batch->vtc_jc.first_job, 0x16,
+                                      cmdbuf, batch, batch_idx,
+                                      &batch->kbase_seqno); /* PATCH eksperimen: dulu 0x16 (CS|T|V) */
+      if (pt0) {
+         prof_vtc_ns = os_time_get_nano() - pt0;
+         p_atomic_add(&dev->frame_prof.vtc_ns, prof_vtc_ns);
+      }
+      ret = result == VK_SUCCESS ? 0 : -1;
+      if (ret) {
+         mesa_loge("panvk: v9 vtc_jc job chain failed: %d "
+                   "(PANVK_V9_TRACE=1 dumps the job status)", result);
+         return result;
+      }
+      if (pan_v9_trace_enabled() || getenv("PANVK_HEAP_LOG")) {
+         fprintf(panvk_debug_log_file(),
+                 "[PANVK_DEBUG_SUBMIT] vtc_jc ret=%d\n", ret);
+         panvk_debug_dump_job_status(cmdbuf, batch, "vtc_jc");
+         panvk_debug_dump_tiler_heap(dev, "SESUDAH vtc_jc (vertex+tiler)");
       }
 
       if (PANVK_DEBUG(TRACE)) {
-         /* skip pandecode_jc */
+         panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
+      }
+
+      if (PANVK_DEBUG(TRACE)) {
+         pandecode_jc(dev->debug.decode_ctx, batch->vtc_jc.first_job,
+                      phys_dev->kmod.dev->props.gpu_id);
       }
 
       if (PANVK_DEBUG(DUMP))
          pandecode_dump_mappings(dev->debug.decode_ctx);
 
-      if (PANVK_DEBUG(SYNC))
-         pandecode_abort_on_fault(dev->debug.decode_ctx, batch->vtc_jc.first_job,
-                                  phys_dev->kmod.dev->props.gpu_id);
-
-         } /* end !warmed_up else */
-      }
+   }
 
    if (batch->frag_jc.first_job) {
-      /* The fragment job depends on the vertex/tiler job. kbase atoms can't
-       * express that dependency for us, so block on the CPU here before
-       * submitting the fragment job. */
-      if (vtc_atom && unlikely(!queue->frag_warmed_up)) {
-         bool done = P4_WAIT(dev->kmod.dev, vtc_atom, 16000000);
-         (void)0;
-
-         if (!done) {
-            (void)0;
-         }
+      const uint64_t pt0 = dev->frame_prof.enabled ? os_time_get_nano() : 0;
+      result = panvk_kbase_submit_one(k, batch->frag_jc.first_job, 0x01,
+                                      cmdbuf, batch, batch_idx,
+                                      &batch->kbase_seqno);
+      if (pt0) {
+         prof_frag_ns = os_time_get_nano() - pt0;
+         p_atomic_add(&dev->frame_prof.frag_ns, prof_frag_ns);
+      }
+      ret = result == VK_SUCCESS ? 0 : -1;
+      if (ret) {
+         mesa_loge("panvk: v9 frag_jc job chain failed: %d "
+                   "(PANVK_V9_TRACE=1 dumps the job status)", result);
+         return result;
+      }
+      if (pan_v9_trace_enabled() || getenv("PANVK_HEAP_LOG")) {
+         fprintf(panvk_debug_log_file(),
+                 "[PANVK_DEBUG_SUBMIT] frag_jc ret=%d\n", ret);
+         panvk_debug_dump_job_status(cmdbuf, batch, "frag_jc");
+         panvk_debug_dump_tiler_heap(dev, "SESUDAH frag_jc (fragment)");
+      }
+      if (PANVK_DEBUG(TRACE)) {
+         /* If we want to read the descriptors back, we need to invalidate the
+          * whole desc pool, otherwise we might end up with stale data. */
+         panvk_pool_invalidate_maps(&cmdbuf->desc_pool);
+         if (pan_kmod_flush_bo_map_syncs(dev->kmod.dev))
+            return vk_device_set_lost(&dev->vk, "descriptor cache synchronization failed");
       }
 
-      if (unlikely(!queue->frag_warmed_up)) {
-         if (queue->in_dep) {
-            kbase_kmod_wait_atom(dev->kmod.dev, queue->in_dep, -1);
-            queue->in_dep = 0;
-         }
-         (void)0;
-         bool ok = kbase_kmod_job_submit_retry(
-            dev->kmod.dev, batch->frag_jc.first_job, BASE_JD_REQ_FS,
-            bos, nr_bos, NULL, 0, 5);
-         queue->frag_warmed_up = true;
-         (void)0;
-         frag_atom = 0;
-      } else {
-         const bool frag_ov =
-            panvk_overlap_enabled() && vtc_atom && !queue->in_dep; /* v67b */
-         frag_atom = kbase_kmod_job_submit_dep(dev->kmod.dev, batch->frag_jc.first_job,
-                                             BASE_JD_REQ_FS, bos, nr_bos,
-                                             vtc_atom ? vtc_atom : queue->last_any_atom,
-                                             vtc_atom ? BASE_JD_DEP_TYPE_DATA
-                                                      : dep_type(queue, queue->last_any_atom),
-                                             frag_ov ? queue->last_frag_atom : queue->in_dep,
-                                             frag_ov ? dep_type(queue, queue->last_frag_atom)
-                                                     : BASE_JD_DEP_TYPE_ORDER,
-                                             false);
-         assert(frag_atom);
-         note_submitted(queue, frag_atom);
-         queue->half_frag_atom[batch->heap_half & 1] = frag_atom; /* v67b */
-         queue->last_frag_atom = frag_atom; queue->last_any_atom = frag_atom;
-         if (!vtc_atom) {
-            static int fo = 0;
-            if (fo++ < 3) (void)0;
-         }
-         queue->in_dep = 0;
-      }
-
-      (void)0;
       if (PANVK_DEBUG(TRACE))
-         /* skip pandecode_jc */
+         pandecode_jc(dev->debug.decode_ctx, batch->frag_jc.first_job,
+                      phys_dev->kmod.dev->props.gpu_id);
 
       if (PANVK_DEBUG(DUMP))
          pandecode_dump_mappings(dev->debug.decode_ctx);
 
-      /* tex4: do not pandecode fragment before wait */
    }
 
    if (PANVK_DEBUG(TRACE))
       pandecode_next_frame(dev->debug.decode_ctx);
 
+   if (dev->frame_prof.passes)
+      panvk_kbase_prof_pass(dev, batch, prof_vtc_ns, prof_frag_ns);
+
    batch->issued = true;
-
-   *out_frag_atom = frag_atom;
-   return frag_atom ? frag_atom : vtc_atom;
+   return VK_SUCCESS;
 }
 
-/* kbase has no kernel wait primitive for VkEvent (see panvk_event.h), so
- * events are tracked as a host-side flag plus the kbase atom of the work a
- * vkCmdSetEvent() follows. A wait spins only on events set from the host:
- * a pending vkCmdSetEvent() on this queue is ordered before the waiting
- * batch by the atom dependencies. */
 static void
-panvk_wait_event_ops(struct panvk_batch *batch)
+panvk_queue_transfer_sync(struct panvk_gpu_queue *queue, uint32_t syncobj)
 {
-   util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
-      if (op->type != PANVK_EVENT_OP_WAIT)
-         continue;
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   ASSERTED int ret;
 
-      while (!op->event->signaled && !op->event->signal_atom)
-         usleep(100);
-   }
+   struct drm_syncobj_handle handle = {
+      .handle = queue->sync,
+      .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+      .fd = -1,
+   };
+
+   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &handle);
+   assert(!ret);
+   assert(handle.fd >= 0);
+
+   handle.handle = syncobj;
+   ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &handle);
+   assert(!ret);
+
+   close(handle.fd);
 }
 
-/* vkCmdSetEvent() takes effect when the GPU has completed the work recorded
- * before it (atom), not at submit time: vkGetEventStatus() polls the atom.
- * atom == 0 means that work already completed. */
 static void
-panvk_apply_event_ops(struct panvk_batch *batch, uint64_t atom)
+panvk_add_wait_event_syncobjs(struct panvk_batch *batch, uint32_t *in_fences,
+                              unsigned *nr_in_fences)
 {
    util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
       switch (op->type) {
       case PANVK_EVENT_OP_SET:
-         if (op->event->signaled)
-            break;
-         if (atom)
-            op->event->signal_atom = atom;
-         else
-            op->event->signaled = true;
+         /* Nothing to do yet */
          break;
       case PANVK_EVENT_OP_RESET:
-         op->event->signaled = false;
-         op->event->signal_atom = 0;
+         /* Nothing to do yet */
          break;
       case PANVK_EVENT_OP_WAIT:
-         /* Handled before submission in panvk_wait_event_ops(). */
+         /* kbase: the set happened in an earlier, already finished batch
+          * or on the host before submission (required by the spec). */
+         if (!op->event->kbase)
+            in_fences[(*nr_in_fences)++] = op->event->syncobj;
          break;
       default:
          UNREACHABLE("bad panvk_cmd_event_op type\n");
@@ -351,56 +1872,48 @@ panvk_apply_event_ops(struct panvk_batch *batch, uint64_t atom)
    }
 }
 
-/* wait_func passed to panvk_kbase_sync_set_pending(): blocks on whichever
- * kbase atom numbers are non-zero in targets[]. */
-static VkResult
-panvk_jm_kbase_wait_atoms(void *data, const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
-                          uint64_t abs_timeout_ns)
+static void
+panvk_signal_event_syncobjs(struct panvk_gpu_queue *queue,
+                            struct panvk_batch *batch)
 {
-   struct pan_kmod_dev *kmod_dev = data;
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
-   /* vk_sync deadlines are CLOCK_MONOTONIC (os_time). MONOTONIC_RAW drifts
-    * from it with uptime, which turned timeouts into DEVICE_LOST. This was
-    * fixed on v9 first; jm-v7 093 uses CLOCK_MONOTONIC on v6/v7 as well.
-    * PANVK_V7_RAW_CLOCK=1 restores MONOTONIC_RAW there (A/B only).
-    */
-#if PAN_ARCH == 9
-   const clockid_t clk = CLOCK_MONOTONIC;
-#else
-   static int raw_clock = -1;
-   if (raw_clock < 0) {
-      const char *e = getenv("PANVK_V7_RAW_CLOCK");
-      raw_clock = e && e[0] == '1';
-   }
-   const clockid_t clk = raw_clock ? CLOCK_MONOTONIC_RAW : CLOCK_MONOTONIC;
-#endif
-
-   for (unsigned i = 0; i < PANVK_KBASE_SYNC_TARGET_COUNT; i++) {
-      if (!targets[i])
-         continue;
-
-      int64_t timeout_ns = -1;
-      if (abs_timeout_ns != UINT64_MAX) {
-         struct timespec now;
-         clock_gettime(clk, &now);
-         int64_t now_ns = (int64_t)now.tv_sec * 1000000000ll + now.tv_nsec;
-         timeout_ns = MAX2((int64_t)abs_timeout_ns - now_ns, 0);
-      }
-
-      if (!P4_WAIT(kmod_dev, targets[i], timeout_ns))
-         {
-         if (abs_timeout_ns != UINT64_MAX) {
-            struct timespec now2;
-            clock_gettime(clk, &now2);
-            int64_t now2_ns = (int64_t)now2.tv_sec * 1000000000ll + now2.tv_nsec;
-            if (now2_ns >= (int64_t)abs_timeout_ns)
-               return VK_TIMEOUT;
+   util_dynarray_foreach(&batch->event_ops, struct panvk_cmd_event_op, op) {
+      switch (op->type) {
+      case PANVK_EVENT_OP_SET: {
+         if (op->event->kbase) {
+            /* The batch has completed (synchronous kbase submit).
+             * PANVK_KBASE_EVENT_NO_SET=1: negative control, drop the set. */
+            if (!pan_env_flag("PANVK_KBASE_EVENT_NO_SET"))
+               p_atomic_set(&op->event->kbase_set, 1);
+            break;
          }
-         return VK_ERROR_DEVICE_LOST;
+         panvk_queue_transfer_sync(queue, op->event->syncobj);
+         break;
+      }
+      case PANVK_EVENT_OP_RESET: {
+         struct panvk_event *event = op->event;
+         if (event->kbase) {
+            p_atomic_set(&event->kbase_set, 0);
+            break;
+         }
+
+         struct drm_syncobj_array objs = {
+            .handles = (uint64_t)(uintptr_t)&event->syncobj,
+            .count_handles = 1};
+
+         ASSERTED int ret = pan_kmod_ioctl(dev->drm_fd,
+                                  DRM_IOCTL_SYNCOBJ_RESET, &objs);
+         assert(!ret);
+         break;
+      }
+      case PANVK_EVENT_OP_WAIT:
+         /* Nothing left to do */
+         break;
+      default:
+         UNREACHABLE("bad panvk_cmd_event_op type\n");
       }
    }
-
-   return VK_SUCCESS;
 }
 
 VkResult
@@ -408,159 +1921,317 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 {
    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   (void)0;
+   struct panvk_kbase_jm *k = queue->kjm;
+   /* One chain per submit; the per-chain path (8.9's control, trace, dump)
+    * waits for every chain, so it keeps the 8.14 waits and signals too. */
+   struct panvk_kbase_chain *chain = k->chain_enabled ? &k->chain : NULL;
+   const bool wait_submit = k->wait_submit || !chain;
+   VkResult result;
+   const uint64_t prof_t0 = dev->frame_prof.enabled ? os_time_get_nano() : 0;
 
-   uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
-   unsigned ntargets = 0;
+   panvk_mem_prof_tick(dev);
+
+   if (pan_kmod_flush_bo_map_syncs(dev->kmod.dev))
+      return vk_device_set_lost(&dev->vk, "cache synchronization before submit failed");
 
 #if PAN_ARCH == 9
-   BITSET_ZERO(queue->submit_atoms);
-#endif
-   /* The list is empty unless imports were listed (v9 by default, v6/v7
-    * with PANVK_KBASE_IMPORT_SYNC=1, jm-v7 094): then only a lock. */
-   if (submit->command_buffer_count)
-      kbase_kmod_jm_clean_imports(dev->kmod.dev);
-
-   if (submit->wait_count) {
-      (void)0;
-
-      VkResult result = VK_SUCCESS;
-      uint64_t in_atoms[8];
-      unsigned n_in = 0;
-      for (uint32_t w = 0; w < submit->wait_count && result == VK_SUCCESS; w++) {
-         uint64_t wt[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
-         int k = panvk_kbase_sync_gpu_wait_targets(submit->waits[w].sync, wt);
-         if (k == 1)
-            continue;
-         if (k == 2) {
-            for (unsigned t = 0; t < PANVK_KBASE_SYNC_TARGET_COUNT; t++) {
-               if (!wt[t])
-                  continue;
-               if (n_in < ARRAY_SIZE(in_atoms))
-                  in_atoms[n_in++] = wt[t];
-               else
-                  kbase_kmod_wait_atom(dev->kmod.dev, wt[t], -1);
-            }
-            continue;
-         }
-         /* wait-before-signal or foreign sync: fall back to a CPU wait */
-         result = vk_sync_wait(&dev->vk, submit->waits[w].sync,
-                               submit->waits[w].wait_value,
-                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-      }
-      /* One atom goes to the GPU as a pre-dependency, extra ones are
-       * waited on the CPU (rare). */
-      for (unsigned a = 1; a < n_in; a++)
-         kbase_kmod_wait_atom(dev->kmod.dev, in_atoms[a], -1);
-      queue->in_dep = n_in ? in_atoms[0] : 0;
-
-      (void)0;
-
+   if (k->overlap_enabled) {
+      result = panvk_kbase_prepare_overlap(k, submit);
       if (result != VK_SUCCESS)
          return result;
    }
+#endif
+
+   unsigned nr_semaphores = submit->wait_count + 1;
+   uint32_t semaphores[nr_semaphores];
+
+   /* Waits. Work submitted earlier on this queue needs nothing: kbase runs
+    * every submission after the previous one. Imported sync_files are merged
+    * into one FENCE_WAIT atom, so the GPU waits for them. Anything else (and
+    * everything under PANVK_KBASE_WAIT_SUBMIT) is waited for on the CPU
+    * before submitting, as before 8.15. */
+   int wait_fd = -1;
+   semaphores[0] = 0;
+   for (unsigned i = 0; i < submit->wait_count; i++) {
+      struct vk_sync *sync = submit->waits[i].sync;
+      uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT];
+      void *data = NULL;
+      int fd = -1;
+      enum panvk_kbase_sync_payload payload =
+         wait_submit ? PANVK_KBASE_SYNC_PAYLOAD_OTHER
+                     : panvk_kbase_sync_get_payload(sync, &data, targets, &fd);
+
+      semaphores[i + 1] = 0;
+      if (payload == PANVK_KBASE_SYNC_PAYLOAD_NONE) {
+         k->stats.wait_none++;
+         continue;
+      }
+      if (payload == PANVK_KBASE_SYNC_PAYLOAD_GPU && data == k) {
+         k->stats.wait_own++;
+         continue;
+      }
+      if (payload == PANVK_KBASE_SYNC_PAYLOAD_FILE) {
+         int ret = k->cpu_fence_wait ? -1
+                                     : sync_accumulate("panvk", &wait_fd, fd);
+         close(fd);
+         if (!ret) {
+            k->stats.wait_file++;
+            continue;
+         }
+      }
+      k->stats.wait_cpu++;
+
+      VkResult wr = vk_sync_wait(&dev->vk, sync, submit->waits[i].wait_value,
+                                 VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (wr != VK_SUCCESS) {
+         if (wait_fd >= 0)
+            close(wait_fd);
+         return wr;
+      }
+   }
+   if (chain)
+      chain->wait_fd = wait_fd;
+   else
+      assert(wait_fd < 0);
 
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
-
-#if PAN_ARCH <= 9
-      /* A conditional rendering predicate job rewrites job headers of the
-       * later batches of its draw (cmd_cond_render_end()). Reset (CPU write
-       * plus cache flush) every batch before any of them runs, so that no
-       * flush lands after a predicate job wrote a header.
-       *
-       * Every reset write is in the descriptor pool, which the old code
-       * cleaned whole once per batch (256 times per PanProbe tess_perf frame
-       * on v6/v7). DC CVAC only writes back dirty lines, so one clean after
-       * the last reset, still before the first submit, leaves memory in the
-       * same state. PANVK_JM_RESET_FLUSH=batch (or 0) = once per batch.
-       */
-      const bool flush_once = dev->jm_opt.reset_flush_once;
-      bool reset_any = false;
-      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
-         if (batch->issued) {
-            panvk_reset_issued_batch(cmdbuf, batch, !flush_once);
-            reset_any = true;
-         }
-      }
-      if (reset_any && flush_once)
-         panvk_pool_flush_maps(&cmdbuf->desc_pool);
-#endif
+      unsigned batch_idx = 0;
 
       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
-         /* jm-v7 113: kbase JM atoms carry no BO list (residency is the
-          * kbase context's), and kbase_kmod only copied it into an unused
-          * slot field, so the per-batch gathering of every pool BO and its
-          * O(n^2) dedup were dead work.
-          */
-         struct pan_kmod_bo **bos = NULL;
-         unsigned nr_bos = 0;
+         /* FIXME: should be done at the batch level */
+         unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
+                           panvk_pool_num_bos(&cmdbuf->varying_pool) +
+                           panvk_pool_num_bos(&cmdbuf->tls_pool) +
+                           batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
+                           (batch->blit.dst ? 1 : 0) +
+                           (batch->vtc_jc.first_tiler ? 1 : 0) + 1;
+         unsigned bo_idx = 0;
+         uint32_t bos[nr_bos];
 
-         panvk_wait_event_ops(batch);
+         panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
+         bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
 
-         uint64_t frag_atom = 0;
-         uint64_t last_atom =
-            panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
-                                     &frag_atom);
+         panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
+         bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
 
-         if (last_atom) {
-            queue->last_submitted_atom = last_atom;
-            if (ntargets < PANVK_KBASE_SYNC_TARGET_COUNT) {
-               targets[ntargets++] = last_atom;
-            } else {
-               /* targets[] is full (more than PANVK_KBASE_SYNC_TARGET_COUNT
-                * batches in this submit) -- instead of silently dropping
-                * this atom (the old bug: a dropped frag_atom means nobody
-                * ever waits for that fragment job), wait for it
-                * synchronously right here, same trick already used for
-                * vtc_atom above. */
-               /* v50c: atoms are fully ordered on this queue, the newest one covers
-                * all earlier ones -- no CPU wait on the submit path. */
-               kbase_kmod_atom_release(dev->kmod.dev, targets[PANVK_KBASE_SYNC_TARGET_COUNT - 1]);
-               targets[PANVK_KBASE_SYNC_TARGET_COUNT - 1] = last_atom;
+         panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
+         bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
+
+         for (unsigned i = 0; i < batch->fb.bo_count; i++)
+            bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);
+
+         if (batch->blit.src)
+            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.src);
+
+         if (batch->blit.dst)
+            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
+
+         if (batch->vtc_jc.first_tiler)
+            bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
+
+         bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
+         assert(bo_idx == nr_bos);
+
+         /* Merge identical BO entries. */
+         for (unsigned x = 0; x < nr_bos; x++) {
+            for (unsigned y = x + 1; y < nr_bos;) {
+               if (bos[x] == bos[y])
+                  bos[y] = bos[--nr_bos];
+               else
+                  y++;
             }
          }
 
-         panvk_apply_event_ops(batch, last_atom ? last_atom
-                                                : queue->last_submitted_atom);
+         unsigned nr_in_fences = 0;
+         unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
+            &batch->event_ops, struct panvk_cmd_event_op);
+         uint32_t in_fences[nr_semaphores + max_wait_event_syncobjs];
+         memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
+         nr_in_fences += nr_semaphores;
+
+         panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
+
+         /* Event ops are applied on the CPU around a batch that has finished:
+          * submit what precedes it, then the batch alone, and wait for it
+          * before its sets/resets are applied. */
+         const bool has_event_ops = max_wait_event_syncobjs > 0;
+         if (chain && has_event_ops &&
+             (result = panvk_kbase_flush(k, chain, false, NULL)))
+            goto err_submit;
+
+         result = panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
+                                           in_fences, nr_in_fences, chain,
+                                           batch_idx++);
+         if (result != VK_SUCCESS)
+            goto err_submit;
+
+         if (chain && has_event_ops &&
+             (result = panvk_kbase_flush(k, chain, true, NULL)))
+            goto err_submit;
+
+         panvk_signal_event_syncobjs(queue, batch);
       }
    }
 
-
-   if (queue->in_dep) {
-      if (ntargets < PANVK_KBASE_SYNC_TARGET_COUNT)
-         targets[ntargets++] = queue->in_dep;
-      else
-         kbase_kmod_wait_atom(dev->kmod.dev, queue->in_dep, -1);
-      queue->in_dep = 0;
-   }
-   if (ntargets == 0 && queue->last_submitted_atom)
-      targets[ntargets++] = queue->last_submitted_atom;
-
-   panvk_kbase_sync_set_pending(queue->sync, dev->kmod.dev,
-                                panvk_jm_kbase_wait_atoms, targets, NULL);
-
-   for (unsigned i = 0; i < submit->signal_count; i++) {
-      panvk_kbase_sync_set_pending(submit->signals[i].sync, dev->kmod.dev,
-                                   panvk_jm_kbase_wait_atoms, targets, NULL);
+   /* The rest of the chain (or, with no command buffers, only the waits). */
+   uint64_t seqno = 0;
+   if (chain) {
+      result = panvk_kbase_flush(k, chain, wait_submit, &seqno);
+      if (result != VK_SUCCESS)
+         goto err_submit;
+   } else {
+      mtx_lock(&k->mtx);
+      seqno = k->last_seqno;
+      mtx_unlock(&k->mtx);
    }
 
-   /* PANVK_GPU_STATS: JM chains have no cheap GPU timestamps (they need
-    * PERMON and write jobs), so the busy time is the CPU-observed time with
-    * atoms in flight. It is reported as consecutive intervals on a busy-time
-    * axis shared by the device's queues, so their union is that time. */
-   if (panvk_gpu_stats_path()) {
-      const struct panvk_physical_device *pdev =
-         to_panvk_physical_device(dev->vk.physical);
-      const uint64_t busy = kbase_kmod_jm_busy_ns(dev->kmod.dev);
-      panvk_gpu_stats_busy(1000000000ull,
-                           p_atomic_read_relaxed(&pdev->memory.heap_used),
-                           queue->stats_busy_ns, busy);
-      queue->stats_busy_ns = busy;
+   /* Signal fences and semaphores. Until 8.15 all work had finished here and
+    * the signal was raised on the CPU (the fork's first version transferred a
+    * DRM syncobj, which fails on a kbase fd: PANVK_KBASE_NO_SIGNAL=1 keeps
+    * that broken behaviour as a negative control). Now a signalled sync is
+    * pending on the submission's seqno: CPU waits block on completion, and
+    * a SYNC_FD export becomes a FENCE_TRIGGER atom. */
+   if (!k->no_signal) {
+      const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT] = {seqno};
+
+      for (unsigned i = 0; i < submit->signal_count; i++) {
+         if (wait_submit || !seqno) {
+            VkResult sr = vk_sync_signal(&dev->vk, submit->signals[i].sync,
+                                         submit->signals[i].signal_value);
+            if (sr != VK_SUCCESS)
+               return sr;
+         } else {
+            panvk_kbase_sync_set_pending(submit->signals[i].sync, k,
+                                         panvk_kbase_sync_wait_cb,
+                                         panvk_kbase_sync_export_cb, targets);
+         }
+      }
    }
 
+   if (prof_t0) {
+      const uint64_t t1 = os_time_get_nano();
+      p_atomic_add(&dev->frame_prof.submit_ns, t1 - prof_t0);
+      p_atomic_inc(&dev->frame_prof.submits);
+      panvk_frame_prof_tick(dev, t1);
+   }
    return VK_SUCCESS;
+
+err_submit:
+   if (chain) {
+      if (chain->wait_fd >= 0)
+         close(chain->wait_fd);
+      chain->wait_fd = -1;
+      chain->nr_jobs = 0;
+      chain->nr_batches = 0;
+   }
+   mtx_lock(&k->mtx);
+   k->lost = true;
+   u_cnd_monotonic_broadcast(&k->cnd);
+   mtx_unlock(&k->mtx);
+   return vk_device_set_lost(&dev->vk, "kbase submission failed: %d", result);
+}
+
+static void
+panvk_kbase_log_stats(struct panvk_kbase_jm *k)
+{
+   if (!k->trace)
+      return;
+   mtx_lock(&k->mtx);
+   mesa_logi("panvk: kbase submissions %" PRIu64 "; waits: none %" PRIu64
+             " own %" PRIu64 " sync_file %" PRIu64 " cpu %" PRIu64
+             "; FENCE_WAIT atoms %" PRIu64 "; exports: new %" PRIu64
+             " dup %" PRIu64 " done %" PRIu64 " cpu %" PRIu64,
+             k->last_seqno, k->stats.wait_none, k->stats.wait_own,
+             k->stats.wait_file, k->stats.wait_cpu, k->stats.fence_wait_atoms,
+             k->stats.export_new, k->stats.export_dup, k->stats.export_done,
+             k->stats.export_cpu);
+   mtx_unlock(&k->mtx);
+}
+
+static VkResult
+panvk_kbase_jm_create(struct panvk_device *device, struct panvk_kbase_jm **out)
+{
+   struct panvk_kbase_jm *k =
+      vk_zalloc(&device->vk.alloc, sizeof(*k), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!k)
+      return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   k->fd = device->drm_fd;
+   k->chain.wait_fd = -1;
+   /* Atom number 0 means "no dependency": never hand it out. */
+   k->atom_use[0] = PANVK_KBASE_ATOM_SUB;
+   k->nr_free = 255;
+   k->cursor = 1;
+   k->wait_submit = pan_env_flag("PANVK_KBASE_WAIT_SUBMIT") != NULL;
+   k->cpu_fence_wait = pan_env_flag("PANVK_KBASE_CPU_FENCE_WAIT") != NULL;
+   k->cpu_fence_export = pan_env_flag("PANVK_KBASE_CPU_FENCE_EXPORT") != NULL;
+   k->trace = pan_env_flag("PANVK_KBASE_FENCE_TRACE") != NULL;
+   k->ctrl_no_fence_wait_dep =
+      pan_env_flag("PANVK_KBASE_CTRL_NO_FENCE_WAIT_DEP") != NULL;
+   k->ctrl_export_early = pan_env_flag("PANVK_KBASE_CTRL_EXPORT_EARLY") != NULL;
+   k->dev = device;
+   k->chain_enabled = panvk_kbase_chain_enabled();
+#if PAN_ARCH == 9
+   k->overlap_enabled = k->chain_enabled &&
+      debug_get_bool_option("PANVK_JM_OVERLAP", false);
+#endif
+   k->no_signal = pan_env_flag("PANVK_KBASE_NO_SIGNAL") != NULL;
+   k->t0_ns = os_time_get_nano();
+   k->fault_report = pan_env_flag("PANVK_FAULT_REPORT") != NULL;
+   k->audit_all = pan_env_flag("PANVK_FAULT_AUDIT_ALL") != NULL;
+
+   if (mtx_init(&k->mtx, mtx_plain) != thrd_success)
+      goto err_free;
+   if (u_cnd_monotonic_init(&k->cnd) != thrd_success)
+      goto err_mtx;
+
+   *out = k;
+   return VK_SUCCESS;
+
+err_mtx:
+   mtx_destroy(&k->mtx);
+err_free:
+   vk_free(&device->vk.alloc, k);
+   return panvk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+}
+
+static void
+panvk_kbase_jm_destroy(struct panvk_device *device, struct panvk_kbase_jm *k)
+{
+   if (!k)
+      return;
+
+   /* The app must have waited, but never free what the GPU may still use;
+    * a hung GPU gets a bounded wait (kbase stops hung jobs by itself). */
+   uint64_t seqno;
+   mtx_lock(&k->mtx);
+   seqno = k->last_seqno;
+   mtx_unlock(&k->mtx);
+   if (panvk_kbase_wait_seqno(k, seqno, os_time_get_absolute_timeout(
+                                           10ull * 1000 * 1000 * 1000)))
+      mesa_loge("panvk: kbase queue not idle at destroy");
+
+   panvk_kbase_log_stats(k);
+
+   for (unsigned i = 0; i < k->count; i++) {
+      struct panvk_kbase_sub *sub =
+         &k->subs[(k->head + i) % PANVK_KBASE_MAX_SUBS];
+      if (sub->fence_fd >= 0)
+         close(sub->fence_fd);
+   }
+   if (k->chain.wait_fd >= 0)
+      close(k->chain.wait_fd);
+   for (unsigned i = 0; i < 2; i++) {
+      panvk_priv_bo_unref(k->overlap_banks[i].heap);
+      panvk_priv_bo_unref(k->overlap_banks[i].tls);
+      panvk_priv_bo_unref(k->overlap_banks[i].wls);
+   }
+   u_cnd_monotonic_destroy(&k->cnd);
+   mtx_destroy(&k->mtx);
+   vk_free(&device->vk.alloc, k);
 }
 
 VkResult
@@ -569,11 +2240,9 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
                                  uint32_t queue_idx,
                                  struct vk_queue **out_queue)
 {
-   struct panvk_physical_device *phys_dev =
-      to_panvk_physical_device(device->vk.physical);
    ASSERTED const VkDeviceQueueGlobalPriorityCreateInfoKHR *priority_info =
       vk_find_struct_const(create_info->pNext,
-                          DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
+                           DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR);
    ASSERTED const VkQueueGlobalPriorityKHR priority =
       priority_info ? priority_info->globalPriority
                     : VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
@@ -591,15 +2260,15 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
    if (result != VK_SUCCESS)
       goto err_free_queue;
 
-   /* Start signaled: with nothing submitted yet, the queue is trivially idle. */
-   result = vk_sync_create(&device->vk, &phys_dev->drm_syncobj_type, 0, 1,
-                           &queue->sync);
+   queue->sync = 0;
+
+   /* Atom numbers belong to the kbase context (one per VkDevice), and v9
+    * exposes a single queue: the state lives with it. */
+   result = panvk_kbase_jm_create(device, &queue->kjm);
    if (result != VK_SUCCESS)
       goto err_finish_queue;
 
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
-   if (panvk_gpu_stats_path())
-      kbase_kmod_jm_busy_track(device->kmod.dev);
    *out_queue = &queue->vk;
    return VK_SUCCESS;
 
@@ -616,17 +2285,9 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
 
-#if PAN_ARCH == 9
-   /* Device teardown frees the tiler heap and pools next: give jobs still in
-    * flight (app skipped vkDeviceWaitIdle, or exits mid-frame) up to 2 s
-    * instead of unmapping memory under them (bmdhacks/malisx2, MIT). */
-   if (vk_sync_wait(&dev->vk, queue->sync, 0, VK_SYNC_WAIT_COMPLETE,
-                    os_time_get_absolute_timeout(2000000000ll)) == VK_TIMEOUT)
-      mesa_logw("panvk: JM queue destroyed with jobs still running");
-#endif
-
    vk_queue_finish(&queue->vk);
-   vk_sync_destroy(&dev->vk, queue->sync);
+   panvk_kbase_jm_destroy(dev, queue->kjm);
+   /* PATCH: no drm_syncobj to destroy */
    vk_free(&dev->vk.alloc, queue);
 }
 
@@ -641,6 +2302,7 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
 {
    VK_FROM_HANDLE(panvk_gpu_queue, queue, _queue);
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   struct panvk_kbase_jm *k = queue->kjm;
 
    /* we need to use vk_common_QueueWaitIdle if we ever go threaded */
    assert(queue->vk.submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED);
@@ -651,10 +2313,16 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
       return VK_ERROR_DEVICE_LOST;
    }
 
-   VkResult result = vk_sync_wait(&dev->vk, queue->sync, 0,
-                                  VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+   /* Submits no longer wait for their work (8.15): wait for the newest. */
+   uint64_t seqno;
+   mtx_lock(&k->mtx);
+   seqno = k->last_seqno;
+   mtx_unlock(&k->mtx);
+   VkResult result = panvk_kbase_wait_seqno(k, seqno, OS_TIMEOUT_INFINITE);
    if (result != VK_SUCCESS)
-      return VK_ERROR_DEVICE_LOST;
+      return vk_device_set_lost(&dev->vk, "kbase queue wait failed: %d",
+                                result);
+   panvk_kbase_log_stats(k);
 
    return VK_SUCCESS;
 }

@@ -1,21 +1,34 @@
 # Third-party notices
 
-The current build uses
-[JimVulkan/mali-panvk](https://github.com/JimVulkan/mali-panvk), pinned to
-commit `fb3b49d016544c19d83e558462f2d29470e77c28`
-(`26.3.0-devel`). The local G57 v9 job-manager port in
-`patches/jimvulkan-g57-v9.patch` adapts Mesa-derived code informed by the
-[ut-slayer Mesa G57 port report](https://github.com/ut-slayer/mesa-panvk-g57),
-which is based on Mesa 26.3.0-rc3 and describes Linux `panfrost` testing.
-Those Linux test results do not validate this Android kbase build.
+The build fetches official
+[Mesa](https://gitlab.freedesktop.org/mesa/mesa) commit
+`feeadb5f55f4ba14a5c5ddc84ba20177e419cffb` (`26.3.0-devel`) and applies the
+ordered patch series in `patches/fourfectvk-test9/series`. The patch files are
+from [Noysz/panvk-g99-jm](https://github.com/Noysz/panvk-g99-jm), public Test9
+source commit `7f28e47db6e50215fbe2935cecaf048f23d6dbfb`. The upstream project
+reports Test9 CTS and device results; those results do not validate this
+repository's migrated source, NDK build or package.
 
-The build does not use a universal kbase patch profile. It targets G57 v9 JM;
-the Bifrost and CSF paths in the source are not claimed as newly validated.
+The G57 JM core-requirement fix in
+[mexicanbr0auth/mesa-panvk-g57](https://github.com/mexicanbr0auth/mesa-panvk-g57),
+commit `669c3a0d24a4e6266b80f853356f4ed79a5e329c`, is already represented in
+the selected stack's `0x16` JM VTC requirement. No additional code from that
+repository was merged; its status notes still report black WSI output from a
+failed sampled texture read.
+
+[FristOneRR-Admin/FristOneRR-Panvk-Source](https://github.com/FristOneRR-Admin/FristOneRR-Panvk-Source)
+targets kbase CSF GPUs such as Mali-G710 and G925, not the requested G57 JM
+profile, so its implementation was not merged.
+
+This build targets G57 v9 JM only. It does not claim support for other GPU
+families, and the migrated source has not been built or tested on this
+repository's target device.
 
 Mesa files and Mesa-derived patches retain their per-file license and copyright
 notices; this project does not relicense upstream code. Consult `docs/license.rst`,
-the SPDX headers, and Mesa's `licenses/` directory. Project-specific build,
-packaging and documentation changes are MIT licensed (`LICENSE`).
+the SPDX headers, and the pinned Mesa checkout's `licenses/` directory.
+Project-specific build, packaging and documentation changes are MIT licensed
+(`LICENSE`).
 
 The following non-MIT licenses are relevant to the Android build:
 
@@ -27,10 +40,7 @@ The following non-MIT licenses are relevant to the Android build:
 - libdrm and Expat: MIT. zlib: Zlib license. These are fetched by Meson at
   configure time; the build links libdrm and zlib into the driver.
 
-The current G57 `.adpkg.zip` contains `meta.json`,
-`libvulkan_panfrost.so`, and `LICENSES.txt`. It is experimental and has not
-been tested on a physical Mali-G57 Android device. This repository retains
-Mesa's `licenses/` texts, the project's `LICENSES/` texts, and this notice.
-Other community repositories are research references; their source and
-binaries are not included unless explicitly identified above or in the
-relevant source-file notices.
+Generated G57 `.adpkg.zip` packages contain `meta.json`,
+`libvulkan_panfrost.so`, and `LICENSES.txt`. Packages are experimental and
+must not be treated as system-driver replacements. The packaging script
+includes license texts from the pinned Mesa source checkout and this project.

@@ -1,12 +1,17 @@
-# PanVK Android port for Mali-G57
+# PanVK Android build for Mali-G57
 
 This is an experimental Android kbase build targeting Mali-G57 (Valhall v9,
-job manager). It has been compiled and packaged for Android API 29, but has not
-been run on physical hardware. The package is for cautious testing only.
+job manager). The source has been migrated to upstream Mesa with the published
+FourFectVK Test9 patch stack. This repository's migrated source has not yet
+been rebuilt or run on physical hardware.
 
-The JimVulkan/Mesa source retains its Bifrost and CSF code, but this project
-only ports the v9 JM path. The other GPU architectures and the requested Vulkan
-bug fixes are not claimed as supported or device-tested.
+The selected Mesa base is `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
+(`26.3.0-devel`). The patch stack is pinned to Noysz
+`panvk-g99-jm` Test9 source commit
+`7f28e47db6e50215fbe2935cecaf048f23d6dbfb` and is listed in
+[`patches/fourfectvk-test9/series`](patches/fourfectvk-test9/series).
+Test9 is the upstream snapshot's name; it was not a previous build in this
+repository.
 
 ## Building
 
@@ -19,7 +24,7 @@ The build requires Linux or WSL, network access, and:
 | Ninja | Recent version |
 | Python 3 | With `mako`, `packaging`, and `pyyaml` |
 | `glslangValidator` | 12.2 or newer |
-| LLVM, clang, libclc, SPIR-V LLVM translator | Matching major versions; LLVM 18.1.3 was used for the validated build |
+| LLVM, clang, libclc, SPIR-V LLVM translator | Matching major versions; LLVM 18.1.3 was used for the previous source, not validated against this migration |
 
 On Ubuntu, the corresponding package names include:
 
@@ -36,20 +41,28 @@ Then run:
 ```
 
 The NDK path may instead be set in `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`.
-The script pins JimVulkan/Mesa commit
-`fb3b49d016544c19d83e558462f2d29470e77c28`, applies
-[`patches/jimvulkan-g57-v9.patch`](patches/jimvulkan-g57-v9.patch), and builds
+The script fetches the pinned official Mesa commit, applies the ordered local
+patch series and Android logging support, then builds
 `libvulkan_panfrost.so`. Host and Android build files and the source checkout
-are cached in `build-jimvulkan-g57/` by default; `BUILD_DIR` changes that
-location, and `MESA_DIR` can select an existing checkout.
+are cached in `build-panvk-g57-test9/` by default; `BUILD_DIR` changes that
+location. `MESA_DIR` may point to a clean checkout of the exact pinned Mesa
+commit or one previously prepared and verified by this script. It rejects
+other origins, revisions, and unrecognized local source changes.
+The checked-in Mesa tree mirrors the same pinned source and patch stack; the
+build script uses a separate Git checkout to verify its upstream origin and
+revision before building. Meson dependency archives are cached under
+`$XDG_CACHE_HOME/meson-packagecache` (or `$HOME/.cache/meson-packagecache`).
 
 The shared library is written to
-`build-jimvulkan-g57/build-android/src/panfrost/vulkan/libvulkan_panfrost.so`.
-The `.adpkg.zip` is written to
-`dist/mali-panvk-g57-jm-26.3.0-devel.adpkg.zip`. Use it only with a custom
-driver loader; it is not a system-driver replacement. Android emulators may not
+`build-panvk-g57-test9/build-android/src/panfrost/vulkan/libvulkan_panfrost.so`.
+The `.adpkg.zip` is written to `dist/`. Use it only with a custom driver
+loader; it is not a system-driver replacement. Android emulators may not
 provide Mali-G57 hardware or the kbase interface. Driver loading, game launch,
-rendering, and stability remain untested.
+rendering and stability remain untested for this repository's migrated build.
+
+The source patch stack's upstream project reports its own Test9 validation.
+That is reference evidence only; it is not evidence that this NDK cross-build
+or a package produced here is equivalent.
 
 ## Android logs
 
@@ -60,9 +73,9 @@ reporter (`panvk_memtrack_<app>_<time>.txt`) is not part of this build.
 
 ## Licensing
 
-Project-specific changes are MIT licensed in [`LICENSE`](LICENSE). JimVulkan,
-Mesa, and Mesa-derived files retain their per-file notices. Android stub
-headers are Apache-2.0; the kbase userspace interface retains its
+Project-specific changes are MIT licensed in [`LICENSE`](LICENSE). Mesa and
+Mesa-derived files retain their per-file notices. Android stub headers are
+Apache-2.0; the kbase userspace interface retains its
 GPL-2.0-with-Linux-syscall-note notice. See
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), Mesa's `licenses/`, and
 `LICENSES/`.

@@ -23,11 +23,7 @@
 
 #include "wsi_common_private.h"
 #include "wsi_common_entrypoints.h"
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
-#include <android/native_window.h>
-#endif
 #include "util/u_debug.h"
-#include "util/log.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -93,8 +89,12 @@ wsi_device_init(struct wsi_device *wsi,
    wsi->sw = device_options->sw_device || (WSI_DEBUG & WSI_DEBUG_SW);
    wsi->wants_linear = (WSI_DEBUG & WSI_DEBUG_LINEAR) != 0;
    wsi->x11.extra_xwayland_image = device_options->extra_xwayland_image;
+   wsi->x11.use_raw_fd_modifier =
+      device_options->x11_use_raw_fd_modifier;
    wsi->wayland.disable_timestamps = (WSI_DEBUG & WSI_DEBUG_NOWLTS) != 0;
    wsi->emulate_24as32 = device_options->emulate_24as32;
+   wsi->wait_present_before_queue =
+      device_options->wait_present_before_queue;
 #define WSI_GET_CB(func) \
    PFN_vk##func func = (PFN_vk##func)proc_addr(pdevice, "vk" #func)
    WSI_GET_CB(GetPhysicalDeviceExternalSemaphoreProperties);
@@ -239,7 +239,6 @@ wsi_device_init(struct wsi_device *wsi,
    WSI_GET_CB(WaitForFences);
    WSI_GET_CB(MapMemory);
    WSI_GET_CB(UnmapMemory);
-   WSI_GET_CB(InvalidateMappedMemoryRanges);
    if (wsi->has_present_wait)
       WSI_GET_CB(WaitSemaphores);
 #undef WSI_GET_CB
@@ -386,13 +385,6 @@ wsi_DestroySurfaceKHR(VkInstance _instance,
    if (surface->platform == VK_ICD_WSI_PLATFORM_WIN32) {
       wsi_win32_surface_destroy(surface, _instance, pAllocator);
       return;
-   }
-#endif
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
-   if (surface->platform == VK_ICD_WSI_PLATFORM_ANDROID) {
-      VkIcdSurfaceAndroid *android_surface = (VkIcdSurfaceAndroid *)surface;
-      if (android_surface->window)
-         ANativeWindow_release(android_surface->window);
    }
 #endif
 
@@ -1393,8 +1385,13 @@ wsi_GetPastPresentationTimingGOOGLE(VkDevice _device,
 
    for (uint32_t i = 0; i < swapchain->present_timing.timings_count; i++) {
       struct wsi_presentation_timing *in_timing = &swapchain->present_timing.timings[i];
+      VkPastPresentationTimingGOOGLE *timing = NULL;
 
-      if (!swapchain->present_timing.timings[i].complete || stop_timing_removal) {
+      /* As in wsi_GetPastPresentationTimingEXT, a record that does not fit stays queued. */
+      if (in_timing->complete && !stop_timing_removal)
+         timing = vk_outarray_next_typed(VkPastPresentationTimingGOOGLE, &timings);
+
+      if (!timing) {
          /* Keep output ordered to be compliant without having to re-sort every time.
           * Queue depth for timestamps is expected to be small. */
          swapchain->present_timing.timings[new_timings_count++] = swapchain->present_timing.timings[i];
@@ -1412,13 +1409,11 @@ wsi_GetPastPresentationTimingGOOGLE(VkDevice _device,
          swapchain->present_timing.minimum_complete_time = in_timing->complete_time;
       }
 
-      vk_outarray_append_typed(VkPastPresentationTimingGOOGLE, &timings, timing) {
-         timing->presentID = in_timing->present_id;
-         timing->desiredPresentTime = in_timing->target_time;
-         timing->actualPresentTime = in_timing->complete_time;
-         timing->earliestPresentTime = in_timing->earliest_present_time;
-         timing->presentMargin = in_timing->present_margin;
-      }
+      timing->presentID = in_timing->present_id;
+      timing->desiredPresentTime = in_timing->target_time;
+      timing->actualPresentTime = in_timing->complete_time;
+      timing->earliestPresentTime = in_timing->earliest_present_time;
+      timing->presentMargin = in_timing->present_margin;
    }
 
    swapchain->present_timing.timings_count = new_timings_count;
@@ -1470,30 +1465,9 @@ wsi_CreateSwapchainKHR(VkDevice _device,
     * bool deferred_allocation = pCreateInfo->flags & VK_SWAPCHAIN_CREATE_DEFERRED_MEMORY_ALLOCATION_BIT_EXT;
     */
 
-   /* MESA_VK_WSI_CREATE_LOG=1 (diagnostics): the create info and its pNext
-    * chain, before and after the platform's create_swapchain. */
-   const bool create_log = debug_get_bool_option("MESA_VK_WSI_CREATE_LOG", false);
-   if (create_log) {
-      char chain_str[256] = "";
-      int o = 0;
-      vk_foreach_struct_const(stype, ext, info.pNext) {
-         if (o < (int)sizeof(chain_str))
-            o += snprintf(chain_str + o, sizeof(chain_str) - o, " %d", stype);
-         (void)ext;
-      }
-      mesa_logi("wsi: CreateSwapchain enter platform=%d minImages=%u format=%d "
-                "extent=%ux%u usage=0x%x mode=%d flags=0x%x old=%p pNext:%s",
-                surface->platform, info.minImageCount, info.imageFormat,
-                info.imageExtent.width, info.imageExtent.height,
-                info.imageUsage, info.presentMode, info.flags,
-                (void *)(uintptr_t)info.oldSwapchain, chain_str);
-   }
-
    VkResult result = iface->create_swapchain(surface, _device, wsi_device,
                                              &info, alloc,
                                              &swapchain);
-   if (create_log)
-      mesa_logi("wsi: CreateSwapchain platform create result=%d", result);
    if (result != VK_SUCCESS)
       return result;
 
@@ -2017,8 +1991,14 @@ wsi_GetPastPresentationTimingEXT(
 
    for (uint32_t i = 0; i < swapchain->present_timing.timings_count; i++) {
       struct wsi_presentation_timing *in_timing = &swapchain->present_timing.timings[i];
+      VkPastPresentationTimingEXT *timing = NULL;
 
-      if (!swapchain->present_timing.timings[i].complete || stop_timing_removal) {
+      /* Only a record written out frees its slot. A complete record that does not fit stays
+       * queued for a later call, and the outarray reports VK_INCOMPLETE for it. */
+      if (in_timing->complete && !stop_timing_removal)
+         timing = vk_outarray_next_typed(VkPastPresentationTimingEXT, &timings);
+
+      if (!timing) {
          /* Keep output ordered to be compliant without having to re-sort every time.
           * Queue depth for timestamps is expected to be small. */
          swapchain->present_timing.timings[new_timings_count++] = swapchain->present_timing.timings[i];
@@ -2047,48 +2027,46 @@ wsi_GetPastPresentationTimingEXT(
          swapchain->present_timing.minimum_complete_time = in_timing->complete_time;
       }
 
-      vk_outarray_append_typed(VkPastPresentationTimingEXT, &timings, timing) {
-         timing->targetTime = swapchain->present_timing.timings[i].target_time;
-         timing->presentId = in_timing->present_id;
-         timing->timeDomain = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
-         timing->timeDomainId = 0;
-         timing->reportComplete = in_timing->complete;
+      timing->targetTime = swapchain->present_timing.timings[i].target_time;
+      timing->presentId = in_timing->present_id;
+      timing->timeDomain = VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT;
+      timing->timeDomainId = 0;
+      timing->reportComplete = in_timing->complete;
 
-         /* No INCOMPLETE is reported here. Failures are silent.
-          * However, application already knows upper bound for stage count based on the query,
-          * so this should never fail. */
+      /* No INCOMPLETE is reported here. Failures are silent.
+       * However, application already knows upper bound for stage count based on the query,
+       * so this should never fail. */
 
-         /* CTS expects that presentStageCount is overwritten (from 0 to something), not checked as an upper bound.
-          * VUID 12230 and 12231 require that presentStageCount is conservatively allocated.
-          * However, given the VUs, this is invalid usage. */
-         timing->presentStageCount = UINT32_MAX;
+      /* CTS expects that presentStageCount is overwritten (from 0 to something), not checked as an upper bound.
+       * VUID 12230 and 12231 require that presentStageCount is conservatively allocated.
+       * However, given the VUs, this is invalid usage. */
+      timing->presentStageCount = UINT32_MAX;
 
-         VK_OUTARRAY_MAKE_TYPED(VkPresentStageTimeEXT, stages, timing->pPresentStages, &timing->presentStageCount);
+      VK_OUTARRAY_MAKE_TYPED(VkPresentStageTimeEXT, stages, timing->pPresentStages, &timing->presentStageCount);
 
-         if (in_timing->requested_feedback & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) {
-            vk_outarray_append_typed(VkPresentStageTimeEXT, &stages, stage) {
-               stage->stage = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT;
-               stage->time = in_timing->queue_done_time;
-            }
+      if (in_timing->requested_feedback & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) {
+         vk_outarray_append_typed(VkPresentStageTimeEXT, &stages, stage) {
+            stage->stage = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT;
+            stage->time = in_timing->queue_done_time;
          }
+      }
 
-         /* CTS expects that we are able to return something for all stages, even if they are not supported. */
-         static const VkPresentStageFlagBitsEXT candidate_stages[] = {
-            VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT,
-            VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
-            VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT,
-         };
+      /* CTS expects that we are able to return something for all stages, even if they are not supported. */
+      static const VkPresentStageFlagBitsEXT candidate_stages[] = {
+         VK_PRESENT_STAGE_REQUEST_DEQUEUED_BIT_EXT,
+         VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT,
+         VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT,
+      };
 
-         for (int stage_index = 0; stage_index < ARRAY_SIZE(candidate_stages); stage_index++) {
-            bool requested = (in_timing->requested_feedback & candidate_stages[stage_index]) != 0;
-            bool supported = (swapchain->present_timing.supported_query_stages & candidate_stages[stage_index]) != 0;
+      for (int stage_index = 0; stage_index < ARRAY_SIZE(candidate_stages); stage_index++) {
+         bool requested = (in_timing->requested_feedback & candidate_stages[stage_index]) != 0;
+         bool supported = (swapchain->present_timing.supported_query_stages & candidate_stages[stage_index]) != 0;
 
-            if (requested) {
-               vk_outarray_append_typed(VkPresentStageTimeEXT, &stages, stage) {
-                  stage->stage = candidate_stages[stage_index];
-                  /* It is expected that implementation will only expose one timing value. */
-                  stage->time = supported ? in_timing->complete_time : 0;
-               }
+         if (requested) {
+            vk_outarray_append_typed(VkPresentStageTimeEXT, &stages, stage) {
+               stage->stage = candidate_stages[stage_index];
+               /* It is expected that implementation will only expose one timing value. */
+               stage->time = supported ? in_timing->complete_time : 0;
             }
          }
       }
@@ -2912,9 +2890,13 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw && !swapchain->sw_fence_wait_in_present_thread) {
-         wsi->WaitForFences(vk_device_to_handle(dev),
-                            1, &swapchain->fences[image_index], true, ~0ull);
+      if ((wsi->sw || wsi->wait_present_before_queue) &&
+          !swapchain->present_thread_waits_fence) {
+         results[i] = wsi->WaitForFences(
+            vk_device_to_handle(dev), 1, &swapchain->fences[image_index],
+            true, ~0ull);
+         if (results[i] != VK_SUCCESS)
+            continue;
       }
 
       const VkPresentRegionKHR *region = NULL;
@@ -3115,178 +3097,6 @@ wsi_select_host_memory_type(const struct wsi_device *wsi,
    return wsi_select_memory_type(wsi, req_props, 0 /* deny_props */, type_bits);
 }
 
-/* Memory only this process reads, through wsi_image::cpu_map, after the
- * blit fence (no alloc_shm: no other process maps it). */
-static uint32_t
-wsi_select_cpu_readback_memory_type_mode(const struct wsi_device *wsi,
-                                         uint32_t type_bits, bool cached_mode)
-{
-   if (wsi->sw && cached_mode) {
-      /* The CPU reads every frame back: a cached type that needs an
-       * invalidate beats an uncached coherent one, but a cached coherent
-       * type beats both. */
-      const VkMemoryPropertyFlags cached_coherent =
-         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-      const VkMemoryPropertyFlags cached =
-         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-      u_foreach_bit(t, type_bits) {
-         const VkMemoryPropertyFlags flags =
-            wsi->memory_props.memoryTypes[t].propertyFlags;
-         if ((flags & cached_coherent) == cached_coherent)
-            return t;
-      }
-      u_foreach_bit(t, type_bits) {
-         const VkMemoryPropertyFlags flags =
-            wsi->memory_props.memoryTypes[t].propertyFlags;
-         if ((flags & cached) == cached)
-            return t;
-      }
-   }
-
-   return wsi_select_host_memory_type(wsi, type_bits);
-}
-
-static uint32_t
-wsi_select_cpu_readback_memory_type(const struct wsi_device *wsi,
-                                    uint32_t type_bits)
-{
-   return wsi_select_cpu_readback_memory_type_mode(wsi, type_bits,
-                                                   wsi->sw_cached_noncoherent);
-}
-
-static bool
-wsi_memory_type_is_noncoherent(const struct wsi_device *wsi, uint32_t type)
-{
-   return !(wsi->memory_props.memoryTypes[type].propertyFlags &
-            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-}
-
-static void
-wsi_image_free_blit_cmd_buffers(const struct wsi_swapchain *chain,
-                                VkCommandBuffer *cmd_buffers)
-{
-   const struct wsi_device *wsi = chain->wsi;
-
-   if (!cmd_buffers)
-      return;
-   const int cmd_buffer_count =
-      chain->blit.queue != NULL ? 1 : wsi->queue_family_count;
-   for (int i = 0; i < cmd_buffer_count; i++) {
-      if (chain->cmd_pools[i] && cmd_buffers[i])
-         wsi->FreeCommandBuffers(chain->device, chain->cmd_pools[i], 1,
-                                 &cmd_buffers[i]);
-   }
-   vk_free(&chain->alloc, cmd_buffers);
-}
-
-/* 0171: move the CPU readback buffer of a buffer-blit CPU image (no
- * alloc_shm) to the cached (cached = true) or the uncached readback memory
- * type: a new buffer, memory, mapping and blit command buffers, then the
- * old ones are freed. The image must be idle (blit done, no CPU read in
- * flight, not acquired). On failure the image keeps its old buffer. */
-VkResult
-wsi_image_set_cpu_readback_cached(const struct wsi_swapchain *chain,
-                                  struct wsi_image *image, bool cached)
-{
-   const struct wsi_device *wsi = chain->wsi;
-   const struct wsi_image_info *info = &chain->image_info;
-
-   if (chain->blit.type != WSI_SWAPCHAIN_BUFFER_BLIT || info->alloc_shm ||
-       !image->cpu_map || image->blit.buffer == VK_NULL_HANDLE ||
-       (chain->create_flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR))
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-
-   const VkBuffer old_buffer = image->blit.buffer;
-   const VkDeviceMemory old_memory = image->blit.memory;
-   VkCommandBuffer *const old_cmd_buffers = image->blit.cmd_buffers;
-   void *const old_map = image->cpu_map;
-   const bool old_noncoherent = image->cpu_map_noncoherent;
-
-   image->blit.buffer = VK_NULL_HANDLE;
-   image->blit.memory = VK_NULL_HANDLE;
-   image->blit.cmd_buffers = NULL;
-   image->cpu_map = NULL;
-
-   const VkBufferCreateInfo buffer_info = {
-      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = info->linear_size,
-      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-   };
-   VkResult result = wsi->CreateBuffer(chain->device, &buffer_info,
-                                       &chain->alloc, &image->blit.buffer);
-   if (result != VK_SUCCESS)
-      goto fail;
-
-   VkMemoryRequirements reqs;
-   wsi->GetBufferMemoryRequirements(chain->device, image->blit.buffer, &reqs);
-   const VkMemoryDedicatedAllocateInfo dedicated_info = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-      .buffer = image->blit.buffer,
-   };
-   const VkMemoryAllocateInfo mem_info = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .pNext = &dedicated_info,
-      .allocationSize = reqs.size,
-      .memoryTypeIndex = wsi_select_cpu_readback_memory_type_mode(
-         wsi, reqs.memoryTypeBits, cached),
-   };
-   result = wsi->AllocateMemory(chain->device, &mem_info, &chain->alloc,
-                                &image->blit.memory);
-   if (result != VK_SUCCESS)
-      goto fail;
-   image->cpu_map_noncoherent =
-      wsi_memory_type_is_noncoherent(wsi, mem_info.memoryTypeIndex);
-
-   result = wsi->BindBufferMemory(chain->device, image->blit.buffer,
-                                  image->blit.memory, 0);
-   if (result == VK_SUCCESS)
-      result = wsi->MapMemory(chain->device, image->blit.memory, 0,
-                              VK_WHOLE_SIZE, 0, &image->cpu_map);
-   if (result == VK_SUCCESS)
-      result = wsi_finish_create_blit_context(chain, info, image);
-   if (result != VK_SUCCESS)
-      goto fail;
-
-   wsi->UnmapMemory(chain->device, old_memory);
-   wsi_image_free_blit_cmd_buffers(chain, old_cmd_buffers);
-   wsi->DestroyBuffer(chain->device, old_buffer, &chain->alloc);
-   wsi->FreeMemory(chain->device, old_memory, &chain->alloc);
-   return VK_SUCCESS;
-
-fail:
-   wsi_image_free_blit_cmd_buffers(chain, image->blit.cmd_buffers);
-   if (image->cpu_map)
-      wsi->UnmapMemory(chain->device, image->blit.memory);
-   wsi->DestroyBuffer(chain->device, image->blit.buffer, &chain->alloc);
-   wsi->FreeMemory(chain->device, image->blit.memory, &chain->alloc);
-   image->blit.buffer = old_buffer;
-   image->blit.memory = old_memory;
-   image->blit.cmd_buffers = old_cmd_buffers;
-   image->cpu_map = old_map;
-   image->cpu_map_noncoherent = old_noncoherent;
-   return result;
-}
-
-void
-wsi_image_invalidate_cpu_map(const struct wsi_swapchain *chain,
-                             const struct wsi_image *image)
-{
-   if (!image->cpu_map || !image->cpu_map_noncoherent)
-      return;
-
-   const VkMappedMemoryRange range = {
-      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-      .memory = image->blit.buffer != VK_NULL_HANDLE ? image->blit.memory
-                                                     : image->memory,
-      .offset = 0,
-      .size = VK_WHOLE_SIZE,
-   };
-   chain->wsi->InvalidateMappedMemoryRanges(chain->device, 1, &range);
-}
-
 VkResult
 wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
                                const struct wsi_image_info *info,
@@ -3339,14 +3149,14 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
    VkMemoryAllocateInfo buf_mem_info = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &buf_mem_dedicated_info,
-      .allocationSize = info->linear_size,
+      .allocationSize = reqs.size,
       .memoryTypeIndex =
          info->select_blit_dst_memory_type(wsi, reqs.memoryTypeBits),
    };
 
    void *sw_host_ptr = NULL;
    if (info->alloc_shm)
-      sw_host_ptr = info->alloc_shm(image, info->linear_size);
+      sw_host_ptr = info->alloc_shm(image, reqs.size);
 
    VkExportMemoryAllocateInfo memory_export_info;
    VkImportMemoryHostPointerInfoEXT host_ptr_info;
@@ -3371,10 +3181,6 @@ wsi_create_buffer_blit_context(const struct wsi_swapchain *chain,
                                 &chain->alloc, &image->blit.memory);
    if (result != VK_SUCCESS)
       return result;
-
-   /* Only consulted when the CPU image path maps the buffer (cpu_map). */
-   image->cpu_map_noncoherent =
-      wsi_memory_type_is_noncoherent(wsi, buf_mem_info.memoryTypeIndex);
 
    result = wsi->BindBufferMemory(chain->device, image->blit.buffer,
                                   image->blit.memory, 0);
@@ -3682,6 +3488,7 @@ wsi_configure_buffer_image(UNUSED const struct wsi_swapchain *chain,
    assert(util_is_power_of_two_nonzero(size_align));
 
    info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
    info->wsi.blit_src = true;
 
    const uint32_t cpp = vk_format_get_blocksize(pCreateInfo->imageFormat);
@@ -3707,6 +3514,7 @@ wsi_configure_image_blit_image(UNUSED const struct wsi_swapchain *chain,
                                struct wsi_image_info *info)
 {
    info->create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+   info->usage2.usage |= VK_IMAGE_USAGE_2_TRANSFER_SRC_BIT_KHR;
    info->wsi.blit_src = true;
    info->finish_create = wsi_finish_create_blit_context;
 }
@@ -3740,9 +3548,8 @@ wsi_create_cpu_linear_image_mem(const struct wsi_swapchain *chain,
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &memory_dedicated_info,
       .allocationSize = reqs.size,
-      .memoryTypeIndex = info->alloc_shm ?
-         wsi_select_host_memory_type(wsi, reqs.memoryTypeBits) :
-         wsi_select_cpu_readback_memory_type(wsi, reqs.memoryTypeBits),
+      .memoryTypeIndex =
+         wsi_select_host_memory_type(wsi, reqs.memoryTypeBits),
    };
 
    void *sw_host_ptr = NULL;
@@ -3763,9 +3570,6 @@ wsi_create_cpu_linear_image_mem(const struct wsi_swapchain *chain,
                                 &chain->alloc, &image->memory);
    if (result != VK_SUCCESS)
       return result;
-
-   image->cpu_map_noncoherent =
-      wsi_memory_type_is_noncoherent(wsi, memory_info.memoryTypeIndex);
 
    result = wsi->MapMemory(chain->device, image->memory,
                            0, VK_WHOLE_SIZE, 0, &image->cpu_map);
@@ -3837,8 +3641,7 @@ wsi_configure_cpu_image(const struct wsi_swapchain *chain,
                                  1 /* size_align */,
                                  info);
 
-      info->select_blit_dst_memory_type = params->alloc_shm ?
-         wsi_select_host_memory_type : wsi_select_cpu_readback_memory_type;
+      info->select_blit_dst_memory_type = wsi_select_host_memory_type;
       info->select_image_memory_type = wsi_select_device_memory_type;
       info->create_mem = wsi_create_cpu_buffer_image_mem;
    } else {

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #if defined(__cplusplus)
@@ -15,54 +16,6 @@ extern "C" {
 struct drm_panthor_csif_info;
 
 struct pan_kmod_dev;
-struct pan_kmod_bo;
-
-struct base_external_resource {
-   uint64_t ext_resource;
-};
-
-#define BASE_JD_DEP_TYPE_DATA 1
-#define BASE_JD_DEP_TYPE_ORDER 2
-
-#define BASE_JD_REQ_FS                 (1u << 0)
-#define BASE_JD_REQ_CS                 (1u << 1)
-#define BASE_JD_REQ_T                  (1u << 2)
-#define BASE_JD_REQ_CF                 (1u << 3)
-#define BASE_JD_REQ_V                  (1u << 4)
-/* Keeps the GPU timestamp counter running while the atom runs (JM). */
-#define BASE_JD_REQ_PERMON             (1u << 7)
-#define BASE_JD_REQ_EXTERNAL_RESOURCES (1u << 8)
-#define BASE_JD_REQ_ONLY_COMPUTE       (1u << 10)
-
-uint64_t kbase_kmod_job_submit(struct pan_kmod_dev *dev, uint64_t jc,
-                              uint32_t core_req, struct pan_kmod_bo **bos,
-                              uint32_t nbo,
-                              struct base_external_resource *ext_res,
-                              uint32_t next_res);
-uint64_t kbase_kmod_job_submit_dep(struct pan_kmod_dev *dev, uint64_t jc,
-                                  uint32_t core_req, struct pan_kmod_bo **bos,
-                                  uint32_t nbo, uint64_t dep0, uint8_t dep0_type,
-                                  uint64_t dep1, uint8_t dep1_type,
-                                  bool no_waiter);
-bool kbase_kmod_job_submit_retry(struct pan_kmod_dev *dev, uint64_t jc,
-                                uint32_t core_req, struct pan_kmod_bo **bos,
-                                uint32_t nbo,
-                                struct base_external_resource *ext_res,
-                                uint32_t next_res, int max_attempts);
-bool kbase_kmod_wait_atom(struct pan_kmod_dev *dev, uint64_t atom_number,
-                         int64_t timeout_ns);
-void kbase_kmod_atom_release(struct pan_kmod_dev *dev, uint64_t atom_num);
-void kbase_kmod_jm_clean_imports(struct pan_kmod_dev *dev);
-/* JM only: track the time with atoms in flight (enable once, for
- * PANVK_GPU_STATS), and read it in ns. */
-void kbase_kmod_jm_busy_track(struct pan_kmod_dev *dev);
-uint64_t kbase_kmod_jm_busy_ns(struct pan_kmod_dev *dev);
-/* Bytes of the BO backed by pages (a GROW_ON_GPF region commits on GPU page
- * faults), one KBASE_IOCTL_MEM_QUERY; the BO size off kbase or on error. */
-uint64_t kbase_kmod_bo_committed_size(struct pan_kmod_dev *dev,
-                                      struct pan_kmod_bo *bo);
-struct pan_kmod_bo *kbase_kmod_bo_import_host(struct pan_kmod_dev *dev,
-                                            void *host_ptr, uint64_t size);
 
 /* CSF interface information for a kbase CSF device, presented in the
  * panthor uAPI layout so CSF-generic code can consume either backend.
@@ -87,53 +40,9 @@ bool kbase_kmod_supports_dmabuf(const struct pan_kmod_dev *dev);
  * page and kick.  Progress is visible through CS_EXTRACT / CS_ACTIVE in
  * the output page.
  */
-/* tiler_oom_handler: request BASE_CSF_TILER_OOM_EXCEPTION_FLAG (uAPI 1.12+;
- * ignored on older kernels). */
 int kbase_kmod_csf_group_create(struct pan_kmod_dev *dev,
-                                uint32_t cs_queue_count, bool tiler_oom_handler,
+                                uint32_t cs_queue_count,
                                 uint32_t *group_handle);
-
-/* kbase counts va_pages, alias lengths and mmap handle offsets in kernel
- * (CPU) pages: 4 KiB or 16 KiB.  Cached sysconf(_SC_PAGESIZE). */
-uint64_t kbase_kmod_page_size(void);
-
-/* CSF uAPI layouts, named by ioctl size in bytes (public
- * mali_kbase_csf_ioctl.h, r3x-r5x):
- *  CS_QUEUE_GROUP_CREATE: 32 = _1_6 (nr 42, all CSF uAPIs),
- *    40 = _1_18 (nr 58, 1.7+; csi_handlers 1.12+), 112 = current (nr 58,
- *    1.19+; cs_fault_report_enable 1.25+).
- *  CS_TILER_HEAP_INIT: 16 = _1_13 (all), 24 = + buf_desc_va (1.14+).
- * Newer kernels keep the older layouts as compat cases, so the
- * device-proven layout goes first and the others are tried on
- * EINVAL/ENOTTY in the order returned. */
-static inline unsigned
-kbase_csf_group_create_layouts(unsigned major, unsigned minor,
-                               unsigned out[3])
-{
-   const unsigned v = major * 1000 + minor;
-   unsigned n = 0;
-
-   if (v >= 1025)
-      out[n++] = 112;
-   out[n++] = 32;
-   if (v >= 1019 && v < 1025)
-      out[n++] = 112;
-   if (v >= 1007)
-      out[n++] = 40;
-   return n;
-}
-
-static inline unsigned
-kbase_csf_tiler_heap_init_layouts(unsigned major, unsigned minor,
-                                  unsigned out[2])
-{
-   unsigned n = 0;
-
-   out[n++] = 16;
-   if (major * 1000 + minor >= 1014)
-      out[n++] = 24;
-   return n;
-}
 void kbase_kmod_csf_group_destroy(struct pan_kmod_dev *dev,
                                   uint32_t group_handle);
 
@@ -161,14 +70,32 @@ int kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
                               uint64_t target_minus_one,
                               int64_t timeout_ns);
 
-int kbase_kmod_csf_export_cqs64_fence(struct pan_kmod_dev *dev,
-                                      const uint64_t *addrs,
-                                      const uint64_t *targets_minus_one,
-                                      unsigned count);
-
 /* Report whether this kbase context has seen a queue-group error.  The error
  * state is latched while completion waits consume the notification stream. */
 bool kbase_kmod_csf_has_error(const struct pan_kmod_dev *dev);
+
+/* Process-wide counters of the BOs this backend allocated (PANVK_MEM_PROF). */
+struct kbase_kmod_mem_stats {
+   uint64_t live_bos;
+   uint64_t live_bytes;    /* GPU VA size of live BOs */
+   uint64_t commit_bytes;  /* pages committed at allocation */
+   uint64_t growable_bos;  /* grow-on-fault regions (committed on demand) */
+   uint64_t allocs, frees; /* totals since start */
+   uint64_t growable_commit_bytes; /* committed now, all growable BOs */
+   uint64_t lazy_bos, lazy_va_bytes, lazy_commit_bytes; /* LAZY_COMMIT */
+};
+
+void kbase_kmod_mem_stats(struct kbase_kmod_mem_stats *out);
+
+struct pan_kmod_bo;
+/* Committed (physically backed) bytes of a BO, 0 if unknown. */
+uint64_t kbase_kmod_bo_commit_bytes(struct pan_kmod_bo *bo);
+
+/* PATCH: names what a GPU address belongs to (live BO, quarantined freed
+ * BO, nothing) when PANVK_FAULT_REPORT or PANVK_DBG_FREE_DELAY_MS is set. */
+void kbase_kmod_describe_va(uint64_t va, char *buf, size_t size);
+int kbase_kmod_va_check(uint64_t va, uint64_t len, void *out, bool *growable,
+                        uint64_t *bo_va, uint64_t *bo_size);
 
 int kbase_kmod_csf_tiler_heap_create(struct pan_kmod_dev *dev,
                                      uint32_t chunk_size,
@@ -192,15 +119,6 @@ uint64_t kbase_kmod_alias_create(struct pan_kmod_dev *dev, uint64_t bo_va,
                                  uint64_t size, uint32_t nents);
 void kbase_kmod_alias_destroy(struct pan_kmod_dev *dev, uint64_t va,
                               uint64_t size, uint32_t nents);
-
-/* Marks a native, fully committed BO evictable (BASE_MEM_DONT_NEED): under
- * memory pressure the kernel may take its pages. Neither the CPU nor the GPU
- * may touch it until kbase_kmod_bo_set_evictable(bo, false) returns 0, which
- * means the region is needed again and every page is backed (the contents
- * are undefined if the pages were taken). Returns 0 or a negative errno;
- * on failure to clear the flag, free the BO. Not for imported or aliased
- * BOs. */
-int kbase_kmod_bo_set_evictable(struct pan_kmod_bo *bo, bool evictable);
 
 #if defined(__cplusplus)
 } // extern "C"

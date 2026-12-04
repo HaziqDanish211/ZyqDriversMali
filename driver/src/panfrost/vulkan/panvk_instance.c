@@ -30,7 +30,6 @@
 #include "panvk_entrypoints.h"
 #include "panvk_instance.h"
 #include "panvk_macros.h"
-#include "panvk_perf_knobs.h"
 #include "panvk_physical_device.h"
 
 #ifdef HAVE_VALGRIND
@@ -62,78 +61,16 @@ static const struct debug_control panvk_debug_options[] = {
    {"hsr_prepass", PANVK_DEBUG_HSR_PREPASS},
    {"no_crc", PANVK_DEBUG_NO_CRC},
    {"kbase_diag", PANVK_DEBUG_KBASE_DIAG},
-   {"gpu_prerast", PANVK_DEBUG_GPU_PRERAST},
-   {"no_bc_emul", PANVK_DEBUG_NO_BC_EMUL},
-   {"no_gs", PANVK_DEBUG_NO_GS},
-   {"robust_ssbo_vec", PANVK_DEBUG_ROBUST_SSBO_VEC},
-   {"bc_compute", PANVK_DEBUG_BC_COMPUTE},
-   {"bc_wide", PANVK_DEBUG_BC_WIDE},
-   {"bc_timing", PANVK_DEBUG_BC_TIMING},
-   {"no_tess", PANVK_DEBUG_NO_TESS},
-   {"ria2", PANVK_DEBUG_RIA2},
    {NULL, 0},
 };
 
 uint64_t panvk_debug;
-
-uint32_t panvk_perf_knobs;
-
-/* panvk_perf_knobs.h: on unless "<name>=0". */
-static const struct {
-   const char *name;
-   uint32_t knob;
-} panvk_perf_knob_names[] = {
-   {"PANVK_CSF_FS_IDLE_CLEAN", PANVK_PERF_FS_IDLE_CLEAN},
-   {"PANVK_DB_ALT", PANVK_PERF_DB_ALT},
-   {"PANVK_DEPTH_BOUNDS", PANVK_PERF_DEPTH_BOUNDS},
-   {"PANVK_CSF_INDIRECT_REEMIT", PANVK_PERF_CSF_INDIRECT_REEMIT},
-   {"PANVK_CSF_DESC_DIRTY", PANVK_PERF_CSF_DESC_DIRTY},
-   {"PANVK_VB_DIRTY_CMP", PANVK_PERF_VB_DIRTY_CMP},
-   {"PANVK_PRERAST_FAST_SKIP", PANVK_PERF_PRERAST_FAST_SKIP},
-   {"PANVK_DESC_POOL_HINT", PANVK_PERF_DESC_POOL_HINT},
-   {"PANVK_WSI_SW_CACHED", PANVK_PERF_WSI_SW_CACHED},
-   {"PANVK_WSI_SW_DEFER_REPLY", PANVK_PERF_WSI_SW_DEFER_REPLY},
-   {"PANVK_ANDROID_PRESENT_FENCE", PANVK_PERF_ANDROID_PRESENT_FENCE},
-   {"PANVK_ANDROID_PRESENT_THREAD", PANVK_PERF_ANDROID_PRESENT_THREAD},
-   {"PANVK_PRELOAD_BARRIER_TRACK", PANVK_PERF_PRELOAD_BARRIER_TRACK},
-   {"PANVK_LOGICOP_FPK", PANVK_PERF_LOGICOP_FPK},
-   {"PANVK_V9_JM_MERGE_WG", PANVK_PERF_V9_JM_MERGE_WG},
-   {"PANVK_PRERAST_MERGE_WG", PANVK_PERF_PRERAST_MERGE_WG},
-};
-
-void
-panvk_perf_knobs_init(void)
-{
-   char off[512];
-   unsigned off_len = 0;
-   uint32_t knobs = 0;
-
-   off[0] = '\0';
-   for (unsigned i = 0; i < ARRAY_SIZE(panvk_perf_knob_names); i++) {
-      const char *e = os_get_option(panvk_perf_knob_names[i].name);
-
-      if (e && e[0] == '0') {
-         if (off_len < sizeof(off))
-            off_len += snprintf(off + off_len, sizeof(off) - off_len, " %s",
-                                panvk_perf_knob_names[i].name);
-      } else {
-         knobs |= panvk_perf_knob_names[i].knob;
-      }
-   }
-
-   panvk_perf_knobs = knobs;
-
-   /* Once per process, so a device log tells which 115 changes were off. */
-   if (off_len)
-      mesa_logi("panvk: 114 behaviour restored for:%s", off);
-}
 
 static void
 panvk_debug_init_once(void)
 {
    panvk_debug =
       parse_debug_string(os_get_option("PANVK_DEBUG"), panvk_debug_options);
-   panvk_perf_knobs_init();
 }
 
 static void
@@ -191,9 +128,6 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
 #endif
 #ifdef VK_USE_PLATFORM_XLIB_KHR
    .KHR_xlib_surface = true,
-#endif
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
-   .KHR_android_surface = true,
 #endif
 #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
    .EXT_acquire_xlib_display = true,

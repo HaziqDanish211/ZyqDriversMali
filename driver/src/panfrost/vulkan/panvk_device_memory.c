@@ -17,6 +17,27 @@
 #include "util/u_atomic.h"
 #include "vk_debug_utils.h"
 #include "vk_log.h"
+#include "panfrost/lib/pan_env.h"
+
+/* Smaller allocations are backed up front: DXVK only suballocates from
+ * large chunks, and small ones are mostly fully used. */
+#define PANVK_DEVMEM_LAZY_MIN_SIZE (8ull << 20)
+
+/* PANVK_KBASE_DEVMEM_LAZY_MIN_KB=N moves the threshold (testing: 0 makes
+ * every device-local-only allocation lazy). */
+static uint64_t
+panvk_devmem_lazy_min_size(void)
+{
+   static int64_t min = -1;
+
+   if (min < 0) {
+      const char *e = getenv("PANVK_KBASE_DEVMEM_LAZY_MIN_KB");
+      min = e && *e ? (int64_t)strtoull(e, NULL, 10) * 1024
+                    : (int64_t)PANVK_DEVMEM_LAZY_MIN_SIZE;
+   }
+
+   return min;
+}
 
 static void
 panvk_memory_emit_report(struct panvk_device *device,
@@ -27,36 +48,43 @@ panvk_memory_emit_report(struct panvk_device *device,
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(device->vk.physical);
 
-   if (likely(!device->vk.memory_reports))
-      return;
+   const bool is_alloc = alloc_info != NULL;
 
    if (result != VK_SUCCESS) {
       const uint32_t heap_index =
          pdev->memory.types[alloc_info->memoryTypeIndex].heapIndex;
-      vk_emit_device_memory_report(
-         &device->vk, VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATION_FAILED_EXT,
-         /* mem_obj_id */ 0, alloc_info->allocationSize,
-         VK_OBJECT_TYPE_DEVICE_MEMORY,
-         /* obj_handle */ 0, heap_index);
+      vk_device_memory_report_emit(&device->vk, result, is_alloc,
+                                   /* is_import */ false,
+                                   /* mem_obj_id */ 0,
+                                   alloc_info->allocationSize,
+                                   VK_OBJECT_TYPE_DEVICE_MEMORY,
+                                   /* obj_handle */ 0, heap_index);
       return;
-   }
-
-   VkDeviceMemoryReportEventTypeEXT type;
-   if (alloc_info) {
-      type = mem->vk.import_handle_type
-                ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_IMPORT_EXT
-                : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_ALLOCATE_EXT;
-   } else {
-      type = mem->vk.import_handle_type
-                ? VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_UNIMPORT_EXT
-                : VK_DEVICE_MEMORY_REPORT_EVENT_TYPE_FREE_EXT;
    }
 
    const uint32_t heap_index =
       pdev->memory.types[mem->vk.memory_type_index].heapIndex;
-   vk_emit_device_memory_report(&device->vk, type, mem->bo->handle,
-                                mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
-                                (uintptr_t)(mem), heap_index);
+   vk_device_memory_report_emit(
+      &device->vk, result, is_alloc, mem->vk.import_handle_type != 0,
+      mem->bo->handle, mem->bo->size, VK_OBJECT_TYPE_DEVICE_MEMORY,
+      (uintptr_t)(mem), heap_index);
+}
+
+static bool
+panvk_bo_matches_memory_type(const struct pan_kmod_bo *bo,
+                            VkMemoryPropertyFlags properties)
+{
+   if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+       (bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP))
+      return false;
+   if ((properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+       (bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
+       !(bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT))
+      return false;
+   if ((properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) &&
+       !(bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+      return false;
+   return true;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -75,6 +103,8 @@ panvk_AllocateMemory(VkDevice _device,
       to_panvk_physical_device(device->vk.physical);
    struct panvk_device_memory *mem;
    bool can_be_exported = false;
+   const bool kbase_jm_v9 = physical_device->kbase_node_path[0] &&
+      pan_arch(physical_device->kmod.dev->props.gpu_id) == 9;
    VkResult result;
 
    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
@@ -118,40 +148,41 @@ panvk_AllocateMemory(VkDevice _device,
    } else {
       uint32_t bo_flags = 0;
 
-      /* We don't do cached on exported buffers to keep the pre-WB_MMAP
-       * behavior.
-       */
-      if (!can_be_exported &&
+      if ((!can_be_exported || kbase_jm_v9) &&
           (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
-      /* A placed map aliases the BO at a caller-chosen address; on kbase
-       * only shareable (dma-buf backed) BOs can be mapped twice. */
-      bool shareable =
-         can_be_exported ||
-         (device->vk.enabled_features.memoryMapPlaced &&
-          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
-
-      /* Vulkan leaves new memory undefined unless the application asks
-       * for VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT, so skip the kbase
-       * clear (041: about 1 GiB of memset at a Fallout 4 load, 40-80 ms
-       * per 256 MiB DXVK chunk). Only on v9+, whose AFBC plane descriptors
-       * carry the plane size: an AFBC header that was never written holds
-       * an arbitrary payload offset, while a zero one is a solid-colour
-       * block, and v6/v7 surfaces have no size to bound the fetch.
-       */
-      if (pan_arch(device->kmod.dev->props.gpu_id) >= 9 &&
-          !(mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT))
-         bo_flags |= PAN_KMOD_BO_FLAG_NO_ZERO;
+      /* kbase backs every page of an allocation when it is made. DXVK
+       * suballocates from 256 MiB device-local chunks, so a nearly empty
+       * chunk costs 256 MiB of RAM on this unified-memory GPU. Memory the
+       * CPU cannot map gets its pages when the GPU first touches them
+       * instead (host image copies back the whole buffer first, see
+       * PAN_KMOD_BO_FLAG_LAZY_COMMIT). PANVK_KBASE_DEVMEM_EAGER=1 backs
+       * everything up front as before. */
+      if (!can_be_exported &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+          pAllocateInfo->allocationSize >= panvk_devmem_lazy_min_size() &&
+          (physical_device->kmod.dev->props.supported_bo_flags &
+           PAN_KMOD_BO_FLAG_LAZY_COMMIT) &&
+          !PANVK_DEBUG(DUMP) && !PANVK_DEBUG(TRACE) &&
+          !pan_env_flag("PANVK_KBASE_DEVMEM_EAGER"))
+         bo_flags |= PAN_KMOD_BO_FLAG_LAZY_COMMIT;
 
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
-                                  shareable ? NULL : device->kmod.vm,
+                                  can_be_exported ? NULL : device->kmod.vm,
                                   pAllocateInfo->allocationSize, bo_flags);
       if (!mem->bo) {
          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_destroy_mem;
       }
+   }
+
+   if (kbase_jm_v9 &&
+       !panvk_bo_matches_memory_type(mem->bo, type->propertyFlags)) {
+      result = panvk_error(device, fd_info ? VK_ERROR_INVALID_EXTERNAL_HANDLE
+                                          : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto err_put_bo;
    }
 
    /* Always GPU-map at creation time. */
@@ -183,16 +214,15 @@ panvk_AllocateMemory(VkDevice _device,
                                  MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
          if (capture_alloc_info == NULL ||
              capture_alloc_info->opaqueCaptureAddress == 0) {
-            op.va.start = panvk_as_alloc(device, &device->as.fixed_heap,
+            op.va.start = panvk_as_alloc(device, PANVK_FIXED_VA_HEAP,
                                          op.va.size, alignment);
          } else {
             op.va.start = panvk_as_alloc_fixed_address(
-               device, &device->as.fixed_heap,
-               capture_alloc_info->opaqueCaptureAddress, op.va.size);
+               device, capture_alloc_info->opaqueCaptureAddress, op.va.size);
          }
       } else {
-         op.va.start =
-            panvk_as_alloc(device, &device->as.heap, op.va.size, alignment);
+         op.va.start = panvk_as_alloc(device, PANVK_NO_EXEC_VA_HEAP, op.va.size,
+                                      alignment);
       }
 
       if (!op.va.start) {
@@ -254,7 +284,7 @@ panvk_AllocateMemory(VkDevice _device,
 
 err_return_va:
    if (!(device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
-      panvk_as_free(device, &device->as.heap, op.va.start, op.va.size);
+      panvk_as_free(device, op.va.start, op.va.size);
    }
 
 err_put_bo:
@@ -314,13 +344,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
       pan_kmod_vm_bind(device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
    assert(!ret);
 
-   if (!(device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
-      const bool fixed = (mem->vk.alloc_flags &
-                          VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT);
-      struct util_vma_heap *heap =
-         fixed ? &device->as.fixed_heap : &device->as.heap;
-      panvk_as_free(device, heap, op.va.start, op.va.size);
-   }
+   if (!(device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA))
+      panvk_as_free(device, op.va.start, op.va.size);
 
    panvk_memory_emit_report(device, mem, /* alloc_info */ NULL, VK_SUCCESS);
 
@@ -445,8 +470,12 @@ panvk_FlushMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
 {
    VK_FROM_HANDLE(panvk_device, device, _device);
 
-   return sync_memory_ranges(device, memoryRangeCount, pMemoryRanges,
-                             PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   VkResult result =
+      sync_memory_ranges(device, memoryRangeCount, pMemoryRanges,
+                         PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+   if (result == VK_SUCCESS && pan_kmod_flush_bo_map_syncs(device->kmod.dev))
+      return panvk_error(device, VK_ERROR_UNKNOWN);
+   return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -458,8 +487,8 @@ panvk_InvalidateMappedMemoryRanges(VkDevice _device, uint32_t memoryRangeCount,
       sync_memory_ranges(device, memoryRangeCount, pMemoryRanges,
                          PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH_AND_INVALIDATE);
 
-   if (result == VK_SUCCESS)
-      pan_kmod_flush_bo_map_syncs(device->kmod.dev);
+   if (result == VK_SUCCESS && pan_kmod_flush_bo_map_syncs(device->kmod.dev))
+      return panvk_error(device, VK_ERROR_UNKNOWN);
 
    return result;
 }
@@ -498,63 +527,14 @@ panvk_GetMemoryFdPropertiesKHR(VkDevice _device,
 
    assert(handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
 
-#if defined(HAVE_PAN_KMOD_KBASE)
-   /* On kbase, a full transient import per query is not free: repeated
-    * import/free cycles of one dma-buf alias to a single GPU VA, and the
-    * frees can tear down GPU PTEs that re-import does not restore,
-    * breaking the later real import (GPU TRANSLATION_FAULT). Answer from
-    * the same assumptions the fd-import path uses instead.
-    */
-   if (phys_dev->kbase_node_path[0]) {
-      if (fd < 0 || lseek(fd, 0, SEEK_END) < 0)
-         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
-      /* Matches kbase_kmod_bo_import_fd(..., kmod_flags=0, external): */
-      const bool can_do_host_visible = true;
-      const bool can_do_host_coherent = true;
-      const bool can_do_host_cached = false;
-      pMemoryFdProperties->memoryTypeBits = 0;
-      for (uint32_t i = 0; i < phys_dev->memory.type_count; i++) {
-         if (!can_do_host_visible && (phys_dev->memory.types[i].propertyFlags &
-                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-            continue;
-         if (!can_do_host_coherent && (phys_dev->memory.types[i].propertyFlags &
-                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-            continue;
-         if (!can_do_host_cached && (phys_dev->memory.types[i].propertyFlags &
-                                     VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
-            continue;
-         pMemoryFdProperties->memoryTypeBits |= BITFIELD_BIT(i);
-      }
-      return VK_SUCCESS;
-   }
-#endif
-
    struct pan_kmod_bo *bo = pan_kmod_bo_import(device->kmod.dev, fd);
    if (!bo)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
    pMemoryFdProperties->memoryTypeBits = 0;
-
-   /* Keep things simple by only allowing host-visible if the BO doesn't require
-    * kernel-side synchronization going through the dma-buf exporter, which is
-    * reflected through the PAN_KMOD_BO_FLAG_FORCE_FULL_KERNEL_SYNC flag.
-    */
-   const bool can_do_host_visible = !(bo->flags & PAN_KMOD_BO_FLAG_NO_MMAP);
-   const bool can_do_host_coherent = !(bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) ||
-                                     (bo->flags & PAN_KMOD_BO_FLAG_IO_COHERENT);
-   const bool can_do_host_cached = (bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP);
-
-   pMemoryFdProperties->memoryTypeBits = 0;
    for (uint32_t i = 0; i < phys_dev->memory.type_count; i++) {
-      if (!can_do_host_visible && (phys_dev->memory.types[i].propertyFlags &
-                                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-         continue;
-      if (!can_do_host_coherent && (phys_dev->memory.types[i].propertyFlags &
-                                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-         continue;
-      if (!can_do_host_cached && (phys_dev->memory.types[i].propertyFlags &
-                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+      if (!panvk_bo_matches_memory_type(
+             bo, phys_dev->memory.types[i].propertyFlags))
          continue;
 
       pMemoryFdProperties->memoryTypeBits |= BITFIELD_BIT(i);
@@ -578,10 +558,4 @@ panvk_GetDeviceMemoryOpaqueCaptureAddress(
    VK_FROM_HANDLE(panvk_device_memory, memory, pInfo->memory);
 
    return memory->addr.dev;
-}
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_SetDeviceMemoryPriorityEXT(VkDevice device, VkDeviceMemory memory,
-                                 float priority)
-{
 }

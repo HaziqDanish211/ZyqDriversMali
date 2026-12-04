@@ -14,63 +14,17 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
-/* One cache per kind of command buffer slab (CS, descriptor, TLS) for the
- * whole device, so that command pools share their idle slabs instead of
- * each keeping its own peak. Slabs in a cache belong to no command buffer.
- * They are handed out newest first and trimmed oldest first: at the first
- * hand-off after each window of window_ns, the slabs that stayed in the
- * cache through the whole window (its lowest count) are freed, but for a
- * quarter of the window's swing, at least 2.
- */
-enum panvk_slab_cache_kind {
-   PANVK_SLAB_CACHE_CS,
-   PANVK_SLAB_CACHE_DESC,
-   PANVK_SLAB_CACHE_TLS,
-   PANVK_SLAB_CACHE_COUNT,
-};
-
-struct panvk_slab_cache {
-   simple_mtx_t lock;
-   /* Idle slabs, oldest first. */
-   struct list_head bos;
-   uint32_t count;
-   /* Lowest and highest count in the current window. */
-   uint32_t low, high;
-   uint64_t window_start_ns, window_ns;
-   uint32_t window_seq;
-   /* When evict_windows is not 0 (kbase, PANVK_KBASE_EVICTABLE), the slabs
-    * the window trim would free are marked evictable instead, so the kernel
-    * can take their pages under memory pressure. They are handed out only
-    * when bos is empty, and freed evict_windows windows later. Oldest
-    * first. */
-   struct list_head evict_bos;
-   uint32_t evict_count, evict_windows;
-};
-
-void panvk_slab_cache_init(struct panvk_slab_cache *cache, uint64_t window_ns,
-                           uint32_t evict_windows);
-void panvk_slab_cache_finish(struct panvk_slab_cache *cache);
-
 struct panvk_bo_pool {
    struct list_head free_bos;
-
-   /* When not NULL, slabs come from this cache when free_bos is empty, and
-    * panvk_bo_pool_give_to_cache() hands it the free ones. */
-   struct panvk_slab_cache *cache;
 };
 
 static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    list_inithead(&bo_pool->free_bos);
-   bo_pool->cache = NULL;
 }
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
-
-/* Moves all but keep of the free BOs to bo_pool->cache. They must be slabs
- * no pending command buffer uses. */
-void panvk_bo_pool_give_to_cache(struct panvk_bo_pool *bo_pool, unsigned keep);
 
 struct panvk_pool_properties {
    /* BO flags to use in the pool */
@@ -152,8 +106,6 @@ panvk_pool_num_bos(struct panvk_pool *pool)
 }
 
 void panvk_pool_get_bo_handles(struct panvk_pool *pool, uint32_t *handles);
-
-void panvk_pool_get_bos(struct panvk_pool *pool, struct pan_kmod_bo **bos);
 
 void panvk_pool_flush_maps(struct panvk_pool *pool);
 void panvk_pool_invalidate_maps(struct panvk_pool *pool);
@@ -264,8 +216,12 @@ panvk_priv_mem_readback_start(struct panvk_priv_mem mem, uint64_t offset,
    if (bo->bo->flags & PAN_KMOD_BO_FLAG_WB_MMAP) {
       /* We need to invalidate before we can read back. */
       panvk_priv_mem_invalidate(mem, offset, size);
-      pan_kmod_flush_bo_map_syncs(bo->bo->dev);
+      if (pan_kmod_flush_bo_map_syncs(bo->bo->dev))
+         return NULL;
    }
+
+   if (pan_kmod_bo_map_sync_error(bo->bo->dev))
+      return NULL;
 
    return (uint8_t *)panvk_priv_mem_host_addr(mem) + offset;
 }

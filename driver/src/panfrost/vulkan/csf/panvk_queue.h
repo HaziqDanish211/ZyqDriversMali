@@ -16,7 +16,6 @@
 
 #include "panvk_device.h"
 
-#include "util/u_queue.h"
 #include "vk_queue.h"
 
 enum panvk_subqueue_id {
@@ -90,20 +89,12 @@ struct panvk_subqueue {
        * when it retires. */
       uint64_t emitted_jobs;
 
-      /* PANVK_GPU_STATS: last job whose GPU timestamps were reported. */
-      uint64_t stats_done;
-
-      uint32_t last_last_job_offset;
       uint32_t last_job_offset;
       uint32_t last_job_size;
       uint32_t last_job_entry_size;
       uint32_t last_stream_size;
       uint32_t last_flush_id;
       uint64_t last_stream_addr;
-
-      /* TILER_HEAP descriptor last stored into this subqueue's context by a
-       * ring entry (see kbase_renew_tiler_heap()). */
-      uint64_t heap_desc;
 
       struct panvk_priv_mem init_cs;
       uint64_t init_stream_addr;
@@ -115,6 +106,7 @@ struct panvk_subqueue {
 };
 
 struct panvk_desc_ringbuf {
+   struct panvk_priv_mem syncobj;
    struct pan_kmod_bo *bo;
    uint64_t size;
    struct {
@@ -145,54 +137,17 @@ struct panvk_gpu_queue {
    } kbase_seqnos;
    uint32_t kbase_tiler_submit_count;
    uint64_t kbase_tiler_work_count;
-   uint64_t kbase_gpu_waits[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
-   /* Which of the PANVK_KBASE_HEAP_SLOTS TILER_HEAP descriptor slots the
-    * current heap uses. */
-   uint32_t kbase_heap_slot;
-   /* Tiler heap contexts retired by heap renewals, oldest first.  Ring
-    * entries emitted before a renewal keep using the retired heap (their
-    * HEAP_SET and TILER_HEAP descriptor slot), so it is only destroyed once
-    * both graphics subqueues have completed a ring entry emitted after the
-    * retirement.  Several can be in flight so renewal never has to wait for
-    * the GPU to catch up; each holds one descriptor slot. */
-#define PANVK_KBASE_HEAP_SLOTS 4
+   /* Tiler heap context retired by the last heap renewal.  The firmware CS
+    * HEAP_SET registers keep pointing at the old context until each graphics
+    * subqueue executes its next ring entry, so the context is only
+    * destroyed once both graphics subqueues have provably re-armed HEAP_SET
+    * (their emitted-job counts passed the values recorded at retirement and
+    * the pre-renewal drain completed).  ctx == 0 means the slot is empty. */
    struct {
       uint64_t ctx;
       uint64_t vt_jobs;
       uint64_t frag_jobs;
-   } kbase_retired_heaps[PANVK_KBASE_HEAP_SLOTS - 1];
-   uint32_t kbase_retired_heap_count;
-   /* Descriptor slots in use, 2 to PANVK_KBASE_HEAP_SLOTS (env
-    * PANVK_KBASE_HEAP_SLOTS): at most kbase_heap_slots - 1 retired heaps. */
-   uint32_t kbase_heap_slots;
-   /* Test the retired heaps at every submission, not only at renewal
-    * (PANVK_KBASE_HEAP_EAGER_TERM). */
-   bool kbase_heap_eager_term;
-   /* Heap context pre-created on a worker thread for the next renewal:
-    * KBASE_IOCTL_CS_TILER_HEAP_INIT commits and zeroes the initial chunks,
-    * which took ~7 ms per renewal on the submitting thread. */
-   struct {
-      struct util_queue thread;
-      struct util_queue_fence fence;
-      bool enabled;
-      bool pending;
-      uint64_t ctx;
-      uint64_t first_chunk;
-   } kbase_spare_heap;
-   /* Retired heap contexts that are no longer firmware-visible, waiting to
-    * be destroyed on the kbase_spare_heap thread.  KBASE_IOCTL_CS_TILER_HEAP_TERM
-    * took 1.5 ms p50 (23 ms max) on the submitting thread in NFS Most Wanted.
-    * The submitting thread appends under lock; the job drains the list and
-    * clears queued when it finds it empty. */
-#define PANVK_KBASE_HEAP_TERM_MAX 16
-   struct {
-      mtx_t lock;
-      struct util_queue_fence fence;
-      bool enabled;
-      bool queued;
-      uint32_t count;
-      uint64_t ctxs[PANVK_KBASE_HEAP_TERM_MAX];
-   } kbase_heap_term;
+   } kbase_retired_heap;
 #endif
 
    struct {

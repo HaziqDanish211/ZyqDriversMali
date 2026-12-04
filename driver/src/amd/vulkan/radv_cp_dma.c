@@ -249,7 +249,7 @@ radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uin
 
    if (!(pdev->info.cp_dma_use_L2 && pdev->info.gfx_level >= GFX9)) {
       /* Invalidate L2 in case "src_va" or "dest_va" were previously written through L2. */
-      cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_INV_L2;
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
    }
 
    /* Assume that we are not going to sync after the last DMA operation. */
@@ -291,9 +291,8 @@ radv_cp_dma_copy_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uin
           * Also enable on GFX9 so we can use L2 at rest on GFX9+. On Raven
           * this didn't seem to be worse.
           *
-          * Note that we only use CP DMA for sizes < RADV_BUFFER_OPS_CS_THRESHOLD,
-          * which is 4k at the moment, so this is really unlikely to cause
-          * significant thrashing.
+          * Note that we only use CP DMA for small copies and fills
+          * so this is really unlikely to cause significant thrashing.
           */
          dma_flags |= CP_DMA_USE_L2;
       }
@@ -333,7 +332,7 @@ radv_cp_dma_fill_memory(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint64_
 
    if (!(pdev->info.cp_dma_use_L2 && pdev->info.gfx_level >= GFX9)) {
       /* Invalidate L2 in case "va" was previously written through L2. */
-      cmd_buffer->state.flush_bits |= RADV_CMD_FLAG_INV_L2;
+      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
    }
 
    assert(va % 4 == 0 && size % 4 == 0);

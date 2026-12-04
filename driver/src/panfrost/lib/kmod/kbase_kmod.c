@@ -36,9 +36,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
-#include <math.h>
 #include <fcntl.h>
-#include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,19 +44,15 @@
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
-#ifdef __ANDROID__
-#include <dlfcn.h>
-#endif
 
 #include "util/macros.h"
+#include "util/simple_mtx.h"
+#include "util/list.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "util/log.h"
-#include "util/list.h"
-#include "util/u_debug.h"
 
 #include "drm-uapi/mali_kbase_ioctl.h"
 /* Only used as the interchange format for CSF interface information; no
@@ -66,34 +60,9 @@
 #include "drm-uapi/panthor_drm.h"
 
 #include "kbase_kmod.h"
-
-/* ION new-ABI uapi (<linux/ion.h> is not in the NDK). */
-struct kbase_ion_alloc {
-   uint64_t len;
-   uint32_t heap_id_mask;
-   uint32_t flags;
-   uint32_t fd;
-   uint32_t unused;
-};
-struct kbase_ion_heap_data {
-   char name[32];
-   uint32_t type;
-   uint32_t heap_id;
-   uint32_t reserved[3];
-};
-struct kbase_ion_heap_query {
-   uint32_t cnt;
-   uint32_t reserved0;
-   uint64_t heaps;
-   uint32_t reserved1;
-   uint32_t reserved2;
-};
-#define KBASE_ION_IOC_ALLOC      _IOWR('I', 0, struct kbase_ion_alloc)
-#define KBASE_ION_IOC_HEAP_QUERY _IOWR('I', 8, struct kbase_ion_heap_query)
-
 #include "pan_kmod_backend.h"
 #include "pan_props.h"
-#include "pan_trace.h"
+#include "pan_v9_trace.h"
 
 /* Forward declaration — the full definition is at the end of this file. */
 const struct pan_kmod_ops kbase_kmod_ops;
@@ -102,73 +71,11 @@ const struct pan_kmod_ops kbase_kmod_ops;
  * Internal device / BO / VM objects
  * ---------------------------------------------------------------------- */
 
-/* JM submission ported from FristOneRR-Panvk-Source (MIT) */
-
-struct base_jd_udata {
-   __u64 blob[2];
-};
-
-struct base_jd_atom {
-   __u64 jc;
-   struct base_jd_udata udata;
-   __u64 extres_list;
-   __u16 nr_extres;
-   __u8 jit_id[2];
-   struct {
-      __u8 atom_id;
-      __u8 dependency_type;
-   } pre_dep[2];
-   __u8 atom_number;
-   __u8 prio;
-   __u8 device_nr;
-   __u8 jobslot;
-   __u32 core_req;
-   __u8 renderpass_id;
-   __u8 padding[15];
-};
-
-/* JM-only memory flag (mali_base_jm_kernel.h); CSF reserves bit 20. */
-#define KBASE_JM_MEM_TILER_ALIGN_TOP ((uint64_t)1 << 20)
-
-#define BASE_JD_EVENT_DONE     0x01
-#define BASE_JD_EVENT_ERR_MASK 0x40
-
-struct base_jd_event_v2 {
-   __u32 event_code;
-   __u8 atom_number;
-   __u8 padding[3];
-   struct base_jd_udata udata;
-};
-
-#define KBASE_MAX_ATOMS 256
-
-struct kbase_atom_slot {
-   uint64_t atom_number;
-   struct pan_kmod_bo *bos[8];
-   uint32_t nbo;
-   uint32_t core_req;
-   bool completed;
-   bool errored;
-   /* Counted in kbase_kmod_dev::busy_inflight (PANVK_GPU_STATS on JM). */
-   bool busy_counted;
-   uint32_t waiters;
-};
-
 struct kbase_kmod_dev {
    struct pan_kmod_dev base;
 
    /* True for the CSF flavour of kbase (arch >= 10), false for JM. */
    bool is_csf;
-
-   /* KBASE_GPUPROP_RAW_COHERENCY_MODE, the system coherency kbase selected
-    * (DRM_PANTHOR_GPU_COHERENCY_* values), or KBASE_COHERENCY_UNREPORTED. */
-   uint32_t coherency_mode;
-
-   /* PANVK_KBASE_COHERENT_POOLS=1 on a CSF device with ACE-Lite or ACE:
-    * CPU-cached allocations ask for BASE_MEM_COHERENT_SYSTEM
-    * (kbase_kmod_bo_alloc()). kbase_coherent_pools_off() clears it if the
-    * kernel drops the flag or fails such an allocation. */
-   bool coherent_pools;
 
    /* CSF interface information (CSF only), queried from
     * KBASE_IOCTL_CS_GET_GLB_IFACE and stored in the panthor uAPI layout
@@ -189,33 +96,12 @@ struct kbase_kmod_dev {
 
    /* Android dma-heap used for BOs which need to be shared with WSI. */
    int dma_heap_fd;
-   /* system-uncached heap for the BOs without WB_MMAP on a GPU without IO
-    * coherency (PANVK_KBASE_UNCACHED_HEAP), or -1. */
-   int dma_heap_uncached_fd;
-   /* CSF, no IO coherency and no uncached heap: PANVK_KBASE_IMPORT_SYNC
-    * default (clean CPU-mapped imports before each submit). */
-   bool csf_import_sync;
-
-   /* Kernels without dma-heap (4.14/5.4 ION) use /dev/ion through the same
-    * fd field; ion_heap_mask is the system heap id mask. */
-   bool heap_is_ion;
-   uint32_t ion_heap_mask;
+   int dma_heap_cached_fd;
 
    /* Set when the CSF notification stream reports a queue-group error.
     * Vulkan queue status queries use this latch instead of invalidating and
     * reading every GPU subqueue context on every submission. */
    uint32_t csf_error;
-
-   /* CS_QUEUE_GROUP_CREATE / CS_TILER_HEAP_INIT layout (ioctl size in
-    * bytes) that the kernel accepted first; 0 until then. */
-   uint32_t group_create_layout;
-   uint32_t heap_init_layout;
-
-   /* Allocation ioctl that first succeeded (KBASE_MEM_ALLOC_PATH_*); 0
-    * until then. */
-   uint32_t mem_alloc_path;
-#define KBASE_MEM_ALLOC_PATH_EX     1
-#define KBASE_MEM_ALLOC_PATH_LEGACY 2
 
    /* A persistent kernel CPU queue turns GPU timeline writes into pollable
     * sync_file fences.  At most one CQS wait is pending on this queue. */
@@ -228,34 +114,6 @@ struct kbase_kmod_dev {
       uint64_t target_minus_one;
       int fence_fd;
    } kcpu;
-
-   struct {
-      simple_mtx_t lock;
-      base_kcpu_queue_id id;
-      bool valid;
-   } kcpu_export;
-
-   simple_mtx_t atoms_lock;
-   simple_mtx_t atoms_read_lock;
-   /* JM GPU stats (kbase_kmod_jm_busy_ns()), under atoms_lock: time with at
-    * least one atom of this context submitted and not yet completed. */
-   bool busy_track;
-   uint32_t busy_inflight;
-   uint64_t busy_start_ns, busy_ns;
-   struct kbase_atom_slot atoms[KBASE_MAX_ATOMS];
-   uint64_t next_atom_number;
-   unsigned atom_stride;
-   /* Stock base_jd_atom (stride 64): a u64 seq_nr precedes our atom. */
-   bool atom_seq_nr;
-   uint32_t last_event_code[KBASE_MAX_ATOMS];
-   bool atom_failed[KBASE_MAX_ATOMS];
-   uint64_t last_done_atom_ctx[KBASE_MAX_ATOMS];
-   uint32_t last_done_code_ctx[KBASE_MAX_ATOMS];
-
-   /* v9 JM: CPU-mapped dma-buf imports the kernel did not make coherent
-    * (kbase_kmod_jm_clean_imports()). */
-   simple_mtx_t nc_lock;
-   struct list_head nc_bos;
 };
 
 struct kbase_kmod_vm {
@@ -268,10 +126,22 @@ struct kbase_kmod_vm {
 struct kbase_kmod_bo {
    struct pan_kmod_bo base;
 
+   uint64_t initial_commit;
+
+   /* Counted in kbase_mem_stats (native allocations only). */
+   bool stats_counted;
+   /* Grow-on-fault region: committed size is queried by PANVK_MEM_PROF. */
+   bool growable;
+   /* LAZY_COMMIT buffer that got fully backed for CPU access. */
+   bool fully_committed;
+   struct list_head grow_link;
+   /* PATCH: fault diagnostics, see kbase_diag_tracking(). */
+   bool diag_tracked;
+   struct list_head diag_link;
+
    /* GPU virtual address.  For SAME_VA allocations this equals the CPU
     * mapping address; for EXEC_VA-zone allocations it is the address
-    * returned by KBASE_IOCTL_MEM_ALLOC; for NEED_MMAP (non-SAME_VA)
-    * dma-heap imports it is req.out.gpu_va with a separate CPU mapping. */
+    * returned by KBASE_IOCTL_MEM_ALLOC. */
    uint64_t gpu_va;
 
    /* CPU mapping established at allocation time, valid for the whole BO
@@ -295,16 +165,6 @@ struct kbase_kmod_bo {
    /* Whether this is a SAME_VA region (freed by munmap()) or a zone
     * region (freed by KBASE_IOCTL_MEM_FREE). */
    bool same_va;
-
-   /* Whether the kernel reported BASE_MEM_COHERENT_SYSTEM for this region.
-    * Coherent regions need no KBASE_IOCTL_MEM_SYNC (which this DDK rejects
-    * for dma-heap imports with EINVAL); the kernel keeps CPU/GPU coherent.
-    */
-   bool cpu_gpu_coherent;
-
-   /* On kbase_kmod_dev::nc_bos (nc_link valid). */
-   bool nc_listed;
-   struct list_head nc_link;
 };
 
 bool
@@ -313,26 +173,8 @@ kbase_kmod_supports_dmabuf(const struct pan_kmod_dev *dev)
    const struct kbase_kmod_dev *kbase_dev =
       container_of(dev, const struct kbase_kmod_dev, base);
 
-   return kbase_dev->dma_heap_fd >= 0;
+   return kbase_dev->dma_heap_fd >= 0 || kbase_dev->dma_heap_cached_fd >= 0;
 }
-
-uint64_t
-kbase_kmod_page_size(void)
-{
-   static uint64_t page_size;
-
-   if (!page_size) {
-      long ps = sysconf(_SC_PAGESIZE);
-      page_size = ps > 0 ? (uint64_t)ps : 4096;
-   }
-   return page_size;
-}
-
-/* The uAPI headers spell the special mmap handles with a 4 KiB page shift;
- * the kernel compares them in its own PAGE_SHIFT units.  Single-page
- * mmap()/munmap() lengths of 4096 need no scaling: the kernel rounds the
- * length up to PAGE_SIZE. */
-#define KBASE_MMAP_HANDLE(h) (((h) >> 12) * kbase_kmod_page_size())
 
 /* -------------------------------------------------------------------------
  * GPU properties blob parsing helpers
@@ -414,27 +256,6 @@ kbase_get_gpuprops(int fd, size_t *out_size)
 
    *out_size = size;
    return buf;
-}
-
-/* kbase_kmod_dev::coherency_mode when the props blob has no
- * KBASE_GPUPROP_RAW_COHERENCY_MODE. */
-#define KBASE_COHERENCY_UNREPORTED UINT32_MAX
-
-static const char *
-kbase_coherency_mode_str(uint32_t mode)
-{
-   switch (mode) {
-   case DRM_PANTHOR_GPU_COHERENCY_ACE_LITE:
-      return "ACE-Lite";
-   case DRM_PANTHOR_GPU_COHERENCY_ACE:
-      return "ACE";
-   case DRM_PANTHOR_GPU_COHERENCY_NONE:
-      return "none";
-   case KBASE_COHERENCY_UNREPORTED:
-      return "not reported";
-   default:
-      return "unknown";
-   }
 }
 
 static void
@@ -539,88 +360,38 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
       }
    }
 
-   /* Coherency: KBASE_GPUPROP_RAW_COHERENCY_MODE is the coherency mode kbase
-    * selected (base_gpu_props::coherency_mode), not the supported ones, in
-    * the COHERENCY_ENABLE encoding panthor and panfrost report too:
-    * 0 = ACE-Lite, 1 = ACE, 31 = none.
+   /* Coherency: kbase raw coherency mode.
+    * 0 = none, 1 = ACE-Lite, 2 = ACE.
     *
     * In pan_kmod, is_io_coherent means explicit CPU cache maintenance can be
     * skipped for WB_MMAP BOs. That is not true for this kbase backend: kbase
     * cached CPU mappings still need KBASE_IOCTL_MEM_SYNC before GPU access and
-    * after GPU writes, unless the region itself is BASE_MEM_COHERENT_SYSTEM.
+    * after GPU writes.
     */
-   const uint64_t coherency_raw = kbase_gpuprop_get(
-      buf, buf_size, KBASE_GPUPROP_RAW_COHERENCY_MODE, UINT64_MAX);
-   kbase_dev->coherency_mode = coherency_raw == UINT64_MAX
-                                  ? KBASE_COHERENCY_UNREPORTED
-                                  : (uint32_t)coherency_raw;
+   uint32_t coherency_mode = (uint32_t)kbase_gpuprop_get(
+      buf, buf_size, KBASE_GPUPROP_RAW_COHERENCY_MODE, 0);
    props->is_io_coherent = false;
 
-   /* Timestamp: expose if gpu_id is non-zero (safe assumption). */
    props->gpu_can_query_timestamp = (props->gpu_id != 0);
-
-   /* timestamp_device_coherent (shaderDeviceClock) says the GPU timestamp
-    * reaches the shader cores, so a device-scope clock read (LD_GCLK
-    * SYSTEM_TIMESTAMP) runs and agrees across cores: panfrost asks for it
-    * with the cycle-count job requirement, panthor 1.6 sets GLB_COUNTER_EN.
-    * The coherency mode does not tell that, and 114 read it as "0 = none",
-    * so the clock was advertised with COHERENCY_NONE and hidden with
-    * ACE-Lite or an unreported mode (the shaderDeviceClock split between the
-    * G615 MC2 phones and the MC6 dev device). Nothing in this backend starts
-    * the counter for shaders: JM atoms only run it with PERMON (timestamp
-    * queries), and kbase does not report whether the CSF firmware got
-    * GLB_COUNTER_EN. So the device scope is not advertised; the subgroup
-    * scope is unchanged. PANVK_KBASE_STRICT_DEVICE_CLOCK=0 = 114 (coherency
-    * mode != 0, an unreported mode reads as 0). */
-   const bool strict_clock =
-      debug_get_bool_option("PANVK_KBASE_STRICT_DEVICE_CLOCK", true);
-   const uint32_t mode_114 =
-      kbase_dev->coherency_mode == KBASE_COHERENCY_UNREPORTED
-         ? 0
-         : kbase_dev->coherency_mode;
-   props->timestamp_device_coherent = !strict_clock && mode_114 != 0;
-
-   /* Perf review B2, opt-in until a device A/B passes. With ACE-Lite or ACE
-    * the GPU can snoop the CPU caches for regions allocated
-    * BASE_MEM_COHERENT_SYSTEM, and the CPU caches see the GPU's writes, so
-    * the CPU cache maintenance on the CPU-cached BOs (command buffer CS and
-    * descriptor pools, descriptor pools, device pools, HOST_CACHED memory)
-    * is not needed: such BOs get PAN_KMOD_BO_FLAG_IO_COHERENT, which makes
-    * pan_kmod_queue_bo_map_sync() return early, and MEM_SYNC already skips
-    * them. kbase drops the flag on a system that is not coherent; the
-    * allocation checks the returned flags per BO. CSF only for now. */
-   const bool pools_wanted =
-      debug_get_bool_option("PANVK_KBASE_COHERENT_POOLS", false);
-   kbase_dev->coherent_pools =
-      pools_wanted && kbase_dev->is_csf &&
-      (kbase_dev->coherency_mode == DRM_PANTHOR_GPU_COHERENCY_ACE_LITE ||
-       kbase_dev->coherency_mode == DRM_PANTHOR_GPU_COHERENCY_ACE);
-
-   /* One line with what the kernel reports, so a device log shows the mode
-    * the cache-maintenance work has to rely on. */
-   mesa_logi("kbase: coherency mode %u (%s), shaderDeviceClock %s (%s), "
-             "coherent pools %s",
-             kbase_dev->coherency_mode,
-             kbase_coherency_mode_str(kbase_dev->coherency_mode),
-             props->timestamp_device_coherent ? "on" : "off",
-             strict_clock ? "strict, PANVK_KBASE_STRICT_DEVICE_CLOCK=0 = 114"
-                          : "114 rule, coherency mode != 0",
-             kbase_dev->coherent_pools
-                ? "requested (PANVK_KBASE_COHERENT_POOLS=1)"
-             : pools_wanted
-                ? "off (PANVK_KBASE_COHERENT_POOLS=1 needs CSF and ACE-Lite "
-                  "or ACE)"
-                : "off (PANVK_KBASE_COHERENT_POOLS=1 enables)");
-
+   props->timestamp_device_coherent = (coherency_mode != 0);
    props->timestamp_frequency = 0;
+   if (!kbase_dev->is_csf && pan_arch(props->gpu_id) == 9) {
+      props->gpu_can_query_timestamp = false;
 #if defined(__aarch64__)
-   uint64_t cntfrq;
-   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
-   props->timestamp_frequency = cntfrq;
+      uint64_t frequency;
+      __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+      union kbase_ioctl_get_cpu_gpu_timeinfo req = {
+         .in.request_flags = BASE_TIMEINFO_TIMESTAMP_FLAG,
+      };
+      if (frequency &&
+          ioctl(kbase_dev->base.fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &req) == 0 &&
+          req.out.timestamp) {
+         props->gpu_can_query_timestamp = true;
+         props->timestamp_frequency = frequency;
+         props->timestamp_cycles_to_ns_factor = 1000000000.0 / frequency;
+      }
 #endif
-   if (props->timestamp_frequency)
-      props->timestamp_cycles_to_ns_factor =
-         1000000000.0 / props->timestamp_frequency;
+   }
 
    /* Priorities: kbase currently only advertises medium. */
    props->allowed_group_priorities_mask =
@@ -639,211 +410,11 @@ kbase_dev_query_props(struct kbase_kmod_dev *kbase_dev,
                                 PAN_KMOD_BO_FLAG_NO_MMAP |
                                 PAN_KMOD_BO_FLAG_WB_MMAP |
                                 PAN_KMOD_BO_FLAG_GPU_UNCACHED |
-                                PAN_KMOD_BO_FLAG_CSF_EVENT;
+                                PAN_KMOD_BO_FLAG_CSF_EVENT |
+                                PAN_KMOD_BO_FLAG_LAZY_COMMIT;
 
-   /* NO_ZERO skips 041's clear of the committed pages.
-    * PANVK_KBASE_ZERO_ALL=1 clears every BO again (114). */
-   if (!debug_get_bool_option("PANVK_KBASE_ZERO_ALL", false))
-      props->supported_bo_flags |= PAN_KMOD_BO_FLAG_NO_ZERO;
-}
-
-/* jm-v7 109: GPU timestamp frequency calibration.
- *
- * timestamp_frequency is the CPU's cntfrq_el0, which assumes the GPU
- * TIMESTAMP register counts the system counter. The FTL Galaxy A31
- * (MT6768, Mali-G52 MC2) GPU counter runs at twice that (GPU timestamp
- * deltas were 2.0x the wall time). KBASE_IOCTL_GET_CPU_GPU_TIMEINFO
- * returns the GPU TIMESTAMP register (the counter the GPU writes for
- * timestamp queries) and the kernel's monotonic time, sampled together.
- * Three samples PANVK_KBASE_TS_CAL_MS apart give two rate estimates; they
- * must agree within 2 % (a counter that stalled across a power transition
- * would not), and the result is used only when it is more than 10 % away
- * from cntfrq. A result within 3 % of cntfrq x 2^k (k = -2..2, k != 0)
- * snaps to it.
- *
- * PANVK_KBASE_TS_CALIBRATE: unset = JM only, and only a counter faster
- * than cntfrq is taken; 0 = off (cntfrq always); 1 = JM and CSF, faster
- * or slower. PANVK_KBASE_TS_CAL_MS = window (default 5 ms, 1-1000).
- */
-static bool
-kbase_ts_sample(int fd, uint64_t *ts, uint64_t *ns)
-{
-   union kbase_ioctl_get_cpu_gpu_timeinfo req = {
-      .in.request_flags =
-         BASE_TIMEINFO_MONOTONIC_FLAG | BASE_TIMEINFO_TIMESTAMP_FLAG,
-   };
-
-   if (ioctl(fd, KBASE_IOCTL_GET_CPU_GPU_TIMEINFO, &req))
-      return false;
-
-   *ts = req.out.timestamp;
-   *ns = req.out.sec * 1000000000ull + req.out.nsec;
-   return true;
-}
-
-/* jm-v7 110: cntfrq_el0 reads 0 on some SoCs (FTL Galaxy S9, Exynos
- * 9810: the firmware does not program CNTFRQ and the kernel takes the
- * arch-timer rate from the device tree). timestamp_frequency is then 0 and
- * timestampPeriod was 0 with timestamps still advertised. The rate is then
- * measured with the same samples, whatever PANVK_KBASE_TS_CALIBRATE says
- * (except 0) and on CSF too, retried once with a 4x window, and snapped to
- * the nearest common SoC timer rate within 3 % (else rounded to 1 kHz). If
- * no stable rate comes out, gpu_can_query_timestamp is cleared, so
- * timestampValidBits = 0 and timestampComputeAndGraphics = false instead of
- * timestamp queries with period 0. Every return path logs one line.
- */
-static const double kbase_ts_common_rates[] = {
-   13e6, 19.2e6, 24e6, 25e6, 26e6, 38.4e6, 50e6, 52e6, 100e6,
-};
-
-/* 0 = ok (*meas, f[2] set), else a short reason. */
-static const char *
-kbase_ts_measure(int fd, int ms, double *meas, double f[2], int *eno)
-{
-   /* Poll every ~100 us rather than sleep: each TIMEINFO keeps the GPU
-    * powered (kbase_pm_context_active), so a counter that would stop while
-    * the GPU is off cannot skew the window.
-    */
-   uint64_t ts[3], ns[3];
-   for (unsigned i = 0; i < 3; i++) {
-      unsigned polls = 0;
-      do {
-         if (polls++) {
-            struct timespec d = { .tv_nsec = 100000 };
-            while (nanosleep(&d, &d) && errno == EINTR)
-               ;
-         }
-         if (!kbase_ts_sample(fd, &ts[i], &ns[i])) {
-            *eno = errno;
-            return "TIMEINFO failed";
-         }
-      } while (i && ns[i] < ns[i - 1] + (uint64_t)ms * 1000000ull &&
-               polls < 100000);
-   }
-
-   for (unsigned i = 0; i < 2; i++) {
-      if (ns[i + 1] <= ns[i] || ts[i + 1] <= ts[i])
-         return "counter not advancing";
-      f[i] = (double)(ts[i + 1] - ts[i]) * 1e9 / (double)(ns[i + 1] - ns[i]);
-   }
-
-   *meas = (f[0] + f[1]) / 2.0;
-   if (fabs(f[0] - f[1]) > 0.02 * *meas || *meas < 1e6 || *meas > 1e9)
-      return "unstable";
-   return NULL;
-}
-
-static void
-kbase_ts_set_frequency(struct pan_kmod_dev_props *props, uint64_t freq)
-{
-   props->timestamp_frequency = freq;
-   props->timestamp_cycles_to_ns_factor = 1000000000.0 / freq;
-}
-
-static void
-kbase_calibrate_timestamp_frequency(int fd, bool is_csf,
-                                    struct pan_kmod_dev_props *props)
-{
-   const char *env = getenv("PANVK_KBASE_TS_CALIBRATE");
-   const int mode = (env && env[0]) ? atoi(env) : -1;
-   const bool no_cntfrq = !props->timestamp_frequency;
-
-   if (!props->gpu_can_query_timestamp) {
-      mesa_logi("kbase: timestamp calibration: no GPU timestamps (gpu_id 0)");
-      return;
-   }
-   if (mode == 0) {
-      mesa_logi("kbase: timestamp calibration off (PANVK_KBASE_TS_CALIBRATE=0): "
-                "cntfrq %" PRIu64 " Hz%s", props->timestamp_frequency,
-                no_cntfrq ? ", timestampPeriod 0" : "");
-      return;
-   }
-   if (mode < 0 && is_csf && !no_cntfrq) {
-      mesa_logi("kbase: timestamp calibration: CSF, keeping cntfrq %" PRIu64
-                " Hz (PANVK_KBASE_TS_CALIBRATE=1 = measure)",
-                props->timestamp_frequency);
-      return;
-   }
-
-   const char *ms_env = getenv("PANVK_KBASE_TS_CAL_MS");
-   int ms = (ms_env && ms_env[0]) ? atoi(ms_env) : 5;
-   if (ms < 1 || ms > 1000)
-      ms = 5;
-
-   double meas = 0, f[2] = { 0, 0 };
-   int eno = 0;
-   const char *err = kbase_ts_measure(fd, ms, &meas, f, &eno);
-   if (err && no_cntfrq) {
-      const int ms2 = MIN2(ms * 4, 1000);
-      mesa_logi("kbase: timestamp calibration: cntfrq_el0 is 0 and the %d ms "
-                "measurement failed (%s, %.0f / %.0f Hz), retrying with %d ms",
-                ms, err, f[0], f[1], ms2);
-      eno = 0;
-      err = kbase_ts_measure(fd, ms2, &meas, f, &eno);
-   }
-
-   if (err) {
-      if (no_cntfrq) {
-         props->gpu_can_query_timestamp = false;
-         mesa_logw("kbase: timestamp calibration: cntfrq_el0 is 0 and the "
-                   "GPU counter rate is unknown (%s%s%s, %.0f / %.0f Hz): "
-                   "timestamps not advertised", err, eno ? ": " : "",
-                   eno ? strerror(eno) : "", f[0], f[1]);
-      } else {
-         mesa_logi("kbase: timestamp calibration: %s%s%s (%.0f / %.0f Hz), "
-                   "keeping %" PRIu64 " Hz", err, eno ? ": " : "",
-                   eno ? strerror(eno) : "", f[0], f[1],
-                   props->timestamp_frequency);
-      }
-      return;
-   }
-
-   if (no_cntfrq) {
-      uint64_t freq = (uint64_t)(meas / 1000.0 + 0.5) * 1000;
-      double best = 0.03;
-      for (unsigned i = 0; i < ARRAY_SIZE(kbase_ts_common_rates); i++) {
-         const double r = kbase_ts_common_rates[i];
-         const double d = fabs(meas - r) / r;
-         if (d <= best) {
-            best = d;
-            freq = (uint64_t)(r + 0.5);
-         }
-      }
-      mesa_logw("kbase: cntfrq_el0 is 0; GPU timestamp counter measured at "
-                "%.0f Hz (%.0f / %.0f): using %" PRIu64 " Hz "
-                "(PANVK_KBASE_TS_CALIBRATE=0 = period 0)", meas, f[0], f[1],
-                freq);
-      kbase_ts_set_frequency(props, freq);
-      return;
-   }
-
-   const double cpu = (double)props->timestamp_frequency;
-
-   /* Default: only a faster GPU counter (the A31 case). A slower reading
-    * could also be a counter that pauses, so it needs =1.
-    */
-   if (fabs(meas - cpu) <= 0.10 * cpu || (mode < 0 && meas < cpu)) {
-      mesa_logi("kbase: timestamp calibration: %.0f Hz, keeping cntfrq "
-                "%" PRIu64 " Hz", meas, props->timestamp_frequency);
-      return;
-   }
-
-   uint64_t freq = (uint64_t)(meas + 0.5);
-   for (int k = -2; k <= 2; k++) {
-      if (!k)
-         continue;
-      const double snap = k > 0 ? cpu * (1 << k) : cpu / (1 << -k);
-      if (fabs(meas - snap) <= 0.03 * snap) {
-         freq = (uint64_t)(snap + 0.5);
-         break;
-      }
-   }
-
-   mesa_logw("kbase: GPU timestamp counter measured at %.0f Hz (%.0f / "
-             "%.0f), cntfrq %" PRIu64 " Hz: using %" PRIu64 " Hz "
-             "(PANVK_KBASE_TS_CALIBRATE=0 = cntfrq)", meas, f[0], f[1],
-             props->timestamp_frequency, freq);
-   kbase_ts_set_frequency(props, freq);
+   if (!kbase_dev->is_csf && pan_arch(props->gpu_id) == 9)
+      props->supported_bo_flags |= PAN_KMOD_BO_FLAG_TILER_HEAP;
 }
 
 /* -------------------------------------------------------------------------
@@ -899,14 +470,12 @@ kbase_query_csif_info(int fd, struct drm_panthor_csif_info *csif)
     * and the scoreboard slot count in [15:8], but the encoding is not
     * reliable across kbase/firmware versions (a Pixel 7 kbase 1.38
     * reports a work register value that underflows the register file the
-    * CS compiler was designed for).  Like panthor, read WORK_REGS, but
-    * sanity-check it: shipping CSF parts have 96 (v10/v11) or 128 (v12+)
-    * CS registers, 4 of them unpreserved.  Resolve implausible counts once
-    * the architecture is known.  Only trust the scoreboard count when it
+    * CS compiler was designed for).  Mirror the panthor kernel driver
+    * instead, which hardcodes 96 CS registers with 4 unpreserved ones on
+    * all shipping CSF parts, and only trust the scoreboard count when it
     * is in the plausible [PANVK-supported] 1..16 range. */
    uint32_t stream_features = streams[0].features;
    uint32_t scoreboard_slot_count = (stream_features >> 8) & 0xff;
-   uint32_t cs_reg_count = (stream_features & 0xff) + 1;
 
    mesa_logd("kbase: GLB iface: version 0x%x, features 0x%x, %u groups, "
              "%u streams (stream 0: features 0x%x, group 0: %u streams, "
@@ -918,7 +487,7 @@ kbase_query_csif_info(int fd, struct drm_panthor_csif_info *csif)
    *csif = (struct drm_panthor_csif_info){
       .csg_slot_count = group_num,
       .cs_slot_count = groups[0].stream_num,
-      .cs_reg_count = cs_reg_count,
+      .cs_reg_count = 96,
       .scoreboard_slot_count =
          (scoreboard_slot_count - 1) < 16 ? scoreboard_slot_count : 8,
       /* Number of CS registers the FW may clobber; matches panthor's
@@ -960,113 +529,74 @@ kbase_kmod_get_flush_id(const struct pan_kmod_dev *dev)
  * CSF queue group / queue / tiler heap primitives
  * ---------------------------------------------------------------------- */
 
-/* Endpoint masks/maxes match what panfork uses on all CSF parts: a single
- * tiler unit, all fragment/compute endpoints.  Priority 0 is
- * BASE_QUEUE_GROUP_PRIORITY_HIGH: resist CSG rotation so the Pixel kbase
- * off-slot heap-reclaim shrinker cannot empty our tiler heaps under memory
- * pressure.  Tiler heap growth is serviced by the kernel OOM path.  At
- * max_chunks kbase terminates the group, unless csi_handlers has
- * BASE_CSF_TILER_OOM_EXCEPTION_FLAG: it then answers with a NULL chunk and
- * the firmware raises TILER_OOM on the CS that registered the incremental
- * rendering handler (jm-v7-wip 0161: the fragment CS, same group as the
- * vertex/tiler CS).  The 1_6 layout has no csi_handlers. */
-#define KBASE_GROUP_CREATE_IN(cs_count)                                        \
-   .tiler_mask = 1, .fragment_mask = ~0ull, .compute_mask = ~0ull,            \
-   .cs_min = (cs_count), .priority = 0, .tiler_max = 1, .fragment_max = 64,   \
-   .compute_max = 64
-
-static int
-kbase_csf_group_create_ioctl(int fd, unsigned layout, bool fault_report,
-                             uint32_t cs_queue_count, uint8_t csi_handlers,
-                             uint32_t *group_handle)
+int
+kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint32_t cs_queue_count,
+                            uint32_t *group_handle)
 {
-   STATIC_ASSERT(sizeof(union kbase_ioctl_cs_queue_group_create_1_6) == 32);
    STATIC_ASSERT(sizeof(union kbase_ioctl_cs_queue_group_create_1_18) == 40);
    STATIC_ASSERT(sizeof(union kbase_ioctl_cs_queue_group_create) == 112);
 
-   if (layout == 112) {
-      /* uAPI 1.25+: ask for recoverable CS faults through read(). */
+   /* Endpoint masks/maxes match what panfork uses on all CSF parts:
+    * a single tiler unit, all fragment/compute endpoints.  Tiler heap growth
+    * is serviced by the kernel OOM path, so no application CSI exception
+    * handler is requested (BASE_CSF_TILER_OOM_EXCEPTION_FLAG was tried and
+    * confirmed ineffective on this kernel: the group is terminated on an
+    * unhandled OOM regardless).  On uAPI 1.25+ use the current ioctl layout
+    * to ask the kernel to report recoverable CS faults through read(). */
+   if (pan_kmod_driver_version_at_least(&dev->driver, 1, 25)) {
       union kbase_ioctl_cs_queue_group_create req = {
-         .in = { KBASE_GROUP_CREATE_IN(cs_queue_count),
-                 .csi_handlers = csi_handlers,
-                 .cs_fault_report_enable = fault_report },
+         .in = {
+            .tiler_mask = 1,
+            .fragment_mask = ~0ull,
+            .compute_mask = ~0ull,
+            .cs_min = cs_queue_count,
+            .priority = 0, /* BASE_QUEUE_GROUP_PRIORITY_HIGH: resist CSG rotation so the
+                              * Pixel kbase off-slot heap-reclaim shrinker cannot
+                              * empty our tiler heaps under memory pressure. */
+            .tiler_max = 1,
+            .fragment_max = 64,
+            .compute_max = 64,
+            .cs_fault_report_enable = 1,
+         },
       };
-      if (ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req))
-         return -1;
-      *group_handle = req.out.group_handle;
-   } else if (layout == 40) {
-      union kbase_ioctl_cs_queue_group_create_1_18 req = {
-         .in = { KBASE_GROUP_CREATE_IN(cs_queue_count),
-                 .csi_handlers = csi_handlers },
-      };
-      if (ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &req))
-         return -1;
-      *group_handle = req.out.group_handle;
-   } else {
-      union kbase_ioctl_cs_queue_group_create_1_6 req = {
-         .in = { KBASE_GROUP_CREATE_IN(cs_queue_count) },
-      };
-      if (ioctl(fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req))
-         return -1;
-      *group_handle = req.out.group_handle;
-   }
-   return 0;
-}
 
-int
-kbase_kmod_csf_group_create(struct pan_kmod_dev *dev, uint32_t cs_queue_count,
-                            bool tiler_oom_handler, uint32_t *group_handle)
-{
-   struct kbase_kmod_dev *kbase_dev =
-      container_of(dev, struct kbase_kmod_dev, base);
-   const bool fault_report =
-      pan_kmod_driver_version_at_least(&dev->driver, 1, 25);
-   const uint8_t csi_handlers =
-      tiler_oom_handler && pan_kmod_driver_version_at_least(&dev->driver, 1, 12)
-         ? BASE_CSF_TILER_OOM_EXCEPTION_FLAG
-         : 0;
-   unsigned layouts[3], n;
-   int err = 0;
-
-   layouts[0] = p_atomic_read(&kbase_dev->group_create_layout);
-   n = layouts[0] ? 1
-                  : kbase_csf_group_create_layouts(dev->driver.version.major,
-                                                   dev->driver.version.minor,
-                                                   layouts);
-
-   /* The kernel's 1_6 compat handler drops csi_handlers (CSF 1.19-1.24
-    * kernels such as MediaTek 1.21 try 32 bytes first): try the layouts that
-    * carry the flag first. */
-   if (csi_handlers && n > 1 && layouts[0] == 32) {
-      memmove(layouts, layouts + 1, (n - 1) * sizeof(layouts[0]));
-      layouts[n - 1] = 32;
-   }
-
-   for (unsigned i = 0; i < n; i++) {
-      if (kbase_csf_group_create_ioctl(dev->fd, layouts[i], fault_report,
-                                       cs_queue_count, csi_handlers,
-                                       group_handle) == 0) {
-         if (p_atomic_cmpxchg(&kbase_dev->group_create_layout, 0,
-                              layouts[i]) == 0)
-            mesa_logi("kbase: queue_group_create layout=%u bytes, %u CS, "
-                      "csi_handlers 0x%x",
-                      layouts[i], cs_queue_count, csi_handlers);
+      if (ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &req) == 0) {
+         *group_handle = req.out.group_handle;
+         mesa_logd("kbase: created CSF group %u with CS fault reporting",
+                   *group_handle);
          return 0;
       }
 
-      /* Only a rejected layout (unknown ioctl size/nr, or a field the
-       * kernel refuses) is worth retrying with another layout. */
-      err = errno;
-      if (err != EINVAL && err != ENOTTY)
-         break;
-      if (i + 1 < n)
-         mesa_logw("kbase: CS_QUEUE_GROUP_CREATE layout=%u bytes failed: %s",
-                   layouts[i], strerror(err));
+      mesa_logw("kbase: current CS_QUEUE_GROUP_CREATE failed: %s; "
+                "falling back to the 1.6 ABI",
+                strerror(errno));
    }
 
-   mesa_loge("kbase: KBASE_IOCTL_CS_QUEUE_GROUP_CREATE failed: %s",
-             strerror(err));
-   return -1;
+   /* The legacy request remains the compatibility fallback and leaves tiler
+    * OOM handling in the kernel, matching panfork's working CSF path. */
+   union kbase_ioctl_cs_queue_group_create_1_6 req = {
+      .in = {
+         .tiler_mask = 1,
+         .fragment_mask = ~0ull,
+         .compute_mask = ~0ull,
+         .cs_min = cs_queue_count,
+         .priority = 0, /* BASE_QUEUE_GROUP_PRIORITY_HIGH: resist CSG rotation so the
+                              * Pixel kbase off-slot heap-reclaim shrinker cannot
+                              * empty our tiler heaps under memory pressure. */
+         .tiler_max = 1,
+         .fragment_max = 64,
+         .compute_max = 64,
+      },
+   };
+
+   if (ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_6, &req)) {
+      mesa_loge("kbase: KBASE_IOCTL_CS_QUEUE_GROUP_CREATE failed: %s",
+                strerror(errno));
+      return -1;
+   }
+
+   *group_handle = req.out.group_handle;
+   return 0;
 }
 
 static void
@@ -1087,7 +617,7 @@ kbase_log_csf_queue_error(const char *kind, uint8_t group_handle,
    }
 }
 
-static int
+static void
 kbase_log_csf_notification(struct pan_kmod_dev *dev,
                            const struct base_csf_notification *event)
 {
@@ -1095,18 +625,18 @@ kbase_log_csf_notification(struct pan_kmod_dev *dev,
 
    if (event->type == BASE_CSF_NOTIFICATION_EVENT) {
       mesa_logd("kbase: received CSF event notification");
-      return 0;
+      return;
    }
 
    if (event->type == BASE_CSF_NOTIFICATION_CPU_QUEUE_DUMP) {
       mesa_logw("kbase: received CSF CPU queue dump notification");
-      return 0;
+      return;
    }
 
    if (event->type != BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR) {
       mesa_logw("kbase: received unknown CSF notification type %u",
                 event->type);
-      return 0;
+      return;
    }
 
    struct kbase_kmod_dev *kbase_dev =
@@ -1116,8 +646,6 @@ kbase_log_csf_notification(struct pan_kmod_dev *dev,
    const uint8_t group_handle = event->payload.csg_error.handle;
    const struct base_gpu_queue_group_error *error =
       &event->payload.csg_error.error;
-
-   int error_type = error->error_type + 1;
 
    switch (error->error_type) {
    case BASE_GPU_QUEUE_GROUP_ERROR_FATAL: {
@@ -1165,7 +693,6 @@ kbase_log_csf_notification(struct pan_kmod_dev *dev,
                 error->error_type);
       break;
    }
-   return error_type;
 }
 
 void
@@ -1213,7 +740,7 @@ kbase_kmod_csf_queue_bind(struct pan_kmod_dev *dev, uint32_t group_handle,
       goto err_term_queue;
    }
 
-   void *user_io = mmap(NULL, BASEP_QUEUE_NR_MMAP_USER_PAGES * kbase_kmod_page_size(),
+   void *user_io = mmap(NULL, BASEP_QUEUE_NR_MMAP_USER_PAGES * 4096,
                         PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
                         bind.out.mmap_handle);
    if (user_io == MAP_FAILED) {
@@ -1239,7 +766,7 @@ kbase_kmod_csf_queue_term(struct pan_kmod_dev *dev, uint64_t ringbuf_va,
                           void *user_io)
 {
    if (user_io)
-      munmap(user_io, BASEP_QUEUE_NR_MMAP_USER_PAGES * kbase_kmod_page_size());
+      munmap(user_io, BASEP_QUEUE_NR_MMAP_USER_PAGES * 4096);
 
    struct kbase_ioctl_cs_queue_terminate term = {
       .buffer_gpu_addr = ringbuf_va,
@@ -1266,67 +793,8 @@ kbase_kmod_csf_queue_kick(struct pan_kmod_dev *dev, uint64_t ringbuf_va)
    return 0;
 }
 
-/* PANVK_KBASE_WAIT_STATS=1 (diagnostics, off by default): once a second, one
- * line over the CSF notification waits of that second: how many, how many
- * slept a whole 20 ms slice without a notification (a late or missed
- * wakeup), their mean and longest time, and whether KCPU fence waits are on. */
-static int kbase_kmod_csf_wait_event_raw(struct pan_kmod_dev *dev,
-                                         int64_t timeout_ns);
-
-static struct {
-   simple_mtx_t lock;
-   int on; /* -1 = not read yet */
-   uint64_t start_ns, n, full_slices, sum_ns, max_ns;
-} kbase_wait_stats = { .lock = SIMPLE_MTX_INITIALIZER, .on = -1 };
-
-static void
-kbase_wait_stats_add(struct pan_kmod_dev *dev, uint64_t t0, int64_t timeout_ns,
-                     bool timed_out)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   const uint64_t now = os_time_get_nano(), d = now - t0;
-
-   simple_mtx_lock(&kbase_wait_stats.lock);
-   if (!kbase_wait_stats.start_ns)
-      kbase_wait_stats.start_ns = t0;
-   kbase_wait_stats.n++;
-   kbase_wait_stats.sum_ns += d;
-   kbase_wait_stats.max_ns = MAX2(kbase_wait_stats.max_ns, d);
-   if (timed_out && timeout_ns >= 19000000)
-      kbase_wait_stats.full_slices++;
-   if (now - kbase_wait_stats.start_ns >= 1000000000ull) {
-      mesa_logi("kbase: wait-stats waits=%" PRIu64 " full_20ms_slices=%" PRIu64
-                " avg_ms=%.2f max_ms=%.2f kcpu=%d",
-                kbase_wait_stats.n, kbase_wait_stats.full_slices,
-                (double)kbase_wait_stats.sum_ns / 1e6 / kbase_wait_stats.n,
-                (double)kbase_wait_stats.max_ns / 1e6, kd->kcpu.valid);
-      kbase_wait_stats.start_ns = now;
-      kbase_wait_stats.n = kbase_wait_stats.full_slices = 0;
-      kbase_wait_stats.sum_ns = kbase_wait_stats.max_ns = 0;
-   }
-   simple_mtx_unlock(&kbase_wait_stats.lock);
-}
-
 int
 kbase_kmod_csf_wait_event(struct pan_kmod_dev *dev, int64_t timeout_ns)
-{
-   if (unlikely(kbase_wait_stats.on))  {
-      if (kbase_wait_stats.on < 0)
-         kbase_wait_stats.on =
-            debug_get_bool_option("PANVK_KBASE_WAIT_STATS", false);
-      if (kbase_wait_stats.on) {
-         const uint64_t t0 = os_time_get_nano();
-         int ret = kbase_kmod_csf_wait_event_raw(dev, timeout_ns);
-         kbase_wait_stats_add(dev, t0, timeout_ns, ret == 0 &&
-                              os_time_get_nano() - t0 >= (uint64_t)timeout_ns);
-         return ret;
-      }
-   }
-   return kbase_kmod_csf_wait_event_raw(dev, timeout_ns);
-}
-
-static int
-kbase_kmod_csf_wait_event_raw(struct pan_kmod_dev *dev, int64_t timeout_ns)
 {
    /* Block until the kernel has a CSF notification pending, then consume one
     * notification with read().  This is what drives kernel-side
@@ -1369,7 +837,9 @@ kbase_kmod_csf_wait_event_raw(struct pan_kmod_dev *dev, int64_t timeout_ns)
       return -1;
    }
 
-   return kbase_log_csf_notification(dev, &event);
+   kbase_log_csf_notification(dev, &event);
+
+   return 0;
 }
 
 static int
@@ -1400,7 +870,7 @@ kbase_kcpu_poll_fence(int fd, int64_t timeout_ns)
 
 int
 kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
-                          uint64_t target_minus_one, int64_t timeout_ns)
+                           uint64_t target_minus_one, int64_t timeout_ns)
 {
    struct kbase_kmod_dev *kbase_dev =
       container_of(dev, struct kbase_kmod_dev, base);
@@ -1442,9 +912,6 @@ kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
          goto out;
       } else {
          ret = kbase_kcpu_poll_fence(kbase_dev->kcpu.fence_fd, timeout_ns);
-         if (ret < 0) {
-            mesa_loge("kbase: kbase_kcpu_poll_fence (%d) failed: %s", __LINE__, strerror(errno));
-         }
          if (ret == 1) {
             close(kbase_dev->kcpu.fence_fd);
             kbase_dev->kcpu.fence_fd = -1;
@@ -1515,7 +982,6 @@ kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
       kbase_dev->kcpu.fence_fd = -1;
       kbase_dev->kcpu.pending = false;
    } else if (ret < 0) {
-      mesa_loge("kbase: kbase_kcpu_poll_fence failed: %s", strerror(errno));
       goto disable;
    }
    goto out;
@@ -1533,95 +999,11 @@ disable:
       ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &delete);
       kbase_dev->kcpu.valid = false;
    }
-   mesa_loge("kbase: kcpu queue disabled due to error");
    ret = -1;
 
 out:
    simple_mtx_unlock(&kbase_dev->kcpu.lock);
    return ret;
-}
-
-int
-kbase_kmod_csf_export_cqs64_fence(struct pan_kmod_dev *dev,
-                                  const uint64_t *addrs,
-                                  const uint64_t *targets_minus_one,
-                                  unsigned count)
-{
-   struct kbase_kmod_dev *kbase_dev =
-      container_of(dev, struct kbase_kmod_dev, base);
-   struct base_cqs_wait_operation_info waits[3] = {0};
-   struct base_fence fence = {
-      .basep = {
-         .fd = -1,
-         .stream_fd = -1,
-      },
-   };
-   struct base_kcpu_command commands[2] = {
-      {
-         .type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
-         .info.cqs_wait_operation = {
-            .objs = (uintptr_t)waits,
-            .nr_objs = count,
-         },
-      },
-      {
-         .type = BASE_KCPU_COMMAND_TYPE_FENCE_SIGNAL,
-         .info.fence = {
-            .fence = (uintptr_t)&fence,
-         },
-      },
-   };
-
-   if (!kbase_dev->is_csf) {
-      errno = ENOTSUP;
-      return -1;
-   }
-
-   if (count > ARRAY_SIZE(waits)) {
-      errno = EINVAL;
-      return -1;
-   }
-
-   for (unsigned i = 0; i < count; i++) {
-      if (addrs[i] & 15) {
-         errno = EINVAL;
-         return -1;
-      }
-      waits[i] = (struct base_cqs_wait_operation_info){
-         .addr = addrs[i],
-         .val = targets_minus_one[i],
-         .operation = BASEP_CQS_WAIT_OPERATION_GT,
-         .data_type = BASEP_CQS_DATA_TYPE_U64,
-      };
-   }
-
-   simple_mtx_lock(&kbase_dev->kcpu_export.lock);
-   if (!kbase_dev->kcpu_export.valid) {
-      struct kbase_ioctl_kcpu_queue_new create = {0};
-      if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_CREATE, &create)) {
-         simple_mtx_unlock(&kbase_dev->kcpu_export.lock);
-         return -1;
-      }
-      kbase_dev->kcpu_export.id = create.id;
-      kbase_dev->kcpu_export.valid = true;
-   }
-
-   for (unsigned i = count ? 0 : 1; i < 2; i++) {
-      struct kbase_ioctl_kcpu_queue_enqueue enqueue = {
-         .addr = (uintptr_t)&commands[i],
-         .nr_commands = 1,
-         .id = kbase_dev->kcpu_export.id,
-      };
-      if (ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_ENQUEUE, &enqueue)) {
-         simple_mtx_unlock(&kbase_dev->kcpu_export.lock);
-         return -1;
-      }
-   }
-   simple_mtx_unlock(&kbase_dev->kcpu_export.lock);
-
-   if (fence.basep.fd < 0)
-      errno = ENOENT;
-   return fence.basep.fd;
 }
 
 bool
@@ -1641,56 +1023,27 @@ kbase_kmod_csf_tiler_heap_create(struct pan_kmod_dev *dev,
                                  uint64_t *heap_ctx_va,
                                  uint64_t *first_chunk_va)
 {
-   STATIC_ASSERT(sizeof(union kbase_ioctl_cs_tiler_heap_init_1_13) == 16);
-   STATIC_ASSERT(sizeof(union kbase_ioctl_cs_tiler_heap_init) == 24);
-   struct kbase_kmod_dev *kbase_dev =
-      container_of(dev, struct kbase_kmod_dev, base);
-   unsigned layouts[2], n;
-   int err = 0;
+   /* The uAPI group_id is the physical memory group used for allocations,
+    * not the CS queue group handle. */
+   union kbase_ioctl_cs_tiler_heap_init req = {
+      .in = {
+         .chunk_size = chunk_size,
+         .initial_chunks = initial_chunks,
+         .max_chunks = max_chunks,
+         .target_in_flight = MIN2(target_in_flight, UINT16_MAX),
+         .group_id = mem_group_id,
+      },
+   };
 
-   layouts[0] = p_atomic_read(&kbase_dev->heap_init_layout);
-   n = layouts[0] ? 1
-                  : kbase_csf_tiler_heap_init_layouts(
-                       dev->driver.version.major, dev->driver.version.minor,
-                       layouts);
-
-   for (unsigned i = 0; i < n; i++) {
-      /* The uAPI group_id is the physical memory group used for
-       * allocations, not the CS queue group handle.  buf_desc_va = 0 is
-       * what the kernel's 1.13 compat handler passes. */
-      union kbase_ioctl_cs_tiler_heap_init req = {
-         .in = {
-            .chunk_size = chunk_size,
-            .initial_chunks = initial_chunks,
-            .max_chunks = max_chunks,
-            .target_in_flight = MIN2(target_in_flight, UINT16_MAX),
-            .group_id = mem_group_id,
-         },
-      };
-      const unsigned long cmd = layouts[i] == 24
-                                   ? KBASE_IOCTL_CS_TILER_HEAP_INIT
-                                   : KBASE_IOCTL_CS_TILER_HEAP_INIT_1_13;
-
-      /* Both layouts share the in/out prefix, so one buffer serves both. */
-      if (ioctl(dev->fd, cmd, &req) == 0) {
-         if (p_atomic_cmpxchg(&kbase_dev->heap_init_layout, 0, layouts[i]) == 0)
-            mesa_logi("kbase: tiler_heap_init layout=%u bytes", layouts[i]);
-         *heap_ctx_va = req.out.gpu_heap_va;
-         *first_chunk_va = req.out.first_chunk_va;
-         return 0;
-      }
-
-      err = errno;
-      if (err != EINVAL && err != ENOTTY)
-         break;
-      if (i + 1 < n)
-         mesa_logw("kbase: CS_TILER_HEAP_INIT layout=%u bytes failed: %s",
-                   layouts[i], strerror(err));
+   if (ioctl(dev->fd, KBASE_IOCTL_CS_TILER_HEAP_INIT, &req)) {
+      mesa_loge("kbase: KBASE_IOCTL_CS_TILER_HEAP_INIT failed: %s",
+                strerror(errno));
+      return -1;
    }
 
-   mesa_loge("kbase: KBASE_IOCTL_CS_TILER_HEAP_INIT failed: %s",
-             strerror(err));
-   return -1;
+   *heap_ctx_va = req.out.gpu_heap_va;
+   *first_chunk_va = req.out.first_chunk_va;
+   return 0;
 }
 
 void
@@ -1710,7 +1063,7 @@ uint64_t
 kbase_kmod_alias_create(struct pan_kmod_dev *dev, uint64_t bo_va,
                         uint64_t size, uint32_t nents)
 {
-   const uint64_t page_size = kbase_kmod_page_size();
+   const uint64_t page_size = 4096;
    uint64_t total = size * nents;
    struct base_mem_aliasing_info ai[4];
 
@@ -1787,244 +1140,6 @@ kbase_kmod_alias_destroy(struct pan_kmod_dev *dev, uint64_t va, uint64_t size,
    munmap((void *)(uintptr_t)va, size * nents);
 }
 
-int
-kbase_kmod_bo_set_evictable(struct pan_kmod_bo *bo, bool evictable)
-{
-   struct kbase_kmod_bo *kbase_bo =
-      container_of(bo, struct kbase_kmod_bo, base);
-
-   /* kbase only evicts native regions; growable ones are not fully
-    * committed. */
-   if (kbase_bo->dmabuf_fd >= 0 ||
-       (bo->flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT))
-      return -EINVAL;
-
-   struct kbase_ioctl_mem_flags_change req = {
-      .gpu_va = kbase_bo->gpu_va,
-      .flags = evictable ? BASE_MEM_DONT_NEED : 0,
-      .mask = BASE_MEM_DONT_NEED,
-   };
-   int ret = ioctl(bo->dev->fd, KBASE_IOCTL_MEM_FLAGS_CHANGE, &req);
-
-   if (evictable)
-      return ret ? -errno : 0;
-
-   /* Clearing DONT_NEED re-backs what the shrinker took, but kbase returns
-    * EINVAL for it on native regions (only imports get past the flags
-    * update that follows), so its result says nothing. MEM_COMMIT refuses
-    * DONT_NEED regions: committing every page succeeds only when the region
-    * is needed again, and grows it back if the re-backing fell short. */
-   struct kbase_ioctl_mem_commit commit = {
-      .gpu_addr = kbase_bo->gpu_va,
-      .pages = DIV_ROUND_UP(bo->size, kbase_kmod_page_size()),
-   };
-
-   return ioctl(bo->dev->fd, KBASE_IOCTL_MEM_COMMIT, &commit) ? -errno : 0;
-}
-
-/* struct base_jd_atom above is the kernel's base_jd_atom_v2 (56 bytes)
- * padded with zeros to 64.  Stock kbase reads stride 56 as base_jd_atom_v2
- * and stride 64 as base_jd_atom (a leading seq_nr, so our layout would be
- * read 8 bytes off), and refuses stride 72 with EINVAL before reading any
- * atom.  MediaTek kbase built with its GPU bandwidth monitor appends a u32
- * frame_nr to both structs: it accepts only stride 64, read as
- * base_jd_atom_v2 + frame_nr (our padding gives frame_nr 0), and 72.
- * Submitting one dependency-only atom at stride 72 tells them apart.
- * Probe from bmdhacks/malisx2 (MIT, src/kbase/jm.c). */
-static unsigned
-kbase_probe_atom_stride(int fd)
-{
-   STATIC_ASSERT(sizeof(struct base_jd_atom) == 64);
-   STATIC_ASSERT(sizeof(struct base_jd_event_v2) == 24);
-
-   /* seq_nr + base_jd_atom_v2 + frame_nr + tail padding (our zero pad). */
-   struct {
-      __u64 seq_nr;
-      struct base_jd_atom atom;
-   } probe = {
-      .atom = {
-         .udata = { .blob = { 0x6d616c6973783270ull, 0x61746f6d2d70726full } },
-         .atom_number = 255,
-      },
-   };
-   STATIC_ASSERT(sizeof(probe) == 72);
-   struct kbase_ioctl_job_submit sub = {
-      .addr = (uintptr_t)&probe,
-      .nr_atoms = 1,
-      .stride = sizeof(probe),
-   };
-
-   if (ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &sub) < 0) {
-      if (errno == EINVAL) {
-         mesa_logi("kbase: stock JM atom layout (stride 72 refused), stride 56");
-         return 56;
-      }
-      mesa_logw("kbase: JM atom layout probe failed (%s), stride 64",
-                strerror(errno));
-      return 64;
-   }
-
-   struct base_jd_event_v2 ev = { 0 };
-   ssize_t n = -1;
-   struct pollfd pfd = { .fd = fd, .events = POLLIN };
-   int ret;
-   do {
-      ret = poll(&pfd, 1, 1000);
-   } while (ret < 0 && errno == EINTR);
-   if (ret > 0 && (pfd.revents & POLLIN)) {
-      do {
-         n = read(fd, &ev, sizeof(ev));
-      } while (n < 0 && errno == EINTR);
-   }
-
-   if (n == (ssize_t)sizeof(ev) && ev.atom_number == 255 &&
-       ev.udata.blob[0] == probe.atom.udata.blob[0] &&
-       ev.udata.blob[1] == probe.atom.udata.blob[1])
-      mesa_logi("kbase: MediaTek JM atom layout (frame_nr), stride 64, "
-                "probe event 0x%x", ev.event_code);
-   else
-      mesa_logw("kbase: stride 72 accepted but the probe atom came back "
-                "as %u (n=%zd); unknown atom layout, stride 64",
-                ev.atom_number, n);
-   return 64;
-}
-
-/* Submit one dependency-only atom (number 255) at the given stride and
- * drain its event.  Returns false only if the kernel refuses the stride. */
-static bool
-kbase_try_atom_stride(int fd, unsigned stride, bool seq_nr)
-{
-   struct {
-      __u64 seq_nr;
-      struct base_jd_atom atom;
-   } w = { .atom = { .atom_number = 255 } };
-   struct kbase_ioctl_job_submit sub = {
-      .addr = seq_nr ? (uintptr_t)&w : (uintptr_t)&w.atom,
-      .nr_atoms = 1,
-      .stride = stride,
-   };
-
-   if (ioctl(fd, KBASE_IOCTL_JOB_SUBMIT, &sub) < 0)
-      return errno != EINVAL;
-
-   struct base_jd_event_v2 ev;
-   struct pollfd pfd = { .fd = fd, .events = POLLIN };
-   int ret;
-   do {
-      ret = poll(&pfd, 1, 1000);
-   } while (ret < 0 && errno == EINTR);
-   if (ret > 0 && (pfd.revents & POLLIN)) {
-      while (read(fd, &ev, sizeof(ev)) < 0 && errno == EINTR)
-         ;
-   }
-   return true;
-}
-
-/* Bifrost (arch < 9) only: the 72-byte probe only tells stock from
- * MediaTek kbase.  On stock kbase, check that stride 56 (base_jd_atom_v2)
- * is really accepted, else try 64 (seq_nr + v2, the layout JimVulkan's
- * mali-panvk uses), so v9 behaviour is unchanged. */
-static unsigned
-kbase_check_bifrost_atom_stride(int fd, bool *seq_nr)
-{
-   *seq_nr = false;
-   if (kbase_try_atom_stride(fd, 56, false)) {
-      mesa_logi("kbase: Bifrost JM atom stride 56 (base_jd_atom_v2)");
-      return 56;
-   }
-   if (kbase_try_atom_stride(fd, 64, true)) {
-      *seq_nr = true;
-      mesa_logi("kbase: Bifrost JM atom stride 56 refused, stride 64 "
-                "(seq_nr + base_jd_atom_v2)");
-      return 64;
-   }
-   /* jm-v7 019: kbase before uAPI 11.22 (the G71/G72 era) has no
-    * renderpass_id, and its base_jd_atom_v2 is our first 48 bytes. Later
-    * kernels also take 48 as a compat size, so it is only tried last.
-    */
-   if (kbase_try_atom_stride(fd, 48, false)) {
-      mesa_logi("kbase: Bifrost JM atom strides 56 and 64 refused, stride 48 "
-                "(base_jd_atom_v2 without renderpass_id)");
-      return 48;
-   }
-   mesa_logw("kbase: Bifrost JM atom strides 56, 64 and 48 refused, "
-             "keeping 56");
-   return 56;
-}
-
-/* jm-v7 111: the JM warm-up sleep.
- *
- * jm-v9 001 (ported from FristOneRR-Panvk-Source efd07ba) slept 2 s after
- * the atom layout probe on every JM device open, with no comment. The
- * reason is not known: the probe atoms are dependency-only (jc 0), the
- * kernel completes them without the GPU, and their event is read within
- * the probe's 1 s poll (or the submit is refused with EINVAL) before the
- * sleep; the Bifrost stride checks after it submit more such atoms with
- * no delay. On the FTL A31 it
- * was 2.0 s of every one of 94 opens (~3 min of a 463 s run).
- *
- * Keeping the delay but only for the first JM open in the process
- * (concurrent opens wait for it to finish) was the conservative change.
- *
- * 115 (perf review 2026-10-26 D4): off by default. Nothing in the code or
- * history explains it: the stride probes before and after it are
- * dependency-only atoms whose events are read (or refused) synchronously,
- * the probe's atom number is free again once its event is read, and the
- * first vertex/tiler and fragment chains of every queue are submitted
- * synchronously with up to 5 attempts and 0.4-1.6 s back-off
- * (kbase_kmod_job_submit_retry(), the jm-v9 002 warm-up path), which is
- * what would catch a GPU that is not ready yet. The sleep cost 2 s per
- * process: about 78 s (21-26 %) of an FTL PanProbe run and 2 s per game
- * start. Watch the first submit of each process (PanProbe's first test,
- * any "JM atom ... failed" or DEVICE_LOST right after "kbase: JM warm-up
- * off") on the first device runs.
- *
- * PANVK_KBASE_JM_WARMUP: unset/0 = never (115); 1 = once per process (114);
- * 2 = every open (before 111). PANVK_KBASE_JM_WARMUP_MS = length (default
- * 2000, 0-10000).
- */
-static void
-kbase_jm_warmup(void)
-{
-   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
-   static bool done;
-
-   const char *env = getenv("PANVK_KBASE_JM_WARMUP");
-   const int mode = (env && env[0]) ? atoi(env) : 0;
-   const char *ms_env = getenv("PANVK_KBASE_JM_WARMUP_MS");
-   int ms = (ms_env && ms_env[0]) ? atoi(ms_env) : 2000;
-   if (ms < 0 || ms > 10000)
-      ms = 2000;
-
-   if (mode == 0 || ms == 0) {
-      mesa_logi("kbase: JM warm-up off (PANVK_KBASE_JM_WARMUP=%d, _MS=%d; "
-                "=1 = 2 s once per process as in 114)", mode, ms);
-      return;
-   }
-
-   const bool once = mode != 2;
-   if (once)
-      simple_mtx_lock(&lock);
-   if (once && done) {
-      simple_mtx_unlock(&lock);
-      mesa_logi("kbase: JM warm-up skipped (done once in this process; "
-                "PANVK_KBASE_JM_WARMUP=2 = every open)");
-      return;
-   }
-   mesa_logi("kbase: JM warm-up %d ms (%s)", ms,
-             once ? "first JM open in this process" : "every open");
-   struct timespec warmup_ts = {
-      .tv_sec = ms / 1000,
-      .tv_nsec = (long)(ms % 1000) * 1000000l,
-   };
-   while (nanosleep(&warmup_ts, &warmup_ts) && errno == EINTR)
-      ;
-   if (once) {
-      done = true;
-      simple_mtx_unlock(&lock);
-   }
-}
-
 static struct pan_kmod_dev *
 kbase_kmod_dev_create(int fd, uint32_t flags,
                       UNUSED const struct pan_kmod_driver *drv_info,
@@ -2058,9 +1173,8 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       return NULL;
    }
 
-   mesa_logi("kbase: %s driver, uAPI version %d.%d, page_size=%u",
-             is_csf ? "CSF" : "JM", ver.major, ver.minor,
-             (unsigned)kbase_kmod_page_size());
+   mesa_logd("kbase: %s driver, uAPI version %d.%d",
+             is_csf ? "CSF" : "JM", ver.major, ver.minor);
 
    /* Set context creation flags.  Zero for maximum compatibility; this also
     * creates the kernel-side context. */
@@ -2070,16 +1184,10 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       return NULL;
    }
 
-   unsigned atom_stride = 0;
-   if (!is_csf) {
-      atom_stride = kbase_probe_atom_stride(fd);
-      kbase_jm_warmup();
-   }
-
    /* Map the tracking page.  The kernel requires this before any memory
     * operation. */
    void *tracking_page = mmap(NULL, 4096, PROT_NONE, MAP_SHARED, fd,
-                              KBASE_MMAP_HANDLE(BASE_MEM_MAP_TRACKING_HANDLE));
+                              BASE_MEM_MAP_TRACKING_HANDLE);
    if (tracking_page == MAP_FAILED) {
       mesa_loge("kbase: mmap(BASE_MEM_MAP_TRACKING_HANDLE) failed: %s",
                 strerror(errno));
@@ -2094,27 +1202,6 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       goto err_unmap_tracking;
    }
 
-   /* Initialise the EXEC_VA zone so that GPU-executable allocations
-    * (shader BOs) get their own zone.  Must run before JIT_INIT: JM kbase
-    * and CSF kbase before uAPI 1.9 carve EXEC_VA from the end of SAME_VA
-    * and refuse with -EPERM once JIT's CUSTOM_VA zone exists
-    * (kbase_region_tracker_init_exec checks kctx->jit_va).  CSF >= 1.9
-    * sets the zone up at context creation and this is a no-op.  4G
-    * (0x100000 pages) is the kernel maximum and matches panfork; without
-    * the zone, GPU_EX allocations fall back to CUSTOM_VA, so failure is
-    * not fatal. */
-   struct kbase_ioctl_mem_exec_init exec_init = {
-      .va_pages = (4ull << 30) / kbase_kmod_page_size(),
-   };
-   if (ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init)) {
-      if (errno == EPERM || errno == EINVAL)
-         mesa_logd("kbase: KBASE_IOCTL_MEM_EXEC_INIT: %s (zone exists or "
-                   "unsupported; GPU_EX BOs use CUSTOM_VA)", strerror(errno));
-      else
-         mesa_logw("kbase: KBASE_IOCTL_MEM_EXEC_INIT failed: %s "
-                   "(executable BO allocation may not work)", strerror(errno));
-   }
-
    /* Initialise the JIT allocator.  This must happen before any allocation
     * is made: besides setting up JIT, on 64-bit clients this is what carves
     * the CUSTOM_VA zone out of the top of the SAME_VA zone
@@ -2123,32 +1210,44 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
     * KBASE_IOCTL_CS_TILER_HEAP_INIT fails with ENOMEM.  Parameters match
     * panfork's.  Failure is non-fatal for enumeration but breaks tiler
     * heaps, so warn. */
-   struct kbase_ioctl_mem_jit_init jit_init = {
-      .va_pages = (128ull << 30) / kbase_kmod_page_size(),
-      .max_allocations = 255,
-      .phys_pages = (128ull << 30) / kbase_kmod_page_size(),
+   /* PATCH: EXEC_INIT dipindah SEBELUM JIT_INIT -- di device ini EXEC_INIT
+    * gagal EPERM kalau ada operasi memori (termasuk JIT_INIT) yang jalan
+    * duluan. */
+   /* The EXEC_VA zone holds all shader code. 1024 pages (4 MiB) ran out with
+    * DXVK 2.x and graphics pipeline libraries (Tomb Raider menu: hundreds of
+    * failed MEM_ALLOC calls, pipelines missing). It only reserves GPU virtual
+    * addresses, taken from the top of the SAME_VA zone; the kernel allows up
+    * to 4 GiB (KBASE_REG_ZONE_EXEC_VA_MAX_PAGES). Ask for 256 MiB, and fall
+    * back to the old size if the kernel refuses.
+    * PANVK_KBASE_EXEC_VA_MB=<n> overrides the size (A/B control). */
+   uint64_t exec_mb = 256;
+   const char *exec_env = getenv("PANVK_KBASE_EXEC_VA_MB");
+   if (exec_env && atoi(exec_env) > 0)
+      exec_mb = MIN2((uint64_t)atoi(exec_env), 4096);
+   struct kbase_ioctl_mem_exec_init exec_init = {
+      .va_pages = (exec_mb << 20) / 4096,
    };
-   /* Bifrost (arch < 9) JM: nothing we allocate needs JIT or CUSTOM_VA
-    * (the tiler heap is a SAME_VA GROW_ON_GPF BO), and JIT_INIT fails with
-    * ENOMEM on G52 r1 kernels, so skip it (as JimVulkan/mali-panvk, MIT). */
-   uint64_t raw_id = kbase_gpuprop_get(props_buf, props_size,
-                                       KBASE_GPUPROP_RAW_GPU_ID, 0);
-   if (!raw_id)
-      raw_id = kbase_gpuprop_get(props_buf, props_size,
-                                 KBASE_GPUPROP_PRODUCT_ID, 0) << 16;
-   if (!is_csf && raw_id && pan_arch(raw_id & 0xffffffffu) < 9) {
-      mesa_logi("kbase: v%u JM, KBASE_IOCTL_MEM_JIT_INIT skipped; tiler "
-                "heap is a GROW_ON_GPF region",
-                pan_arch(raw_id & 0xffffffffu));
-   } else if (ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit_init)) {
+   bool exec_retry = false;
+   if (ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init)) {
+      mesa_logw("kbase: KBASE_IOCTL_MEM_EXEC_INIT (%" PRIu64 " MiB) failed: "
+                "%s, retrying with 4 MiB", exec_mb, strerror(errno));
+      exec_init.va_pages = 1024;
+      exec_retry = true;
+   }
+   if (exec_retry && ioctl(fd, KBASE_IOCTL_MEM_EXEC_INIT, &exec_init)) {
+      mesa_logw("kbase: KBASE_IOCTL_MEM_EXEC_INIT failed: %s "
+                "(executable BO allocation will not work)", strerror(errno));
+   }
+
+   struct kbase_ioctl_mem_jit_init jit_init = {
+      .va_pages = 1ull << 20,
+      .max_allocations = 255,
+      .phys_pages = 1ull << 20,
+   };
+   if (ioctl(fd, KBASE_IOCTL_MEM_JIT_INIT, &jit_init)) {
       mesa_logw("kbase: KBASE_IOCTL_MEM_JIT_INIT failed: %s "
                 "(tiler heap creation will not work)", strerror(errno));
    }
-
-   bool atom_seq_nr = false;
-   if (!is_csf && atom_stride == 56 && raw_id &&
-       pan_arch(raw_id & 0xffffffffu) < 9)
-      atom_stride = kbase_check_bifrost_atom_stride(fd, &atom_seq_nr);
 
    struct kbase_kmod_dev *kbase_dev =
       pan_kmod_alloc(allocator, sizeof(*kbase_dev));
@@ -2183,18 +1282,9 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
    kbase_dev->tracking_page = tracking_page;
    kbase_dev->next_handle = 1;
    kbase_dev->dma_heap_fd = -1;
-   kbase_dev->dma_heap_uncached_fd = -1;
+   kbase_dev->dma_heap_cached_fd = -1;
    kbase_dev->kcpu.fence_fd = -1;
    simple_mtx_init(&kbase_dev->kcpu.lock, mtx_plain);
-   simple_mtx_init(&kbase_dev->kcpu_export.lock, mtx_plain);
-   simple_mtx_init(&kbase_dev->nc_lock, mtx_plain);
-   list_inithead(&kbase_dev->nc_bos);
-   if (!is_csf) {
-      kbase_dev->atom_stride = atom_stride;
-      kbase_dev->atom_seq_nr = atom_seq_nr;
-      simple_mtx_init(&kbase_dev->atoms_lock, mtx_plain);
-      simple_mtx_init(&kbase_dev->atoms_read_lock, mtx_plain);
-   }
 
    if (is_csf && kbase_query_csif_info(fd, &kbase_dev->csif_info)) {
       mesa_loge("kbase: failed to query the CSF global interface");
@@ -2213,7 +1303,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
        * makes FLUSH_CACHE2 waits more conservative. */
       kbase_dev->user_reg_page =
          mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd,
-              KBASE_MMAP_HANDLE(BASEP_MEM_CSF_USER_REG_PAGE_HANDLE));
+              BASEP_MEM_CSF_USER_REG_PAGE_HANDLE);
       if (kbase_dev->user_reg_page == MAP_FAILED) {
          mesa_logw("kbase: mmap of the CSF USER register page failed: %s",
                    strerror(errno));
@@ -2223,99 +1313,37 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
 
    kbase_dev_query_props(kbase_dev, props_buf, props_size);
    free(props_buf);
-   kbase_calibrate_timestamp_frequency(fd, is_csf, &kbase_dev->base.props);
 
    const char *dma_heap = getenv("PANVK_KBASE_DMA_HEAP");
-   if (!dma_heap || !dma_heap[0])
-      dma_heap = "/dev/dma_heap/system";
+   const char *cached_heap = dma_heap;
+   const bool jm_v9 = !is_csf && pan_arch(kbase_dev->base.props.gpu_id) == 9;
+   if (!dma_heap || !dma_heap[0]) {
+      dma_heap = jm_v9 ? "/dev/dma_heap/system-uncached"
+                       : "/dev/dma_heap/system";
+      cached_heap = "/dev/dma_heap/system";
+   }
 
-   kbase_dev->dma_heap_fd = open(dma_heap, O_RDONLY | O_CLOEXEC);
+   const int heap_open_flags = (jm_v9 ? O_RDONLY : O_RDWR) | O_CLOEXEC;
+   kbase_dev->dma_heap_fd = open(dma_heap, heap_open_flags);
    if (kbase_dev->dma_heap_fd < 0)
       mesa_logd("kbase: dma-heap unavailable at %s: %s", dma_heap,
                 strerror(errno));
-
-   /* ION fallback (new ABI, kernels 4.14-5.4): placed maps need a dma-buf. */
-   if (kbase_dev->dma_heap_fd < 0) {
-      int ion = open("/dev/ion", O_RDONLY | O_CLOEXEC);
-      if (ion >= 0) {
-         struct kbase_ion_heap_data heaps[16] = {0};
-         struct kbase_ion_heap_query q = {
-            .cnt = ARRAY_SIZE(heaps),
-            .heaps = (uintptr_t)heaps,
-         };
-         if (!ioctl(ion, KBASE_ION_IOC_HEAP_QUERY, &q)) {
-            for (uint32_t i = 0; i < q.cnt && i < ARRAY_SIZE(heaps); i++) {
-               if (heaps[i].type == 0 /* ION_HEAP_TYPE_SYSTEM */) {
-                  kbase_dev->ion_heap_mask = 1u << heaps[i].heap_id;
-                  break;
-               }
-            }
-         }
-         if (kbase_dev->ion_heap_mask) {
-            kbase_dev->dma_heap_fd = ion;
-            kbase_dev->heap_is_ion = true;
-            mesa_logi("kbase: using ION system heap, mask 0x%x",
-                      kbase_dev->ion_heap_mask);
-         } else {
-            mesa_logi("kbase: no usable ION system heap");
-            close(ion);
-         }
-      } else {
-         mesa_logi("kbase: /dev/ion unavailable: %s", strerror(errno));
-      }
-   }
-
-   /* A GPU without IO coherency (mode 31) does not snoop the CPU caches, and
-    * kbase drops BASE_MEM_COHERENT_SYSTEM from dma-buf imports, so CPU writes
-    * through the system heap's cached mapping can sit in the CPU cache while
-    * the GPU reads memory. On CSF that hit HOST_COHERENT memory of 32-bit
-    * WoW64 games (placed maps, 091): garbled DXVK HUD text on Pixel 8. BOs
-    * without WB_MMAP come from the write-combined system-uncached heap then,
-    * like kbase's own HOST_COHERENT mappings. Without that heap, CPU-mapped
-    * imports are cleaned before each submit (PANVK_KBASE_IMPORT_SYNC).
-    * PANVK_KBASE_UNCACHED_HEAP=0 = 115 (the cached system heap for all). */
-   if (is_csf && !kbase_dev->heap_is_ion && kbase_dev->dma_heap_fd >= 0 &&
-       kbase_dev->coherency_mode == DRM_PANTHOR_GPU_COHERENCY_NONE &&
-       debug_get_bool_option("PANVK_KBASE_UNCACHED_HEAP", true)) {
-      kbase_dev->dma_heap_uncached_fd =
-         open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
-      if (kbase_dev->dma_heap_uncached_fd >= 0) {
-         mesa_logi("kbase: GPU not IO-coherent: HOST_COHERENT dma-heap BOs "
-                   "from /dev/dma_heap/system-uncached "
-                   "(PANVK_KBASE_UNCACHED_HEAP=0 = 115)");
-      } else {
-         kbase_dev->csf_import_sync = true;
-         mesa_logi("kbase: GPU not IO-coherent, /dev/dma_heap/system-uncached "
-                   "unavailable (%s): imports cleaned before each submit",
-                   strerror(errno));
-      }
-   }
+   kbase_dev->dma_heap_cached_fd = open(cached_heap, heap_open_flags);
 
    if (!kbase_dev->base.props.gpu_id) {
       mesa_loge("kbase: failed to determine GPU ID from properties");
       if (kbase_dev->dma_heap_fd >= 0)
          close(kbase_dev->dma_heap_fd);
+      if (kbase_dev->dma_heap_cached_fd >= 0)
+         close(kbase_dev->dma_heap_cached_fd);
       munmap(tracking_page, 4096);
       /* On failure the caller keeps ownership of the fd (it closes it on
        * NULL return), so don't let pan_kmod_dev_cleanup() close it too. */
       kbase_dev->base.flags &= ~PAN_KMOD_DEV_FLAG_OWNS_FD;
       pan_kmod_dev_cleanup(&kbase_dev->base);
       simple_mtx_destroy(&kbase_dev->kcpu.lock);
-      if (!is_csf) {
-         simple_mtx_destroy(&kbase_dev->atoms_read_lock);
-         simple_mtx_destroy(&kbase_dev->atoms_lock);
-      }
       pan_kmod_free(allocator, kbase_dev);
       return NULL;
-   }
-
-   if (is_csf && kbase_dev->csif_info.cs_reg_count != 96 &&
-       kbase_dev->csif_info.cs_reg_count != 128) {
-      uint32_t cs_reg_count =
-         pan_arch(kbase_dev->base.props.gpu_id) >= 12 ? 128 : 96;
-      mesa_logw("kbase: implausible CS work register count %u, using %u",
-                kbase_dev->csif_info.cs_reg_count, cs_reg_count);
-      kbase_dev->csif_info.cs_reg_count = cs_reg_count;
    }
 
    const char *kcpu_sync = getenv("PANVK_KBASE_KCPU_SYNC");
@@ -2342,11 +1370,15 @@ err_unmap_tracking:
    return NULL;
 }
 
+static void kbase_quar_reap(int fd, bool all);
+
 static void
 kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
 {
    struct kbase_kmod_dev *kbase_dev =
       container_of(dev, struct kbase_kmod_dev, base);
+
+   kbase_quar_reap(dev->fd, true);
 
    simple_mtx_lock(&kbase_dev->kcpu.lock);
    if (kbase_dev->kcpu.fence_fd >= 0)
@@ -2360,20 +1392,6 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
    simple_mtx_unlock(&kbase_dev->kcpu.lock);
    simple_mtx_destroy(&kbase_dev->kcpu.lock);
 
-   if (kbase_dev->kcpu_export.valid) {
-      struct kbase_ioctl_kcpu_queue_delete delete = {
-         .id = kbase_dev->kcpu_export.id,
-      };
-      ioctl(dev->fd, KBASE_IOCTL_KCPU_QUEUE_DELETE, &delete);
-   }
-   simple_mtx_destroy(&kbase_dev->kcpu_export.lock);
-   simple_mtx_destroy(&kbase_dev->nc_lock);
-
-   if (!kbase_dev->is_csf) {
-      simple_mtx_destroy(&kbase_dev->atoms_read_lock);
-      simple_mtx_destroy(&kbase_dev->atoms_lock);
-   }
-
    if (kbase_dev->user_reg_page)
       munmap(kbase_dev->user_reg_page, 4096);
 
@@ -2382,8 +1400,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *dev)
 
    if (kbase_dev->dma_heap_fd >= 0)
       close(kbase_dev->dma_heap_fd);
-   if (kbase_dev->dma_heap_uncached_fd >= 0)
-      close(kbase_dev->dma_heap_uncached_fd);
+   if (kbase_dev->dma_heap_cached_fd >= 0)
+      close(kbase_dev->dma_heap_cached_fd);
 
    pan_kmod_dev_cleanup(dev);
    pan_kmod_free(dev->allocator, kbase_dev);
@@ -2448,7 +1466,8 @@ to_kbase_mem_flags(uint32_t kmod_flags)
    if (kmod_flags & PAN_KMOD_BO_FLAG_IO_COHERENT)
       flags |= BASE_MEM_COHERENT_SYSTEM;
 
-   if (kmod_flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT)
+   if (kmod_flags & (PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
+                     PAN_KMOD_BO_FLAG_LAZY_COMMIT))
       flags |= BASE_MEM_GROW_ON_GPF;
 
    if (kmod_flags & PAN_KMOD_BO_FLAG_CSF_EVENT) {
@@ -2459,73 +1478,33 @@ to_kbase_mem_flags(uint32_t kmod_flags)
    return flags;
 }
 
-struct pan_kmod_bo *
-kbase_kmod_bo_import_host(struct pan_kmod_dev *dev, void *host_ptr,
-                          uint64_t size)
+static uint32_t
+kbase_dmabuf_mapping_flags(struct pan_kmod_dev *dev, int fd,
+                          uint64_t import_flags)
 {
-   struct kbase_kmod_dev *kbase_dev =
-      container_of(dev, struct kbase_kmod_dev, base);
-   const uint64_t page_size = kbase_kmod_page_size();
+   char path[64], line[256], exporter[64];
+   snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", fd);
+   FILE *info = fopen(path, "re");
+   if (!info)
+      return PAN_KMOD_BO_FLAG_NO_MMAP;
 
-   if (kbase_dev->is_csf) {
-      errno = ENOTSUP;
-      return NULL;
-   }
+   uint32_t flags = PAN_KMOD_BO_FLAG_NO_MMAP;
+   while (fgets(line, sizeof(line), info)) {
+      if (sscanf(line, "exp_name: %63s", exporter) != 1)
+         continue;
 
-   struct kbase_kmod_bo *kbase_bo =
-      pan_kmod_dev_alloc(dev, sizeof(*kbase_bo));
-   if (!kbase_bo)
-      return NULL;
-   kbase_bo->dmabuf_fd = -1;
-
-   struct {
-      uint64_t ptr;
-      uint64_t length;
-   } user_buf = { (uintptr_t)host_ptr, size };
-
-   union kbase_ioctl_mem_import req = {
-      .in = {
-         .flags = BASE_MEM_PROT_CPU_RD | BASE_MEM_PROT_CPU_WR |
-                  BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR,
-         .phandle = (uintptr_t)&user_buf,
-         .type = BASE_MEM_IMPORT_TYPE_USER_BUFFER,
-      },
-   };
-
-   if (ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
-      mesa_loge("kbase: host memory import failed: %s", strerror(errno));
-      pan_kmod_dev_free(dev, kbase_bo);
-      return NULL;
-   }
-
-   const uint64_t bo_size = req.out.va_pages * page_size;
-   kbase_bo->same_va =
-      (req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) != 0;
-   kbase_bo->cpu_gpu_coherent =
-      (req.out.flags & BASE_MEM_COHERENT_SYSTEM) != 0;
-
-   if (kbase_bo->same_va) {
-      kbase_bo->gpu_mapping = mmap(NULL, bo_size, PROT_READ | PROT_WRITE,
-                                   MAP_SHARED, dev->fd, req.out.gpu_va);
-      if (kbase_bo->gpu_mapping == MAP_FAILED) {
-         mesa_loge("kbase: host memory GPU mmap failed: %s", strerror(errno));
-         struct kbase_ioctl_mem_free free_req = { .gpu_addr = req.out.gpu_va };
-         ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
-         pan_kmod_dev_free(dev, kbase_bo);
-         return NULL;
+      if (!strcmp(exporter, "system-uncached")) {
+         flags = 0;
+      } else if (!strcmp(exporter, "system") &&
+                 pan_kmod_can_sync_bo_map_from_userland(dev)) {
+         flags = PAN_KMOD_BO_FLAG_WB_MMAP;
+         if (import_flags & BASE_MEM_COHERENT_SYSTEM)
+            flags |= PAN_KMOD_BO_FLAG_IO_COHERENT;
       }
-      kbase_bo->gpu_va = (uintptr_t)kbase_bo->gpu_mapping;
-   } else {
-      kbase_bo->gpu_va = req.out.gpu_va;
+      break;
    }
-
-   kbase_bo->cpu_ptr = host_ptr;
-   kbase_bo->owns_cpu_mapping = false;
-
-   uint32_t handle = p_atomic_inc_return(&kbase_dev->next_handle);
-   pan_kmod_bo_init(&kbase_bo->base, dev, NULL, bo_size,
-                    PAN_KMOD_BO_FLAG_IMPORTED, handle);
-   return &kbase_bo->base;
+   fclose(info);
+   return flags;
 }
 
 static struct pan_kmod_bo *
@@ -2536,7 +1515,7 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
 {
    struct kbase_kmod_dev *kbase_dev =
       container_of(dev, struct kbase_kmod_dev, base);
-   const uint64_t page_size = kbase_kmod_page_size();
+   const uint64_t page_size = 4096;
    struct kbase_kmod_bo *kbase_bo =
       pan_kmod_dev_alloc(dev, sizeof(*kbase_bo));
    if (!kbase_bo)
@@ -2558,16 +1537,6 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
    if (kmod_flags & PAN_KMOD_BO_FLAG_WB_MMAP)
       import_flags |= BASE_MEM_CACHED_CPU;
 
-   /* Bring-up escape hatch: PANVK_KBASE_IMPORT_CLEAR/SET adjust the
-    * MEM_IMPORT flag word (hex masks) to probe DDK-specific import
-    * behavior without rebuilding. */
-   const char *clear_env = getenv("PANVK_KBASE_IMPORT_CLEAR");
-   const char *set_env = getenv("PANVK_KBASE_IMPORT_SET");
-   if (clear_env && clear_env[0])
-      import_flags &= ~strtoull(clear_env, NULL, 0);
-   if (set_env && set_env[0])
-      import_flags |= strtoull(set_env, NULL, 0);
-
    int import_fd = kbase_bo->dmabuf_fd;
    union kbase_ioctl_mem_import req = {
       .in = {
@@ -2577,78 +1546,19 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
       },
    };
 
-   /* MediaTek kbase built with CONFIG_MALI_MTK_SLC_DYNAMIC_POLICY_V2 (MT6993
-    * Mali-G1-Ultra, CSF uAPI 1.38) appends PBHA hint fields to both halves of
-    * union kbase_ioctl_mem_import, so it is 40 bytes there and the Arm
-    * 24-byte _IOWR encoding is unknown to the kernel (ENOTTY).  Retry with
-    * the 40-byte layout; zeroed extras select the "no PBHA hint" path.
-    * Latched per process: 0 unknown, 1 Arm layout, 2 MTK layout. */
-   static uint32_t import_layout;
-   int ret = -1;
-
-   if (p_atomic_read(&import_layout) != 2) {
-      ret = ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req);
-      if (!ret && p_atomic_cmpxchg(&import_layout, 0, 1) == 0)
-         mesa_logi("kbase: mem_import via MEM_IMPORT (24 bytes)");
-   }
-
-   if (ret && (p_atomic_read(&import_layout) == 2 || errno == ENOTTY)) {
-      union {
-         struct {
-            uint64_t flags;
-            uint64_t phandle;
-            uint32_t type;
-            uint32_t padding;
-            uint32_t vk_allocate_memory_call_id;
-            uint8_t num_planes;
-            uint8_t pbha_8bit;
-            uint8_t alignment[6];
-         } in;
-         struct {
-            uint64_t flags;
-            uint64_t gpu_va;
-            uint64_t va_pages;
-            uint8_t pbha_8bit;
-            uint8_t alignment[7];
-         } out;
-      } mreq = {
-         .in = {
-            .flags = req.in.flags,
-            .phandle = req.in.phandle,
-            .type = req.in.type,
-         },
-      };
-      static_assert(sizeof(mreq) == 40, "MTK SLC mem_import layout");
-
-      if (p_atomic_read(&import_layout) != 2)
-         mesa_logw("kbase: KBASE_IOCTL_MEM_IMPORT failed: %s; trying the "
-                   "MTK SLC layout", strerror(errno));
-      ret = ioctl(dev->fd, _IOWR(KBASE_IOCTL_TYPE, 22, __typeof__(mreq)),
-                  &mreq);
-      if (!ret) {
-         req.out.flags = mreq.out.flags;
-         req.out.gpu_va = mreq.out.gpu_va;
-         req.out.va_pages = mreq.out.va_pages;
-         if (p_atomic_cmpxchg(&import_layout, 0, 2) == 0)
-            mesa_logi("kbase: mem_import via MTK SLC layout (40 bytes)");
-      }
-   }
-
-   if (ret) {
+   if (ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
       mesa_loge("kbase: KBASE_IOCTL_MEM_IMPORT failed: %s", strerror(errno));
       goto err_close_dmabuf;
    }
 
    const uint64_t bo_size = req.out.va_pages * page_size;
-   /* SAME_VA and NEED_MMAP are different contracts (UAPI: SAME_VA regions
-    * return a mmap cookie and the mmap return address becomes both VAs;
-    * NEED_MMAP regions return a real GPU VA with a separate CPU mapping).
-    * Older DDKs report SAME_VA for dma-heap imports; this DDK (MediaTek,
-    * CSF uAPI 1.21) reports NEED_MMAP, so the cases must not be lumped. */
+   if (!kbase_dev->is_csf && pan_arch(dev->props.gpu_id) == 9) {
+      kmod_flags &= ~(PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_IO_COHERENT);
+      kmod_flags |= kbase_dmabuf_mapping_flags(dev, kbase_bo->dmabuf_fd,
+                                             req.out.flags);
+   }
    kbase_bo->same_va =
       (req.out.flags & (BASE_MEM_SAME_VA | BASE_MEM_NEED_MMAP)) != 0;
-   kbase_bo->cpu_gpu_coherent =
-      (req.out.flags & BASE_MEM_COHERENT_SYSTEM) != 0;
 
    kbase_bo->gpu_mapping =
       mmap(NULL, bo_size, PROT_READ | PROT_WRITE, MAP_SHARED, dev->fd,
@@ -2683,42 +1593,6 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
 
    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm, bo_size, flags,
                     handle);
-
-   /* Host-visible memory on JM is a dma-heap buffer the CPU writes through
-    * its own (cached) dma-buf mapping. When the kernel did not grant
-    * COHERENT_SYSTEM, HOST_COHERENT writes can sit in the CPU cache while
-    * the GPU reads memory (faux123: black dashes in 32-bit DXVK games).
-    * WB_MMAP BOs are flushed by vkFlushMappedMemoryRanges instead.
-    *
-    * jm-v7 094: v6/v7 take the same path, but only with
-    * PANVK_KBASE_IMPORT_SYNC=1. The clean is a full DMA_BUF_IOCTL_SYNC of
-    * every listed BO on every submit, O(BO size), and DXVK host-visible
-    * chunks are 32-256 MiB; the A06 (v7) passes without it. Enable it when
-    * a v6/v7 device shows the black-dash symptom, then measure.
-    *
-    * CSF (v10+): on by default only for a GPU without IO coherency whose
-    * kernel has no system-uncached heap (the submit cleans the list too). */
-   const unsigned bo_arch = pan_arch(dev->props.gpu_id);
-   if ((kbase_dev->is_csf || bo_arch <= 9) &&
-       !kbase_bo->cpu_gpu_coherent && kbase_bo->cpu_ptr &&
-       !(kmod_flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
-       debug_get_bool_option("PANVK_KBASE_IMPORT_SYNC",
-                             kbase_dev->is_csf ? kbase_dev->csf_import_sync
-                                               : bo_arch == 9)) {
-      mesa_logw_once("kbase: dma-buf imports are not CPU-coherent; cleaning "
-                     "them before each submit (PANVK_KBASE_IMPORT_SYNC=0 "
-                     "disables)");
-      simple_mtx_lock(&kbase_dev->nc_lock);
-      list_addtail(&kbase_bo->nc_link, &kbase_dev->nc_bos);
-      kbase_bo->nc_listed = true;
-      simple_mtx_unlock(&kbase_dev->nc_lock);
-   }
-   mesa_log(MESA_LOG_DEBUG, MESA_LOG_TAG, "kbase_kmod_bo_alloc_dmabuf: succeeded for %d, bo_size=%lu, handle=%u", kbase_bo->dmabuf_fd, bo_size, handle);
-   mesa_log(MESA_LOG_DEBUG, MESA_LOG_TAG, "kbase: import flags=0x%llx -> va=0x%llx pages=%llu outflags=0x%llx",
-             (unsigned long long)import_flags,
-             (unsigned long long)req.out.gpu_va,
-             (unsigned long long)req.out.va_pages,
-             (unsigned long long)req.out.flags);
    return &kbase_bo->base;
 
 err_unmap_gpu:
@@ -2734,34 +1608,305 @@ err_free_bo:
    return NULL;
 }
 
+static struct {
+   uint64_t live_bos, live_bytes, commit_bytes, growable_bos, allocs, frees;
+} kbase_mem_stats;
+
+static simple_mtx_t kbase_grow_lock = SIMPLE_MTX_INITIALIZER;
+static struct list_head kbase_grow_list = {&kbase_grow_list, &kbase_grow_list};
+
+/* PATCH: fault diagnostics. With PANVK_FAULT_REPORT=1 or
+ * PANVK_DBG_FREE_DELAY_MS=<ms>, live BOs are listed so a GPU address can be
+ * named (kbase_kmod_describe_va). PANVK_DBG_FREE_DELAY_MS keeps a freed BO
+ * mapped on the GPU for that long (quarantine): a GPU read of freed memory
+ * then sees the old data instead of faulting, so a fault that goes away
+ * with the delay is a use-after-free. Both are off by default. */
+struct kbase_quar_bo {
+   struct list_head link;
+   uint64_t gpu_va, size, freed_ns;
+   void *cpu_ptr, *gpu_mapping;
+   bool same_va, owns_cpu_mapping;
+   int dmabuf_fd, fd;
+   uint32_t flags;
+};
+
+static simple_mtx_t kbase_diag_lock = SIMPLE_MTX_INITIALIZER;
+static struct list_head kbase_diag_list = {&kbase_diag_list, &kbase_diag_list};
+static struct list_head kbase_quar_list = {&kbase_quar_list, &kbase_quar_list};
+static int kbase_diag_mode = -1;
+static uint64_t kbase_free_delay_ns;
+
+static bool
+kbase_diag_tracking(void)
+{
+   if (kbase_diag_mode < 0) {
+      const char *d = getenv("PANVK_DBG_FREE_DELAY_MS");
+      const char *r = getenv("PANVK_FAULT_REPORT");
+      if (!r || !*r || !strcmp(r, "0"))
+         r = getenv("PANVK_FAULT_AUDIT_ALL");
+      kbase_free_delay_ns = d ? strtoull(d, NULL, 10) * 1000000ull : 0;
+      kbase_diag_mode =
+         (kbase_free_delay_ns || (r && *r && strcmp(r, "0"))) ? 1 : 0;
+   }
+   return kbase_diag_mode == 1;
+}
+
+static void
+kbase_diag_track(struct pan_kmod_bo *bo)
+{
+   if (!bo || !kbase_diag_tracking())
+      return;
+
+   struct kbase_kmod_bo *kbo = container_of(bo, struct kbase_kmod_bo, base);
+   simple_mtx_lock(&kbase_diag_lock);
+   list_addtail(&kbo->diag_link, &kbase_diag_list);
+   kbo->diag_tracked = true;
+   simple_mtx_unlock(&kbase_diag_lock);
+}
+
+static void
+kbase_quar_release(struct kbase_quar_bo *q)
+{
+   if (q->owns_cpu_mapping && q->cpu_ptr && q->cpu_ptr != q->gpu_mapping)
+      munmap(q->cpu_ptr, q->size);
+   if (q->gpu_mapping)
+      munmap(q->gpu_mapping, q->size);
+   if (!q->same_va) {
+      struct kbase_ioctl_mem_free req = { .gpu_addr = q->gpu_va };
+      ioctl(q->fd, KBASE_IOCTL_MEM_FREE, &req);
+   }
+   if (q->dmabuf_fd >= 0)
+      close(q->dmabuf_fd);
+   free(q);
+}
+
+/* Frees quarantined BOs older than the delay, or all of fd's (fd >= 0,
+ * all = true) before that kbase fd is closed. */
+static void
+kbase_quar_reap(int fd, bool all)
+{
+   uint64_t now = os_time_get_nano();
+   struct list_head done;
+   list_inithead(&done);
+
+   simple_mtx_lock(&kbase_diag_lock);
+   list_for_each_entry_safe(struct kbase_quar_bo, q, &kbase_quar_list, link) {
+      if (all ? q->fd == fd : now - q->freed_ns >= kbase_free_delay_ns) {
+         list_del(&q->link);
+         list_addtail(&q->link, &done);
+      }
+   }
+   simple_mtx_unlock(&kbase_diag_lock);
+
+   list_for_each_entry_safe(struct kbase_quar_bo, q, &done, link)
+      kbase_quar_release(q);
+}
+
+static uint64_t kbase_bo_query_commit(int fd, uint64_t gpu_va);
+
+/* PATCH 0077: 0 = [va, va+len) is inside one live BO (1 also says whether
+ * it is growable), -1 = in a freed (quarantined) BO, -2 = in no BO. When
+ * out is set and the BO is CPU-mapped and not growable, copies the bytes.
+ * Fault diagnostics only. */
+int
+kbase_kmod_va_check(uint64_t va, uint64_t len, void *out, bool *growable,
+                    uint64_t *bo_va, uint64_t *bo_size)
+{
+   int ret = -2;
+
+   if (!kbase_diag_tracking())
+      return -3;
+
+   simple_mtx_lock(&kbase_diag_lock);
+   list_for_each_entry(struct kbase_kmod_bo, kbo, &kbase_diag_list,
+                       diag_link) {
+      if (va >= kbo->gpu_va && va < kbo->gpu_va + kbo->base.size) {
+         if (bo_va)
+            *bo_va = kbo->gpu_va;
+         if (bo_size)
+            *bo_size = kbo->base.size;
+         if (growable)
+            *growable = kbo->growable;
+         if (len > kbo->gpu_va + kbo->base.size - va) {
+            ret = -4; /* starts inside, ends past the BO */
+         } else {
+            ret = 0;
+            if (out) {
+               if (!kbo->growable && kbo->cpu_ptr)
+                  memcpy(out, (const uint8_t *)kbo->cpu_ptr +
+                                 (va - kbo->gpu_va), len);
+               else
+                  ret = 1;
+            }
+         }
+         simple_mtx_unlock(&kbase_diag_lock);
+         return ret;
+      }
+   }
+   list_for_each_entry(struct kbase_quar_bo, q, &kbase_quar_list, link) {
+      if (va >= q->gpu_va && va < q->gpu_va + q->size) {
+         ret = -1;
+         break;
+      }
+   }
+   simple_mtx_unlock(&kbase_diag_lock);
+   return ret;
+}
+
+void
+kbase_kmod_describe_va(uint64_t va, char *buf, size_t size)
+{
+   if (!va) {
+      snprintf(buf, size, "null");
+      return;
+   }
+   if (!kbase_diag_tracking()) {
+      snprintf(buf, size, "BO tracking off");
+      return;
+   }
+
+   uint64_t now = os_time_get_nano();
+   simple_mtx_lock(&kbase_diag_lock);
+   list_for_each_entry(struct kbase_kmod_bo, kbo, &kbase_diag_list,
+                       diag_link) {
+      if (va >= kbo->gpu_va && va < kbo->gpu_va + kbo->base.size) {
+         char extra[64] = "";
+         /* PATCH 0077: for a grow-on-fault region, how much of it the
+          * kernel has backed: an address above that needs a page fault
+          * that can fail under memory pressure. */
+         if (kbo->growable)
+            snprintf(extra, sizeof(extra), " growable, backed 0x%" PRIx64,
+                     kbase_bo_query_commit(kbo->base.dev->fd, kbo->gpu_va));
+         snprintf(buf, size, "live BO 0x%" PRIx64 " +0x%" PRIx64
+                  " offset 0x%" PRIx64 " flags 0x%x%s", kbo->gpu_va,
+                  kbo->base.size, va - kbo->gpu_va, kbo->base.flags, extra);
+         simple_mtx_unlock(&kbase_diag_lock);
+         return;
+      }
+   }
+   list_for_each_entry(struct kbase_quar_bo, q, &kbase_quar_list, link) {
+      if (va >= q->gpu_va && va < q->gpu_va + q->size) {
+         snprintf(buf, size, "FREED BO 0x%" PRIx64 " +0x%" PRIx64
+                  " flags 0x%x, freed %" PRIu64 " ms ago", q->gpu_va, q->size,
+                  q->flags, (now - q->freed_ns) / 1000000);
+         simple_mtx_unlock(&kbase_diag_lock);
+         return;
+      }
+   }
+   /* Nearest live BO below: tells an overrun apart from a wild pointer. */
+   uint64_t best_end = 0, best_va = 0;
+   list_for_each_entry(struct kbase_kmod_bo, kbo, &kbase_diag_list,
+                       diag_link) {
+      uint64_t end = kbo->gpu_va + kbo->base.size;
+      if (end <= va && end > best_end) {
+         best_end = end;
+         best_va = kbo->gpu_va;
+      }
+   }
+   simple_mtx_unlock(&kbase_diag_lock);
+   if (best_end)
+      snprintf(buf, size, "not in any tracked BO (nearest below: BO 0x%"
+               PRIx64 ", ends 0x%" PRIx64 " bytes before)", best_va,
+               va - best_end);
+   else
+      snprintf(buf, size, "not in any tracked BO (none below)");
+}
+
+static uint64_t kbase_bo_query_commit(int fd, uint64_t gpu_va);
+
+void
+kbase_kmod_mem_stats(struct kbase_kmod_mem_stats *out)
+{
+   out->live_bos = p_atomic_read(&kbase_mem_stats.live_bos);
+   out->live_bytes = p_atomic_read(&kbase_mem_stats.live_bytes);
+   out->commit_bytes = p_atomic_read(&kbase_mem_stats.commit_bytes);
+   out->growable_bos = p_atomic_read(&kbase_mem_stats.growable_bos);
+   out->allocs = p_atomic_read(&kbase_mem_stats.allocs);
+   out->frees = p_atomic_read(&kbase_mem_stats.frees);
+
+   out->growable_commit_bytes = 0;
+   out->lazy_bos = 0;
+   out->lazy_va_bytes = 0;
+   out->lazy_commit_bytes = 0;
+   simple_mtx_lock(&kbase_grow_lock);
+   list_for_each_entry(struct kbase_kmod_bo, kbo, &kbase_grow_list,
+                       grow_link) {
+      uint64_t c = kbase_bo_query_commit(kbo->base.dev->fd, kbo->gpu_va);
+      out->growable_commit_bytes += c;
+      if (kbo->base.flags & PAN_KMOD_BO_FLAG_LAZY_COMMIT) {
+         out->lazy_bos++;
+         out->lazy_va_bytes += kbo->base.size;
+         out->lazy_commit_bytes += c;
+      }
+   }
+   simple_mtx_unlock(&kbase_grow_lock);
+}
+
+static uint64_t
+kbase_bo_query_commit(int fd, uint64_t gpu_va)
+{
+   union kbase_ioctl_mem_query q = {
+      .in = {
+         .gpu_addr = gpu_va,
+         .query = KBASE_MEM_QUERY_COMMIT_SIZE,
+      },
+   };
+
+   if (ioctl(fd, KBASE_IOCTL_MEM_QUERY, &q))
+      return 0;
+
+   return q.out.value * 4096;
+}
+
+uint64_t
+kbase_kmod_bo_commit_bytes(struct pan_kmod_bo *bo)
+{
+   struct kbase_kmod_bo *kbase_bo =
+      container_of(bo, struct kbase_kmod_bo, base);
+
+   return kbase_bo_query_commit(bo->dev->fd, kbase_bo->gpu_va);
+}
+
+static void
+kbase_mem_stats_add(uint64_t size, uint64_t commit, bool growable, int sign)
+{
+   if (sign > 0) {
+      p_atomic_inc(&kbase_mem_stats.live_bos);
+      p_atomic_add(&kbase_mem_stats.live_bytes, size);
+      p_atomic_add(&kbase_mem_stats.commit_bytes, commit);
+      if (growable)
+         p_atomic_inc(&kbase_mem_stats.growable_bos);
+      p_atomic_inc(&kbase_mem_stats.allocs);
+   } else {
+      p_atomic_dec(&kbase_mem_stats.live_bos);
+      p_atomic_add(&kbase_mem_stats.live_bytes, -size);
+      p_atomic_add(&kbase_mem_stats.commit_bytes, -commit);
+      if (growable)
+         p_atomic_dec(&kbase_mem_stats.growable_bos);
+      p_atomic_inc(&kbase_mem_stats.frees);
+   }
+}
+
 static struct pan_kmod_bo *
 kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
                            uint32_t kmod_flags)
 {
    struct kbase_kmod_dev *kbase_dev =
       container_of(dev, struct kbase_kmod_dev, base);
-   const uint64_t page_size = kbase_kmod_page_size();
+   const uint64_t page_size = 4096;
+   int heap_fd = kmod_flags & PAN_KMOD_BO_FLAG_WB_MMAP
+                    ? kbase_dev->dma_heap_cached_fd
+                    : kbase_dev->dma_heap_fd;
+   if (heap_fd < 0) {
+      errno = ENOTSUP;
+      return NULL;
+   }
    struct dma_heap_allocation_data alloc = {
       .len = ALIGN_POT(size, page_size),
       .fd_flags = O_RDWR | O_CLOEXEC,
    };
 
-   if (kbase_dev->heap_is_ion) {
-      struct kbase_ion_alloc ia = {
-         .len = alloc.len,
-         .heap_id_mask = kbase_dev->ion_heap_mask,
-         .flags = 1, /* ION_FLAG_CACHED */
-      };
-      if (ioctl(kbase_dev->dma_heap_fd, KBASE_ION_IOC_ALLOC, &ia)) {
-         mesa_loge("kbase: ION_IOC_ALLOC failed: %s", strerror(errno));
-         return NULL;
-      }
-      alloc.fd = ia.fd;
-   } else if (ioctl(kbase_dev->dma_heap_uncached_fd >= 0 &&
-                       !(kmod_flags & PAN_KMOD_BO_FLAG_WB_MMAP)
-                    ? kbase_dev->dma_heap_uncached_fd
-                    : kbase_dev->dma_heap_fd,
-                    DMA_HEAP_IOCTL_ALLOC, &alloc)) {
+   if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
       mesa_loge("kbase: DMA_HEAP_IOCTL_ALLOC failed: %s", strerror(errno));
       return NULL;
    }
@@ -2770,90 +1915,6 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *dev, uint64_t size,
       dev, NULL, alloc.fd, alloc.len, kmod_flags, false);
    close(alloc.fd);
    return bo;
-}
-
-/* Without /dev/dma_heap and a new-ABI ION heap (MediaTek 4.14 kernels, a31:
- * ION_IOC_HEAP_QUERY is EINVAL), gralloc is the dma-buf allocator an app can
- * reach: a BLOB AHardwareBuffer, imported like a dma-heap buffer. Placed
- * maps (VK_EXT_map_memory_placed, 32-bit WoW64) need a dma-buf. A BO
- * without WB_MMAP asks for a CPU mapping gralloc keeps uncached (READ_RARELY),
- * the GPU does not snoop CPU caches here. */
-static struct pan_kmod_bo *
-kbase_kmod_bo_alloc_ahb(struct pan_kmod_dev *dev, uint64_t size,
-                        uint32_t kmod_flags)
-{
-#ifdef __ANDROID__
-   struct ahb_desc {
-      uint32_t width, height, layers, format;
-      uint64_t usage;
-      uint32_t stride, rfu0;
-      uint64_t rfu1;
-   };
-   struct native_handle {
-      int version, num_fds, num_ints, data[];
-   };
-   void *lib = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
-   int (*ahb_alloc)(const struct ahb_desc *, void **) =
-      lib ? dlsym(lib, "AHardwareBuffer_allocate") : NULL;
-   void (*ahb_release)(void *) =
-      lib ? dlsym(lib, "AHardwareBuffer_release") : NULL;
-   const struct native_handle *(*ahb_handle)(const void *) =
-      lib ? dlsym(lib, "AHardwareBuffer_getNativeHandle") : NULL;
-
-   if (!ahb_alloc || !ahb_release || !ahb_handle)
-      return NULL;
-
-   const uint64_t len = ALIGN_POT(size, kbase_kmod_page_size());
-   const uint64_t cpu = (kmod_flags & PAN_KMOD_BO_FLAG_WB_MMAP)
-                           ? 0x33 /* CPU_READ_OFTEN | CPU_WRITE_OFTEN */
-                           : 0x22 /* CPU_READ_RARELY | CPU_WRITE_RARELY */;
-   struct ahb_desc desc = {
-      .width = len, .height = 1, .layers = 1,
-      .format = 0x21 /* AHARDWAREBUFFER_FORMAT_BLOB */,
-      .usage = cpu | (1ull << 24) /* GPU_DATA_BUFFER */,
-   };
-   void *ahb = NULL;
-
-   if (len > UINT32_MAX)
-      return NULL;
-   if (ahb_alloc(&desc, &ahb)) {
-      desc.usage = cpu;
-      if (ahb_alloc(&desc, &ahb)) {
-         mesa_loge("kbase: gralloc BLOB allocation of %" PRIu64 " bytes "
-                   "failed", len);
-         return NULL;
-      }
-   }
-
-   /* The buffer is not always fd 0: an MTK handle is gralloc_extra, the
-    * dma-buf, an ashmem metadata region. */
-   const struct native_handle *h = ahb_handle(ahb);
-   struct pan_kmod_bo *bo = NULL;
-   for (int i = 0; h && i < h->num_fds && !bo; i++) {
-      char path[32], link[32] = "";
-      snprintf(path, sizeof(path), "/proc/self/fd/%d", h->data[i]);
-      if (readlink(path, link, sizeof(link) - 1) > 0 &&
-          (!strncmp(link, "/dmabuf:", 8) ||
-           !strcmp(link, "anon_inode:dmabuf")))
-         bo = kbase_kmod_import_dmabuf(dev, NULL, h->data[i], len,
-                                       kmod_flags, false);
-   }
-   /* The import holds its own dma-buf reference (and fd). */
-   ahb_release(ahb);
-   return bo;
-#else
-   return NULL;
-#endif
-}
-
-/* PANVK_KBASE_COHERENT_POOLS=1 fallback: later allocations use the 114
- * flags. BOs that were allocated coherent stay coherent. */
-static void
-kbase_coherent_pools_off(struct kbase_kmod_dev *kbase_dev, const char *why)
-{
-   if (p_atomic_xchg(&kbase_dev->coherent_pools, false))
-      mesa_logw("kbase: coherent pools off: %s (coherency mode %u)", why,
-                kbase_dev->coherency_mode);
 }
 
 static struct pan_kmod_bo *
@@ -2865,18 +1926,18 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
       container_of(dev, struct kbase_kmod_dev, base);
 
    if (!exclusive_vm &&
+       (kbase_dev->dma_heap_fd >= 0 ||
+        (!kbase_dev->is_csf && pan_arch(dev->props.gpu_id) == 9)) &&
        !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
                        PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
-                       PAN_KMOD_BO_FLAG_CSF_EVENT))) {
-      if (kbase_dev->dma_heap_fd >= 0)
-         return kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
-      struct pan_kmod_bo *bo = kbase_kmod_bo_alloc_ahb(dev, size, kmod_flags);
-      if (bo)
-         return bo;
-      /* A kbase BO still works for everything but a placed map. */
+                       PAN_KMOD_BO_FLAG_CSF_EVENT)))
+   {
+      struct pan_kmod_bo *dbo = kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
+      kbase_diag_track(dbo);
+      return dbo;
    }
 
-   const uint64_t page_size = kbase_kmod_page_size();
+   const uint64_t page_size = 4096;
    uint64_t va_pages = (size + page_size - 1) / page_size;
 
    struct kbase_kmod_bo *kbase_bo =
@@ -2893,101 +1954,29 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    uint64_t alloc_flags = to_kbase_mem_flags(kmod_flags);
    uint64_t alloc_gpu_va;
 
-   /* Perf review B2 (PANVK_KBASE_COHERENT_POOLS=1, see
-    * kbase_dev_query_props()): a CPU-cached BO asks for a system-coherent
-    * region instead of a GPU-coherent one (kbase rejects the two flags
-    * together). GPU-only, growable, GPU-uncached, executable and event
-    * memory keep the 114 flags. */
-   bool want_coherent =
-      p_atomic_read(&kbase_dev->coherent_pools) &&
-      (kmod_flags & PAN_KMOD_BO_FLAG_WB_MMAP) &&
-      !(kmod_flags & (PAN_KMOD_BO_FLAG_EXECUTABLE |
-                      PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
-                      PAN_KMOD_BO_FLAG_NO_MMAP |
-                      PAN_KMOD_BO_FLAG_GPU_UNCACHED |
-                      PAN_KMOD_BO_FLAG_CSF_EVENT));
-   if (want_coherent) {
-      alloc_flags &= ~BASE_MEM_COHERENT_LOCAL;
-      alloc_flags |= BASE_MEM_COHERENT_SYSTEM;
+   if (kmod_flags & (PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
+                     PAN_KMOD_BO_FLAG_LAZY_COMMIT)) {
+      /* Growable region: nothing committed up-front, grown in 2 MB
+       * increments on GPU page fault (matches panfork's heap setup). */
+      commit_pages = 0;
+      extension = MIN2((2 * 1024 * 1024) / page_size, va_pages);
    }
 
-   if (kmod_flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {
-      /* Growable region: grown in 2 MB increments on GPU page fault
-       * (matches panfork's heap setup).  A CPU-mapped BO gets the first
-       * increment committed so the CPU can write a header; CPU access past
-       * the committed pages faults, so only the GPU may touch the rest. */
-      extension = (2 * 1024 * 1024) / page_size;
-      commit_pages = (kmod_flags & PAN_KMOD_BO_FLAG_NO_MMAP)
-                        ? 0
-                        : MIN2(extension, va_pages);
-
-      /* v9 JM GPU-only growable regions (tiler heap, indirect varyings):
-       * commit one 2 MiB step and let the kernel place the region so that
-       * start + commit is 2 MiB aligned (TILER_ALIGN_TOP, JM-only flag, as
-       * kbase gives its own JIT heaps). The tiler heap descriptor's Top is
-       * then the end of the committed step, and GROW_ON_GPF commits the
-       * region step by step instead of all at once (bmdhacks/malisx2, MIT). */
-      if (!kbase_dev->is_csf && pan_arch(dev->props.gpu_id) == 9 &&
-          (kmod_flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
-         alloc_flags |= KBASE_JM_MEM_TILER_ALIGN_TOP;
-         commit_pages = MIN2(extension, va_pages);
+   const uint64_t tiler_align_top = UINT64_C(1) << 20;
+   if (kmod_flags & PAN_KMOD_BO_FLAG_TILER_HEAP) {
+      if (kbase_dev->is_csf || pan_arch(dev->props.gpu_id) != 9 ||
+          !(kmod_flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) ||
+          size < PAN_KMOD_TILER_HEAP_CHUNK_SIZE) {
+         errno = EINVAL;
+         goto err_free_bo;
       }
-
-      /* Bifrost JM (no JIT, see dev_create): commit 1 MiB up front and let
-       * GPU faults grow the rest in 2 MiB steps (JimVulkan/mali-panvk). */
-      if (!kbase_dev->is_csf && pan_arch(dev->props.gpu_id) < 9 &&
-          (kmod_flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
-         commit_pages = MIN2((1024 * 1024) / page_size, va_pages);
-         /* jm-v7 105: a region under 64 MiB (the geometry emulation
-          * buffers and 2 MiB slabs of the v6/v7 gs_pool; the tiler heaps,
-          * tess arena and indirect varying buffer are 64 MiB or more and
-          * keep 1 MiB + 2 MiB steps) commits and grows in steps of 1/64 of
-          * its size, 64 KiB to 1 MiB. Each GS draw has its own buffers, and
-          * a 1 MiB commit + 2 MiB growth per buffer was the floor of a
-          * draw's footprint: 256 tessellated GS draws in one command
-          * buffer committed 768 MiB before the GPU ran (G72 OOM kill).
-          * PANVK_V7_GROW_STEP=0 = old.
-          */
-         static int small_step = -1;
-         if (small_step < 0) {
-            const char *e = getenv("PANVK_V7_GROW_STEP");
-            small_step = !(e && !strcmp(e, "0"));
-         }
-         const uint64_t big_pages = (64ull * 1024 * 1024) / page_size;
-         if (small_step && va_pages < big_pages) {
-            const uint64_t step =
-               CLAMP(va_pages / 64, (64 * 1024) / page_size,
-                     (1024 * 1024) / page_size);
-            extension = step;
-            commit_pages = MIN2(step, va_pages);
-         }
-         /* jm-v7 115: info level for the first 8 per process, then debug
-          * (every gs_pool slab and GS emulation buffer comes here).
-          * MESA_LOG_LEVEL=debug shows them all.
-          */
-         static unsigned grow_logged;
-         const unsigned grow_n = p_atomic_inc_return(&grow_logged);
-         const bool grow_info = grow_n <= 8;
-         mesa_log(grow_info ? MESA_LOG_INFO : MESA_LOG_DEBUG, MESA_LOG_TAG,
-                  "kbase: v%u growable BO, GROW_ON_GPF, %" PRIu64
-                  " of %" PRIu64 " pages committed%s",
-                  pan_arch(dev->props.gpu_id), commit_pages, va_pages,
-                  grow_n == 8 ? " (later ones at debug level)" : "");
-      }
+      extension = PAN_KMOD_TILER_HEAP_CHUNK_SIZE / page_size;
+      commit_pages = extension;
+      alloc_flags |= tiler_align_top;
    }
-
-   /* MEM_ALLOC_EX (nr 59, 64 bytes) exists on CSF uAPI 1.9+ and the kernel
-    * implements legacy MEM_ALLOC (nr 5) as ALLOC_EX with fixed_address 0, so
-    * both build the same request.  Some vendor CSF kernels (v14 G1-Ultra,
-    * Linux 6.12) reject ALLOC_EX with ENOTTY: fall back to MEM_ALLOC until
-    * one path has succeeded, then stick to it. */
-retry_alloc:;
-   uint32_t path = p_atomic_read(&kbase_dev->mem_alloc_path);
-   bool done = false;
 
    if (kbase_dev->is_csf &&
-       pan_kmod_driver_version_at_least(&dev->driver, 1, 9) &&
-       path != KBASE_MEM_ALLOC_PATH_LEGACY) {
+       pan_kmod_driver_version_at_least(&dev->driver, 1, 9)) {
       /* Match current Arm userspace on modern CSF kernels.  Besides keeping
        * the allocation ABI aligned with kbase, this leaves room for fixed-VA
        * and future allocation parameters without another backend split. */
@@ -3000,26 +1989,15 @@ retry_alloc:;
          },
       };
 
-      if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req) == 0) {
-         if (p_atomic_cmpxchg(&kbase_dev->mem_alloc_path, 0,
-                              KBASE_MEM_ALLOC_PATH_EX) == 0)
-            mesa_logi("kbase: mem_alloc via ALLOC_EX");
-         alloc_flags = req.out.flags;
-         alloc_gpu_va = req.out.gpu_va;
-         done = true;
-      } else {
-         const int err = errno;
-         if (path || (err != ENOTTY && err != EINVAL)) {
-            mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC_EX failed: %s",
-                      strerror(err));
-            goto err_alloc;
-         }
-         mesa_logw("kbase: KBASE_IOCTL_MEM_ALLOC_EX failed: %s; "
-                   "trying KBASE_IOCTL_MEM_ALLOC", strerror(err));
+      if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
+         mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC_EX failed: %s",
+                   strerror(errno));
+         goto err_free_bo;
       }
-   }
 
-   if (!done) {
+      alloc_flags = req.out.flags;
+      alloc_gpu_va = req.out.gpu_va;
+   } else {
       union kbase_ioctl_mem_alloc req = {
          .in = {
             .va_pages = va_pages,
@@ -3029,48 +2007,40 @@ retry_alloc:;
          },
       };
 
+      if (pan_v9_trace_enabled())
+         mesa_logi("kbase: MEM_ALLOC req: va_pages=%llu commit_pages=%llu extension=%llu flags=0x%llx kmod_flags=0x%x", (unsigned long long)va_pages, (unsigned long long)commit_pages, (unsigned long long)extension, (unsigned long long)alloc_flags, kmod_flags);
       int ret = ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
-      if (ret && (errno == EINVAL || errno == ENOMEM) &&
-          (alloc_flags & KBASE_JM_MEM_TILER_ALIGN_TOP)) {
-         /* Kernel without TILER_ALIGN_TOP: the old full-size behaviour. */
-         req.in.flags = alloc_flags & ~KBASE_JM_MEM_TILER_ALIGN_TOP;
-         req.in.commit_pages = 0;
-         ret = ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
+      if (ret && errno == EINVAL &&
+          (kmod_flags & PAN_KMOD_BO_FLAG_TILER_HEAP)) {
+         kmod_flags &= ~PAN_KMOD_BO_FLAG_TILER_HEAP;
+         alloc_flags &= ~tiler_align_top;
          commit_pages = 0;
+         req = (union kbase_ioctl_mem_alloc){
+            .in = {
+               .va_pages = va_pages,
+               .commit_pages = commit_pages,
+               .extension = extension,
+               .flags = alloc_flags,
+            },
+         };
+         ret = ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
       }
       if (ret) {
-         mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC failed: %s", strerror(errno));
-         goto err_alloc;
+         mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC failed: %s (%llu pages, "
+                   "flags 0x%llx%s)", strerror(errno),
+                   (unsigned long long)va_pages,
+                   (unsigned long long)alloc_flags,
+                   (alloc_flags & BASE_MEM_PROT_GPU_EX) ? ", executable" : "");
+         goto err_free_bo;
       }
-      if (p_atomic_cmpxchg(&kbase_dev->mem_alloc_path, 0,
-                           KBASE_MEM_ALLOC_PATH_LEGACY) == 0)
-         mesa_logi("kbase: mem_alloc via ALLOC");
 
       alloc_flags = req.out.flags;
       alloc_gpu_va = req.out.gpu_va;
-   }
-
-   if (want_coherent) {
-      if (!(alloc_flags & BASE_MEM_COHERENT_SYSTEM)) {
-         /* kbase dropped the flag, so this region is neither system- nor
-          * GPU-coherent: free it and allocate with the 114 flags. */
-         struct kbase_ioctl_mem_free free_req = { .gpu_addr = alloc_gpu_va };
-         ioctl(dev->fd, KBASE_IOCTL_MEM_FREE, &free_req);
-         kbase_coherent_pools_off(kbase_dev, "the kernel dropped "
-                                             "BASE_MEM_COHERENT_SYSTEM");
-         want_coherent = false;
-         alloc_flags = to_kbase_mem_flags(kmod_flags);
-         goto retry_alloc;
-      }
-      mesa_logi_once("kbase: coherent pools on: the kernel kept "
-                     "BASE_MEM_COHERENT_SYSTEM (flags 0x%" PRIx64 "), no CPU "
-                     "cache maintenance on CPU-cached BOs",
-                     alloc_flags);
+      if (!(alloc_flags & tiler_align_top))
+         kmod_flags &= ~PAN_KMOD_BO_FLAG_TILER_HEAP;
    }
 
    kbase_bo->same_va = (alloc_flags & BASE_MEM_SAME_VA) != 0;
-   kbase_bo->cpu_gpu_coherent =
-      (alloc_flags & BASE_MEM_COHERENT_SYSTEM) != 0;
 
    /* Establish the CPU mapping right away:
     *  - for SAME_VA regions out.gpu_va is a cookie, and this mmap() is what
@@ -3097,41 +2067,24 @@ retry_alloc:;
    kbase_bo->gpu_mapping = cpu_ptr;
    kbase_bo->gpu_va = kbase_bo->same_va ? (uintptr_t)cpu_ptr : alloc_gpu_va;
 
-   if (commit_pages && !(kmod_flags & PAN_KMOD_BO_FLAG_NO_ZERO)) {
-      memset(cpu_ptr, 0, commit_pages * page_size);
-      if ((alloc_flags & BASE_MEM_CACHED_CPU) && !kbase_bo->cpu_gpu_coherent) {
-         struct kbase_ioctl_mem_sync sync_req = {
-            .handle = kbase_bo->gpu_va,
-            .user_addr = (uintptr_t)cpu_ptr,
-            .size = commit_pages * page_size,
-            .type = BASE_SYNCSET_OP_MSYNC,
-         };
-         if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_SYNC, &sync_req))
-            mesa_loge("kbase: KBASE_IOCTL_MEM_SYNC failed: %s",
-                      strerror(errno));
-      }
-   }
-
    /* Allocate a unique u32 handle for the pan_kmod handle_to_bo table. */
    uint32_t handle = p_atomic_inc_return(&kbase_dev->next_handle);
 
-   /* A system-coherent CPU-cached BO needs no CPU cache maintenance:
-    * IO_COHERENT makes pan_kmod_queue_bo_map_sync() skip it. */
    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm,
-                    va_pages * page_size,
-                    want_coherent ? kmod_flags | PAN_KMOD_BO_FLAG_IO_COHERENT
-                                  : kmod_flags,
-                    handle);
+                    va_pages * page_size, kmod_flags, handle);
+   kbase_bo->stats_counted = true;
+   kbase_bo->initial_commit = commit_pages * page_size;
+   kbase_bo->growable = extension != 0;
+   kbase_mem_stats_add(va_pages * page_size, kbase_bo->initial_commit,
+                       kbase_bo->growable, 1);
+   if (kbase_bo->growable) {
+      simple_mtx_lock(&kbase_grow_lock);
+      list_addtail(&kbase_bo->grow_link, &kbase_grow_list);
+      simple_mtx_unlock(&kbase_grow_lock);
+   }
+   kbase_diag_track(&kbase_bo->base);
    return &kbase_bo->base;
 
-err_alloc:
-   if (want_coherent) {
-      kbase_coherent_pools_off(kbase_dev, "a BASE_MEM_COHERENT_SYSTEM "
-                                          "allocation failed");
-      want_coherent = false;
-      alloc_flags = to_kbase_mem_flags(kmod_flags);
-      goto retry_alloc;
-   }
 err_free_bo:
    pan_kmod_dev_free(dev, kbase_bo);
    return NULL;
@@ -3142,16 +2095,46 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 {
    struct kbase_kmod_bo *kbase_bo =
       container_of(bo, struct kbase_kmod_bo, base);
-   struct kbase_kmod_dev *kbase_dev =
-      container_of(bo->dev, struct kbase_kmod_dev, base);
-
-   if (kbase_bo->nc_listed) {
-      simple_mtx_lock(&kbase_dev->nc_lock);
-      list_del(&kbase_bo->nc_link);
-      simple_mtx_unlock(&kbase_dev->nc_lock);
-   }
 
    pan_kmod_bo_cleanup(bo);
+
+   if (kbase_bo->growable) {
+      simple_mtx_lock(&kbase_grow_lock);
+      list_del(&kbase_bo->grow_link);
+      simple_mtx_unlock(&kbase_grow_lock);
+   }
+
+   if (kbase_bo->stats_counted)
+      kbase_mem_stats_add(bo->size, kbase_bo->initial_commit,
+                          kbase_bo->growable, -1);
+
+   if (kbase_bo->diag_tracked) {
+      simple_mtx_lock(&kbase_diag_lock);
+      list_del(&kbase_bo->diag_link);
+      simple_mtx_unlock(&kbase_diag_lock);
+   }
+
+   if (kbase_diag_tracking() && kbase_free_delay_ns) {
+      struct kbase_quar_bo *q = calloc(1, sizeof(*q));
+      if (q) {
+         q->gpu_va = kbase_bo->gpu_va;
+         q->size = bo->size;
+         q->freed_ns = os_time_get_nano();
+         q->cpu_ptr = kbase_bo->cpu_ptr;
+         q->gpu_mapping = kbase_bo->gpu_mapping;
+         q->same_va = kbase_bo->same_va;
+         q->owns_cpu_mapping = kbase_bo->owns_cpu_mapping;
+         q->dmabuf_fd = kbase_bo->dmabuf_fd;
+         q->fd = bo->dev->fd;
+         q->flags = bo->flags;
+         simple_mtx_lock(&kbase_diag_lock);
+         list_addtail(&q->link, &kbase_quar_list);
+         simple_mtx_unlock(&kbase_diag_lock);
+         pan_kmod_dev_free(bo->dev, kbase_bo);
+         kbase_quar_reap(-1, false);
+         return;
+      }
+   }
 
    /* For SAME_VA regions, munmap() alone tears the whole region down
     * (free-on-close); a MEM_FREE afterwards would hit a stale VA.  For
@@ -3194,7 +2177,10 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, uint32_t handle, uint64_t size)
 static struct pan_kmod_bo *
 kbase_kmod_bo_import_fd(struct pan_kmod_dev *dev, int fd, uint64_t size)
 {
-   return kbase_kmod_import_dmabuf(dev, NULL, fd, size, 0, true);
+   struct pan_kmod_bo *bo = kbase_kmod_import_dmabuf(dev, NULL, fd, size, 0,
+                                                     true);
+   kbase_diag_track(bo);
+   return bo;
 }
 
 static int
@@ -3223,14 +2209,8 @@ kbase_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
 }
 
 /* Return the CPU mapping established at allocation time.  A SAME_VA region
- * has exactly one CPU mapping and kbase's get_unmapped_area rejects both
- * MAP_FIXED and mremap(MREMAP_FIXED) (measured on G615: EINVAL).  A
- * caller-chosen address (VK_EXT_map_memory_placed, 32-bit WoW64 needs
- * < 4 GiB) therefore only works for dma-buf backed BOs: the dma-buf is mapped
- * a second time at that address, sharing pages with the GPU (no copy, no
- * sync).  panvk allocates host-visible memory from the dma-heap when the app
- * enables memoryMapPlaced (patch 091), from gralloc without a dma-heap or
- * ION heap (kbase_kmod_bo_alloc_ahb()). */
+ * has exactly one CPU mapping (its address is the GPU VA), so we cannot
+ * honor requests for a caller-chosen address. */
 static void *
 kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, UNUSED int flags,
                    void *host_addr)
@@ -3238,42 +2218,45 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, UNUSED int flags,
    struct kbase_kmod_bo *kbase_bo =
       container_of(bo, struct kbase_kmod_bo, base);
 
+   if (host_addr != NULL && host_addr != kbase_bo->cpu_ptr) {
+      mesa_loge("kbase: mapping a BO at a caller-chosen address is not "
+                "supported (SAME_VA)");
+      errno = ENOTSUP;
+      return MAP_FAILED;
+   }
+
    if (!kbase_bo->cpu_ptr) {
       errno = EINVAL;
       return MAP_FAILED;
    }
 
-   if (host_addr == NULL || host_addr == kbase_bo->cpu_ptr)
-      return kbase_bo->cpu_ptr;
-
-   if (kbase_bo->dmabuf_fd < 0) {
-      mesa_loge("kbase: placed map of a non-dma-buf BO is not supported");
-      errno = ENOTSUP;
-      return MAP_FAILED;
+   /* A CPU access to a page of a grow-on-fault region that has no backing
+    * is fatal (SIGBUS): back all of a LAZY_COMMIT buffer before the CPU
+    * gets the pointer. */
+   if ((bo->flags & PAN_KMOD_BO_FLAG_LAZY_COMMIT) &&
+       !p_atomic_read(&kbase_bo->fully_committed)) {
+      struct kbase_ioctl_mem_commit commit = {
+         .gpu_addr = kbase_bo->gpu_va,
+         .pages = bo->size / 4096,
+      };
+      if (ioctl(bo->dev->fd, KBASE_IOCTL_MEM_COMMIT, &commit)) {
+         mesa_loge("kbase: KBASE_IOCTL_MEM_COMMIT of %" PRIu64 " pages "
+                   "failed: %s", (uint64_t)commit.pages, strerror(errno));
+         errno = ENOMEM;
+         return MAP_FAILED;
+      }
+      p_atomic_set(&kbase_bo->fully_committed, true);
    }
 
-   /* MAP_FIXED is the VK_EXT_map_memory_placed contract: the range is the
-    * caller's (usually a PROT_NONE reservation). */
-   void *p = mmap(host_addr, bo->size, PROT_READ | PROT_WRITE,
-                  MAP_SHARED | MAP_FIXED, kbase_bo->dmabuf_fd, 0);
-   if (p == MAP_FAILED)
-      mesa_loge("kbase: placed dma-buf mmap at %p failed: %s", host_addr,
-                strerror(errno));
-   return p;
+   return kbase_bo->cpu_ptr;
 }
 
-/* Normally the mapping belongs to the BO and lives until bo_free: unmapping
- * a SAME_VA region would free its GPU mapping too.  Only a placed dma-buf
- * alias (any other address) is unmapped. */
+/* The mapping belongs to the BO and lives until bo_free: unmapping a
+ * SAME_VA region would free its GPU mapping too. */
 static int
-kbase_kmod_bo_munmap(struct pan_kmod_bo *bo, void *host_addr, size_t size)
+kbase_kmod_bo_munmap(UNUSED struct pan_kmod_bo *bo, UNUSED void *host_addr,
+                     UNUSED size_t size)
 {
-   struct kbase_kmod_bo *kbase_bo =
-      container_of(bo, struct kbase_kmod_bo, base);
-
-   if (host_addr && host_addr != kbase_bo->cpu_ptr &&
-       host_addr != kbase_bo->gpu_mapping)
-      return munmap(host_addr, size);
    return 0;
 }
 
@@ -3294,23 +2277,6 @@ kbase_kmod_bo_wait(struct pan_kmod_bo *bo, int64_t timeout_ns,
    return true;
 }
 
-/* KBASE_IOCTL_CS_EVENT_SIGNAL is _IO (mali_kbase_ioctl.h, same as
- * kbase_csf_uapi.h:302) and carries no payload, so it cannot go through
- * pan_kmod_ioctl(). The kernel re-walks CSF event memory and resumes any
- * CSG suspended on a wait the CPU just satisfied. A cache clean does not.
- */
-static int
-kbase_kmod_cs_event_signal(struct pan_kmod_dev *dev)
-{
-   if (ioctl(dev->fd, KBASE_IOCTL_CS_EVENT_SIGNAL)) {
-      mesa_loge("kbase: KBASE_IOCTL_CS_EVENT_SIGNAL failed: %s",
-                strerror(errno));
-      return -1;
-   }
-
-   return 0;
-}
-
 static int
 kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
 {
@@ -3319,23 +2285,16 @@ kbase_kmod_flush_bo_map_syncs(struct pan_kmod_dev *dev)
       struct kbase_kmod_bo *kbase_bo =
          container_of(sync->bo, struct kbase_kmod_bo, base);
 
-      const bool flush = sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH;
-
-      /* System-coherent regions (dma-heap imports on DDKs that report
-       * BASE_MEM_COHERENT_SYSTEM) need no MEM_SYNC; the ioctl rejects
-       * them with EINVAL. */
-      if (kbase_bo->cpu_gpu_coherent)
-         continue;
-
       struct kbase_ioctl_mem_sync req = {
          .handle = kbase_bo->gpu_va,
          .user_addr = (uintptr_t)kbase_bo->cpu_ptr + sync->start,
          .size = sync->size,
-         .type = flush ? BASE_SYNCSET_OP_MSYNC : BASE_SYNCSET_OP_CSYNC,
+         .type = sync->type == PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH
+                    ? BASE_SYNCSET_OP_MSYNC
+                    : BASE_SYNCSET_OP_CSYNC,
       };
 
-      int ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_SYNC, &req);
-      if (ret) {
+      if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_SYNC, &req)) {
          mesa_loge("kbase: KBASE_IOCTL_MEM_SYNC failed: %s", strerror(errno));
          return -1;
       }
@@ -3471,491 +2430,6 @@ kbase_kmod_bo_set_label(UNUSED struct pan_kmod_dev *dev,
  * ops vtable
  * ---------------------------------------------------------------------- */
 
-static struct kbase_atom_slot *
-kbase_atom_alloc_try(struct kbase_kmod_dev *kd, struct pan_kmod_bo **bos,
-                      uint32_t nbo, uint32_t core_req, bool no_waiter)
-{
-   simple_mtx_lock(&kd->atoms_lock);
-   for (unsigned attempt = 0; attempt < 255; attempt++) {
-      uint64_t num = (kd->next_atom_number++ % 255) + 1;
-      bool used = false;
-
-      for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-         if (kd->atoms[i].atom_number == num) {
-            used = true;
-            break;
-         }
-      }
-
-      if (used)
-         continue;
-
-      for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-         if (!kd->atoms[i].atom_number) {
-            struct kbase_atom_slot *s = &kd->atoms[i];
-            s->atom_number = num;
-            s->completed = s->errored = false;
-            s->waiters = no_waiter ? 0 : 1;
-            s->core_req = core_req;
-            kd->atom_failed[num] = false;
-            kd->last_event_code[num] = 0;
-            kd->last_done_atom_ctx[num] = 0;
-            kd->last_done_code_ctx[num] = 0;
-            s->nbo = MIN2(nbo, ARRAY_SIZE(s->bos));
-            for (uint32_t j = 0; j < s->nbo; j++)
-               s->bos[j] = bos[j];
-            simple_mtx_unlock(&kd->atoms_lock);
-            return s;
-         }
-      }
-   }
-
-   simple_mtx_unlock(&kd->atoms_lock);
-   return NULL;
-}
-
-static void
-kbase_atom_process_event_locked(struct kbase_kmod_dev *kd,
-                                 const struct base_jd_event_v2 *ev)
-{
-   unsigned num = ev->atom_number;
-   bool errored = ev->event_code != BASE_JD_EVENT_DONE;
-   kd->last_event_code[num] = ev->event_code;
-   kd->atom_failed[num] = errored;
-   kd->last_done_atom_ctx[num] = num;
-   kd->last_done_code_ctx[num] = ev->event_code;
-
-   for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-      if (num && kd->atoms[i].atom_number == num) {
-         struct kbase_atom_slot *s = &kd->atoms[i];
-         s->completed = true;
-         s->errored = errored;
-         if (s->busy_counted) {
-            s->busy_counted = false;
-            if (!--kd->busy_inflight)
-               kd->busy_ns += os_time_get_nano() - kd->busy_start_ns;
-         }
-         if (errored)
-            mesa_loge("kbase: JM atom %u failed: event=0x%x core_req=0x%x",
-                      num, ev->event_code, s->core_req);
-         if (s->waiters == 0)
-            s->atom_number = 0;
-         return;
-      }
-   }
-
-   if (errored)
-      mesa_loge("kbase: untracked JM atom %u failed: event=0x%x",
-                num, ev->event_code);
-}
-
-static int
-kbase_drain_events(struct kbase_kmod_dev *kd, int timeout_ms)
-{
-   struct pollfd pfd = { .fd = kd->base.fd, .events = POLLIN };
-   int ret = poll(&pfd, 1, timeout_ms);
-   if (ret <= 0)
-      return ret < 0 && errno != EINTR ? -1 : 0;
-   if (!(pfd.revents & POLLIN))
-      return -1;
-
-   /* jm-v7 114: up to 16 events per read(). kbase_read() copies queued
-    * events while the buffer has room and returns as soon as the queue is
-    * empty once it has copied one, so a short read means the queue was
-    * drained and no further poll() is needed. Before, every event cost a
-    * poll() plus a read(). PANVK_KBASE_EVENT_BATCH=0 = one per read (old).
-    */
-   static int ev_batch = -1;
-   if (ev_batch < 0) {
-      const char *e = getenv("PANVK_KBASE_EVENT_BATCH");
-      ev_batch = !(e && e[0] == '0');
-   }
-   const unsigned max_ev = ev_batch ? 16 : 1;
-
-   simple_mtx_lock(&kd->atoms_read_lock);
-   for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-      struct pollfd rfd = { .fd = kd->base.fd, .events = POLLIN };
-      ret = poll(&rfd, 1, 0);
-      if (ret <= 0) {
-         ret = ret < 0 && errno != EINTR ? -1 : 0;
-         break;
-      }
-      if (!(rfd.revents & POLLIN)) {
-         ret = -1;
-         break;
-      }
-
-      struct base_jd_event_v2 ev[16];
-      ssize_t n;
-      do {
-         n = read(kd->base.fd, ev, max_ev * sizeof(ev[0]));
-      } while (n < 0 && errno == EINTR);
-      if (n <= 0 || n % (ssize_t)sizeof(ev[0])) {
-         ret = -1;
-         break;
-      }
-
-      const unsigned got = n / sizeof(ev[0]);
-      simple_mtx_lock(&kd->atoms_lock);
-      for (unsigned j = 0; j < got; j++)
-         kbase_atom_process_event_locked(kd, &ev[j]);
-      simple_mtx_unlock(&kd->atoms_lock);
-      ret = 0;
-      if (got < max_ev)
-         break;
-   }
-   simple_mtx_unlock(&kd->atoms_read_lock);
-   return ret;
-}
-
-static unsigned
-kbase_reclaim_completed(struct kbase_kmod_dev *kd)
-{
-   unsigned n = 0;
-   simple_mtx_lock(&kd->atoms_lock);
-   for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-      if (kd->atoms[i].atom_number && kd->atoms[i].completed) {
-         kd->atoms[i].atom_number = 0;
-         n++;
-      }
-   }
-   simple_mtx_unlock(&kd->atoms_lock);
-   return n;
-}
-
-static struct kbase_atom_slot *
-kbase_atom_alloc(struct kbase_kmod_dev *kd, struct pan_kmod_bo **bos,
-                 uint32_t nbo, uint32_t core_req, bool no_waiter)
-{
-   for (unsigned tries = 0; tries < 10000; tries++) {
-      struct kbase_atom_slot *s =
-         kbase_atom_alloc_try(kd, bos, nbo, core_req, no_waiter);
-      if (s)
-         return s;
-      if (kbase_drain_events(kd, 0) < 0)
-         return NULL;
-      if (!kbase_reclaim_completed(kd) && kbase_drain_events(kd, 1) < 0)
-         return NULL;
-   }
-
-   mesa_loge("kbase: JM atom table is full");
-   return NULL;
-}
-
-static bool
-kbase_wait_atom(struct kbase_kmod_dev *kd, uint64_t atom_num,
-                 int64_t timeout_ns)
-{
-   if (!atom_num)
-      return true;
-   if (atom_num >= KBASE_MAX_ATOMS) {
-      errno = EINVAL;
-      return false;
-   }
-
-   int64_t deadline = timeout_ns < 0 ? -1 :
-                      os_time_get_absolute_timeout(timeout_ns);
-   if (kbase_drain_events(kd, 0) < 0)
-      return false;
-
-   for (;;) {
-      simple_mtx_lock(&kd->atoms_lock);
-      bool present = false;
-      for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-         struct kbase_atom_slot *s = &kd->atoms[i];
-         if (s->atom_number != atom_num)
-            continue;
-         present = true;
-         if (s->completed) {
-            bool ok = !s->errored;
-            if (s->waiters > 0 && --s->waiters == 0)
-               s->atom_number = 0;
-            simple_mtx_unlock(&kd->atoms_lock);
-            return ok;
-         }
-         break;
-      }
-
-      if (!present) {
-         if (kd->atom_failed[atom_num]) {
-            simple_mtx_unlock(&kd->atoms_lock);
-            return false;
-         }
-         if (kd->last_done_atom_ctx[atom_num] == atom_num) {
-            bool ok = kd->last_done_code_ctx[atom_num] == BASE_JD_EVENT_DONE;
-            simple_mtx_unlock(&kd->atoms_lock);
-            return ok;
-         }
-      }
-      simple_mtx_unlock(&kd->atoms_lock);
-
-      if (deadline >= 0 && os_time_get_nano() >= deadline)
-         return false;
-      if (kbase_drain_events(kd, 1) < 0)
-         return false;
-   }
-}
-
-/* JM GPU stats: count the atom in flight before JOB_SUBMIT (its event can't
- * come earlier), and back out when the ioctl fails. */
-static void
-kbase_busy_begin(struct kbase_kmod_dev *kd, struct kbase_atom_slot *slot)
-{
-   slot->busy_counted = false;
-   if (!kd->busy_track)
-      return;
-   simple_mtx_lock(&kd->atoms_lock);
-   if (!kd->busy_inflight++)
-      kd->busy_start_ns = os_time_get_nano();
-   slot->busy_counted = true;
-   simple_mtx_unlock(&kd->atoms_lock);
-}
-
-static void
-kbase_busy_cancel_locked(struct kbase_kmod_dev *kd,
-                         struct kbase_atom_slot *slot)
-{
-   if (slot->busy_counted && !--kd->busy_inflight)
-      kd->busy_ns += os_time_get_nano() - kd->busy_start_ns;
-   slot->busy_counted = false;
-}
-
-uint64_t
-kbase_kmod_bo_committed_size(struct pan_kmod_dev *dev, struct pan_kmod_bo *bo)
-{
-   if (dev->ops != &kbase_kmod_ops)
-      return bo->size;
-
-   struct kbase_kmod_bo *kb = container_of(bo, struct kbase_kmod_bo, base);
-   union kbase_ioctl_mem_query q = {
-      .in = {.gpu_addr = kb->gpu_va, .query = KBASE_MEM_QUERY_COMMIT_SIZE},
-   };
-   if (ioctl(dev->fd, KBASE_IOCTL_MEM_QUERY, &q) < 0)
-      return bo->size;
-   return MIN2(q.out.value * kbase_kmod_page_size(), bo->size);
-}
-
-void
-kbase_kmod_jm_busy_track(struct pan_kmod_dev *dev)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   kd->busy_track = !kd->is_csf;
-}
-
-uint64_t
-kbase_kmod_jm_busy_ns(struct pan_kmod_dev *dev)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   simple_mtx_lock(&kd->atoms_lock);
-   uint64_t ns = kd->busy_ns;
-   if (kd->busy_inflight)
-      ns += os_time_get_nano() - kd->busy_start_ns;
-   simple_mtx_unlock(&kd->atoms_lock);
-   return ns;
-}
-
-uint64_t
-kbase_kmod_job_submit(struct pan_kmod_dev *dev, uint64_t jc,
-                      uint32_t core_req, struct pan_kmod_bo **bos,
-                      uint32_t nbo, struct base_external_resource *ext_res,
-                      uint32_t next_res)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   if (kd->is_csf) {
-      errno = ENOTSUP;
-      return 0;
-   }
-   if (ext_res && next_res > UINT16_MAX) {
-      errno = EINVAL;
-      return 0;
-   }
-
-   struct kbase_atom_slot *slot =
-      kbase_atom_alloc(kd, bos, nbo, core_req, false);
-   if (!slot)
-      return 0;
-
-   struct base_jd_atom atom = {
-      .jc = jc,
-      .core_req = core_req,
-      .atom_number = (uint8_t)slot->atom_number,
-   };
-   if (ext_res && next_res) {
-      atom.extres_list = (uintptr_t)ext_res;
-      atom.nr_extres = (uint16_t)next_res;
-      atom.core_req |= BASE_JD_REQ_EXTERNAL_RESOURCES;
-   }
-
-   struct {
-      __u64 seq_nr;
-      struct base_jd_atom atom;
-   } w = { .atom = atom };
-   struct kbase_ioctl_job_submit sub = {
-      .addr = kd->atom_seq_nr ? (uintptr_t)&w : (uintptr_t)&atom,
-      .nr_atoms = 1,
-      .stride = kd->atom_stride,
-   };
-   kbase_busy_begin(kd, slot);
-   if (ioctl(dev->fd, KBASE_IOCTL_JOB_SUBMIT, &sub) < 0) {
-      mesa_loge("kbase: JOB_SUBMIT failed: %s", strerror(errno));
-      simple_mtx_lock(&kd->atoms_lock);
-      kbase_busy_cancel_locked(kd, slot);
-      slot->atom_number = 0;
-      simple_mtx_unlock(&kd->atoms_lock);
-      return 0;
-   }
-   return atom.atom_number;
-}
-
-uint64_t
-kbase_kmod_job_submit_dep(struct pan_kmod_dev *dev, uint64_t jc,
-                          uint32_t core_req, struct pan_kmod_bo **bos,
-                          uint32_t nbo, uint64_t dep0, uint8_t dep0_type,
-                          uint64_t dep1, uint8_t dep1_type, bool no_waiter)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   if (kd->is_csf) {
-      errno = ENOTSUP;
-      return 0;
-   }
-
-   struct kbase_atom_slot *slot =
-      kbase_atom_alloc(kd, bos, nbo, core_req, no_waiter);
-   if (!slot)
-      return 0;
-
-   struct base_jd_atom atom = {
-      .jc = jc,
-      .core_req = core_req,
-      .atom_number = (uint8_t)slot->atom_number,
-   };
-   uint64_t deps[2] = { dep0, dep1 };
-   uint8_t types[2] = { dep0_type, dep1_type };
-   if (deps[1] == deps[0])
-      deps[1] = 0;
-   for (unsigned i = 0; i < 2; i++) {
-      bool use = deps[i] && types[i] && deps[i] != atom.atom_number;
-      atom.pre_dep[i].atom_id = use ? (uint8_t)deps[i] : 0;
-      atom.pre_dep[i].dependency_type = use ? types[i] : 0;
-   }
-
-   struct {
-      __u64 seq_nr;
-      struct base_jd_atom atom;
-   } w = { .atom = atom };
-   struct kbase_ioctl_job_submit sub = {
-      .addr = kd->atom_seq_nr ? (uintptr_t)&w : (uintptr_t)&atom,
-      .nr_atoms = 1,
-      .stride = kd->atom_stride,
-   };
-   kbase_busy_begin(kd, slot);
-   if (ioctl(dev->fd, KBASE_IOCTL_JOB_SUBMIT, &sub) < 0) {
-      mesa_loge("kbase: JOB_SUBMIT(dep) failed: %s", strerror(errno));
-      simple_mtx_lock(&kd->atoms_lock);
-      kbase_busy_cancel_locked(kd, slot);
-      slot->atom_number = 0;
-      simple_mtx_unlock(&kd->atoms_lock);
-      return 0;
-   }
-   return atom.atom_number;
-}
-
-void
-kbase_kmod_atom_release(struct pan_kmod_dev *dev, uint64_t atom_num)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   if (kd->is_csf) {
-      errno = ENOTSUP;
-      return;
-   }
-   if (!atom_num)
-      return;
-
-   simple_mtx_lock(&kd->atoms_lock);
-   for (unsigned i = 0; i < KBASE_MAX_ATOMS; i++) {
-      struct kbase_atom_slot *s = &kd->atoms[i];
-      if (s->atom_number != atom_num)
-         continue;
-      if (s->waiters > 0)
-         s->waiters--;
-      if (s->waiters == 0 && s->completed)
-         s->atom_number = 0;
-      break;
-   }
-   simple_mtx_unlock(&kd->atoms_lock);
-}
-
-bool
-kbase_kmod_job_submit_retry(struct pan_kmod_dev *dev, uint64_t jc,
-                            uint32_t core_req, struct pan_kmod_bo **bos,
-                            uint32_t nbo, struct base_external_resource *ext_res,
-                            uint32_t next_res, int max_attempts)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   if (kd->is_csf) {
-      errno = ENOTSUP;
-      return false;
-   }
-
-   for (int attempt = 0; attempt < max_attempts; attempt++) {
-      uint64_t atom = kbase_kmod_job_submit(dev, jc, core_req, bos, nbo,
-                                           ext_res, next_res);
-      if (!atom)
-         return false;
-      if (kbase_kmod_wait_atom(dev, atom, -1))
-         return true;
-
-      if (attempt + 1 < max_attempts) {
-         int64_t delay_ms = 400ll * (attempt + 1);
-         struct timespec ts = {
-            .tv_sec = delay_ms / 1000,
-            .tv_nsec = (delay_ms % 1000) * 1000000,
-         };
-         while (nanosleep(&ts, &ts) && errno == EINTR)
-            ;
-      }
-   }
-   return false;
-}
-
-/* Clean the CPU caches of every non-coherent CPU-mapped dma-buf import
- * (see kbase_kmod_import_dmabuf()) so GPU work submitted next sees the CPU's
- * writes. DMA_BUF_IOCTL_SYNC END makes the exporter sync its device
- * attachments, kbase's included. ponytail: whole buffers on every submit;
- * track dirty mappings if this shows up in profiles. */
-void
-kbase_kmod_jm_clean_imports(struct pan_kmod_dev *dev)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-
-   simple_mtx_lock(&kd->nc_lock);
-   list_for_each_entry(struct kbase_kmod_bo, bo, &kd->nc_bos, nc_link) {
-      struct dma_buf_sync sync = {
-         .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE,
-      };
-      int ret;
-      do {
-         ret = ioctl(bo->dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync);
-      } while (ret && (errno == EINTR || errno == EAGAIN));
-      if (ret)
-         mesa_logw_once("kbase: DMA_BUF_IOCTL_SYNC failed: %s",
-                        strerror(errno));
-   }
-   simple_mtx_unlock(&kd->nc_lock);
-}
-
-bool
-kbase_kmod_wait_atom(struct pan_kmod_dev *dev, uint64_t atom_number,
-                     int64_t timeout_ns)
-{
-   struct kbase_kmod_dev *kd = container_of(dev, struct kbase_kmod_dev, base);
-   if (kd->is_csf) {
-      errno = ENOTSUP;
-      return false;
-   }
-   return kbase_wait_atom(kd, atom_number, timeout_ns);
-}
-
 const struct pan_kmod_ops kbase_kmod_ops = {
    .dev_create             = kbase_kmod_dev_create,
    .dev_destroy            = kbase_kmod_dev_destroy,
@@ -3969,7 +2443,6 @@ const struct pan_kmod_ops kbase_kmod_ops = {
    .bo_mmap                = kbase_kmod_bo_mmap,
    .bo_munmap              = kbase_kmod_bo_munmap,
    .flush_bo_map_syncs     = kbase_kmod_flush_bo_map_syncs,
-   .cs_event_signal        = kbase_kmod_cs_event_signal,
    .bo_wait                = kbase_kmod_bo_wait,
    .bo_make_evictable      = kbase_kmod_bo_make_evictable,
    .bo_make_unevictable    = kbase_kmod_bo_make_unevictable,

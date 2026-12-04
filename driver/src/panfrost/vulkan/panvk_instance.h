@@ -10,6 +10,7 @@
 
 #include "vk_instance.h"
 #include "panvk_drirc.h"
+#include "panfrost/lib/pan_env.h"
 
 #include "lib/kmod/pan_kmod.h"
 
@@ -36,19 +37,6 @@ enum panvk_debug_flags {
    PANVK_DEBUG_HSR_PREPASS = 1 << 18,
    PANVK_DEBUG_NO_CRC = 1 << 19,
    PANVK_DEBUG_KBASE_DIAG = 1 << 20,
-   PANVK_DEBUG_GPU_PRERAST = 1 << 21,
-   PANVK_DEBUG_NO_BC_EMUL = 1 << 22,
-   PANVK_DEBUG_NO_GS = 1 << 23,
-   PANVK_DEBUG_ROBUST_SSBO_VEC = 1 << 24,
-   PANVK_DEBUG_BC_COMPUTE = 1 << 26,
-   PANVK_DEBUG_BC_WIDE = 1 << 27,
-   PANVK_DEBUG_BC_TIMING = 1 << 29,
-   /* v6/v7: do not expose the tessellation emulation (jm-v7 014). */
-   PANVK_DEBUG_NO_TESS = 1 << 28,
-   /* v6/v7: advertise robustImageAccess2 with no emulation, to measure
-    * what the hardware returns out of bounds (jm-v7 020).
-    */
-   PANVK_DEBUG_RIA2 = 1 << 30,
 };
 
 extern uint64_t panvk_debug;
@@ -56,8 +44,7 @@ extern uint64_t panvk_debug;
 #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
     defined(VK_USE_PLATFORM_XCB_KHR) || \
     defined(VK_USE_PLATFORM_XLIB_KHR) || \
-    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
-    defined(VK_USE_PLATFORM_ANDROID_KHR)
+    defined(VK_USE_PLATFORM_DISPLAY_KHR)
 #define PANVK_USE_WSI_PLATFORM
 #endif
 
@@ -82,6 +69,17 @@ static inline struct panvk_instance *
 to_panvk_instance(struct vk_instance *instance)
 {
    return container_of(instance, struct panvk_instance, vk);
+}
+
+/* PATCH v9: clip/cull distances off (feature not reported, no emulation in
+ * the shaders): PANVK_V9_NO_CLIP_CULL=1, or the driconf option
+ * pan_disable_clip_cull_distance (on for some games, 00-panvk-defaults.conf;
+ * pan_disable_clip_cull_distance=false in the environment keeps them). */
+static inline bool
+panvk_clip_cull_disabled(const struct panvk_instance *instance)
+{
+   return pan_env_flag("PANVK_V9_NO_CLIP_CULL") != NULL ||
+          (instance && instance->drirc.misc.disable_clip_cull_distance);
 }
 
 #endif

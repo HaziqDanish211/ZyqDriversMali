@@ -26,7 +26,8 @@ def main():
     if not helper.is_file() or not log_path.is_file():
         raise SystemExit("error: expected Mesa source files were not found")
 
-    shutil.copyfile(helper, helper_target)
+    if helper.resolve() != helper_target.resolve():
+        shutil.copyfile(helper, helper_target)
     text = log_path.read_text()
     if "static FILE *\nmesa_log_open_default_android_file(void)" in text:
         if '#include "util/u_android_app_dir.h"' not in text:

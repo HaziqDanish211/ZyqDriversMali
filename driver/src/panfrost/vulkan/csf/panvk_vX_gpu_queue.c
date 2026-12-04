@@ -13,7 +13,6 @@
 #include "panvk_cmd_buffer.h"
 #include "panvk_device_memory.h"
 #include "panvk_macros.h"
-#include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
 #include "panvk_queue.h"
 #include "panvk_utrace.h"
@@ -21,7 +20,7 @@
 #include "pan_trace.h"
 
 #include "util/bitscan.h"
-#include "util/os_misc.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "vk_drm_syncobj.h"
 #include "vk_log.h"
@@ -67,12 +66,6 @@
 #define KBASE_SEQNO_MARK_POST_CALL_OFFSET 32
 #define KBASE_SEQNO_MARK_POST_WAIT_OFFSET 40
 #define KBASE_SEQNO_STREAM_PROGRESS_OFFSET 48
-/* PANVK_GPU_STATS (jm-v7-wip 0158): per subqueue, a ring of 64 {start, end}
- * GPU timestamps of its ring entries, in the seqno BO after the cells. */
-#define KBASE_STATS_TS_OFFSET(sq) (1024 + (sq) * 1024)
-#define KBASE_STATS_TS_JOBS       64
-static_assert(KBASE_STATS_TS_OFFSET(PANVK_SUBQUEUE_COUNT) <= 4096,
-              "GPU stats timestamps must fit in the seqno BO");
 #define KBASE_SEQNO_MARK_PRE_CALL  0x100000000000ull
 #define KBASE_SEQNO_MARK_POST_CALL 0x200000000000ull
 #define KBASE_SEQNO_MARK_POST_WAIT 0x300000000000ull
@@ -350,7 +343,7 @@ kbase_log_subqueue_state(struct panvk_gpu_queue *queue, uint32_t subqueue,
    volatile uint32_t *stream_progress =
       (volatile uint32_t *)((volatile uint8_t *)cell +
                             KBASE_SEQNO_STREAM_PROGRESS_OFFSET);
-   const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 2 * kbase_kmod_page_size();
+   const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 8192;
    uint64_t extract =
       *(volatile uint64_t *)(output_page + CS_USER_IO_OUTPUT_CS_EXTRACT);
    uint32_t active =
@@ -435,45 +428,13 @@ kbase_init_seqnos(struct panvk_gpu_queue *queue)
  * into its kernel-owned rings.  Only the FW-unpreserved registers (the top
  * 4 of the register file) are clobbered, which the rest of the driver
  * stays away from. */
-/* PANVK_GPU_STATS: report the GPU busy intervals of the subqueue's retired
- * ring entries (not yet overwritten by newer entries) and tick the window. */
-static void
-kbase_gpu_stats_collect(struct panvk_gpu_queue *queue, uint32_t subqueue)
-{
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   const struct panvk_physical_device *pdev =
-      to_panvk_physical_device(dev->vk.physical);
-   struct panvk_subqueue *subq = &queue->subqueues[subqueue];
-   volatile struct panvk_cs_sync64 *cell =
-      kbase_subqueue_seqno_cell(queue, subqueue);
-   const uint64_t freq = pdev->kmod.dev->props.timestamp_frequency;
-   const uint64_t devmem = p_atomic_read_relaxed(&pdev->memory.heap_used);
-   const uint64_t *ts = (const uint64_t *)((uint8_t *)queue->kbase_seqnos.cpu +
-                                           KBASE_STATS_TS_OFFSET(subqueue));
-
-   kbase_cache_invalidate_range((const void *)cell, kbase_seqno_stride());
-   const uint64_t done = MIN2(cell->seqno, subq->kbase.emitted_jobs);
-   uint64_t j = subq->kbase.stats_done + 1;
-   if (subq->kbase.emitted_jobs >= KBASE_STATS_TS_JOBS)
-      j = MAX2(j, subq->kbase.emitted_jobs - KBASE_STATS_TS_JOBS + 1);
-   if (j <= done) {
-      kbase_cache_invalidate_range(ts, KBASE_STATS_TS_JOBS * 16);
-      for (; j <= done; j++) {
-         const uint64_t *e = &ts[2 * (j % KBASE_STATS_TS_JOBS)];
-         panvk_gpu_stats_busy(freq, devmem, e[0], e[1]);
-      }
-   }
-   subq->kbase.stats_done = MAX2(subq->kbase.stats_done, done);
-   panvk_gpu_stats_busy(freq, devmem, 0, 0);
-}
-
 static VkResult
 kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
                             uint32_t subqueue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    struct panvk_subqueue *subq = &queue->subqueues[subqueue];
-   const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 2 * kbase_kmod_page_size();
+   const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 8192;
    uint64_t extract = *(volatile uint64_t *)(output_page +
                                              CS_USER_IO_OUTPUT_CS_EXTRACT);
    uint32_t offset = subq->kbase.insert % KBASE_RINGBUF_SIZE;
@@ -500,24 +461,10 @@ kbase_subqueue_reserve_ring(struct panvk_gpu_queue *queue,
    return VK_SUCCESS;
 }
 
-/* PANVK_KBASE_HEAP_SLOTS TILER_HEAP descriptors live at the start of
- * tiler_heap.desc (the geometry buffer starts at +4096). */
-#define KBASE_HEAP_DESC_SLOT_STRIDE 64
-static_assert(PANVK_KBASE_HEAP_SLOTS * KBASE_HEAP_DESC_SLOT_STRIDE <= 4096,
-              "heap descriptor slots overlap the geometry buffer");
-
-static uint64_t
-kbase_heap_desc_addr(const struct panvk_gpu_queue *queue)
-{
-   return panvk_priv_mem_dev_addr(queue->tiler_heap.desc) +
-          queue->kbase_heap_slot * KBASE_HEAP_DESC_SLOT_STRIDE;
-}
-
 static VkResult
 kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
                         uint64_t stream_addr, uint32_t stream_size,
-                        uint32_t flush_id, uint64_t gpu_id,
-                        const uint64_t *wait_seqnos)
+                        uint32_t flush_id)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const struct drm_panthor_csif_info *csif_info = panvk_get_csif_props(dev);
@@ -526,10 +473,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
    VkResult result = kbase_subqueue_reserve_ring(queue, subqueue);
    if (result != VK_SUCCESS)
       return result;
-
-   const bool gpu_stats = panvk_gpu_stats_path() != NULL;
-   if (gpu_stats)
-      kbase_gpu_stats_collect(queue, subqueue);
 
    uint32_t offset = subq->kbase.insert % KBASE_RINGBUF_SIZE;
 
@@ -551,8 +494,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
    };
    struct cs_builder_conf conf = {
       .nr_registers = csif_info->cs_reg_count,
-      .nr_kernel_registers =
-         MAX2(csif_info->unpreserved_cs_reg_count, 4),
       .ls_sb_slot = SB_ID(LS),
    };
    struct cs_builder b;
@@ -613,20 +554,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
    };
    uint64_t seqno_addr = kbase_subqueue_seqno_dev_addr(queue, subqueue);
    uint64_t target_seqno = subq->kbase.emitted_jobs + 1;
-   const uint64_t stats_ts_addr =
-      queue->kbase_seqnos.dev + KBASE_STATS_TS_OFFSET(subqueue) +
-      (target_seqno % KBASE_STATS_TS_JOBS) * 16;
-
-   for (uint32_t i = 0; wait_seqnos && i < PANVK_SUBQUEUE_COUNT; i++) {
-      if (!wait_seqnos[i])
-         continue;
-      flush_id = 0;
-      if (i == subqueue)
-         continue;
-      cs_move64_to(&b, addr64, kbase_subqueue_seqno_dev_addr(queue, i));
-      cs_move64_to(&b, val64, wait_seqnos[i] - 1);
-      cs_sync64_wait(&b, false, MALI_CS_CONDITION_GREATER, val64, addr64);
-   }
 
    /* The heap context can be renewed between synchronous submissions to
     * release chunks that proprietary kbase accounts per CSG.  Refresh the
@@ -635,21 +562,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
    if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
       cs_move64_to(&b, addr64, queue->tiler_heap.context.dev_addr);
       cs_heap_set(&b, addr64);
-
-      /* A renewal moves the heap to the other TILER_HEAP descriptor slot.
-       * Point the context at it from the ring, so entries emitted before
-       * the renewal keep the old descriptor and no drain is needed. */
-      uint64_t heap_desc = kbase_heap_desc_addr(queue);
-      if (subq->kbase.heap_desc != heap_desc) {
-         cs_move64_to(&b, addr64,
-                      panvk_priv_mem_dev_addr(subq->context) +
-                         offsetof(struct panvk_cs_subqueue_context,
-                                  render.tiler_heap));
-         cs_move64_to(&b, val64, heap_desc);
-         cs_store64(&b, val64, addr64, 0);
-         cs_wait_slot(&b, SB_ID(LS));
-         subq->kbase.heap_desc = heap_desc;
-      }
    }
 
    /* Diagnostic breadcrumbs are useful when investigating a hang, but each
@@ -664,15 +576,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
       cs_wait_slot(&b, SB_ID(LS));
       cs_move32_to(&b, val32, 0);
       cs_store32(&b, val32, addr64, KBASE_SEQNO_STREAM_PROGRESS_OFFSET);
-      cs_wait_slot(&b, SB_ID(LS));
-   }
-
-   /* GPU stats: the start timestamp after the cross-subqueue waits, so
-    * waiting on another subqueue does not count as busy. */
-   if (gpu_stats) {
-      cs_move64_to(&b, addr64, stats_ts_addr);
-      cs_store_state(&b, addr64, 0, MALI_CS_STATE_TIMESTAMP,
-                     cs_defer(0, SB_ID(LS)));
       cs_wait_slot(&b, SB_ID(LS));
    }
 
@@ -711,21 +614,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
     * system-scope SYNC_ADD64 below.  Nothing is emitted after that sync
     * operation (except the register-less ERROR_BARRIER), so its operands
     * cannot be clobbered while the deferred operation is in flight. */
-   /* GPU stats: the end timestamp once all work retired, cleaned out of the
-    * GPU L2 before the seqno bump makes the entry readable. */
-   if (gpu_stats) {
-      cs_wait_slots(&b, dev->csf.sb.all_mask);
-      cs_move64_to(&b, addr64, stats_ts_addr + 8);
-      cs_store_state(&b, addr64, 0, MALI_CS_STATE_TIMESTAMP,
-                     cs_defer(0, SB_ID(LS)));
-      cs_wait_slot(&b, SB_ID(LS));
-      cs_move32_to(&b, val32, 0);
-      cs_flush_caches(&b, MALI_CS_FLUSH_MODE_CLEAN, MALI_CS_FLUSH_MODE_CLEAN,
-                      MALI_CS_OTHER_FLUSH_MODE_NONE, val32,
-                      cs_defer(0, SB_ID(IMM_FLUSH)));
-      cs_wait_slot(&b, SB_ID(IMM_FLUSH));
-   }
-
    cs_move64_to(&b, addr64, seqno_addr);
    cs_wait_slots(&b, dev->csf.sb.all_mask);
    if (PANVK_DEBUG(KBASE_DIAG)) {
@@ -762,7 +650,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
              padded_size - entry_size);
    }
 
-   subq->kbase.last_last_job_offset = subq->kbase.last_job_offset;
    subq->kbase.last_job_offset = offset;
    subq->kbase.last_job_size = padded_size;
    subq->kbase.last_job_entry_size = entry_size;
@@ -786,18 +673,6 @@ kbase_subqueue_emit_job(struct panvk_gpu_queue *queue, uint32_t subqueue,
              subqueue, subq->kbase.emitted_jobs, offset, entry_size,
              padded_size, stream_addr, stream_size, flush_id);
 
-   if (dev->debug.decode_ctx && PANVK_DEBUG(DUMP)) {
-      pandecode_user_msg(dev->debug.decode_ctx,
-         "\nSubqueue %d Ringbuffer Trampoline [job %lu, gpu_va: %lx, cpu=%p, Size %u bytes, to %lx]:\n",
-         subqueue, subq->kbase.emitted_jobs, subq->kbase.ringbuf_dev + offset,
-         subq->kbase.ringbuf_cpu + offset, padded_size, stream_addr);
-
-      pandecode_cs_binary(dev->debug.decode_ctx,
-                           subq->kbase.ringbuf_dev + offset,
-                           padded_size,
-                           gpu_id);
-   }
-
    return VK_SUCCESS;
 }
 
@@ -808,7 +683,7 @@ kbase_subqueue_publish(struct panvk_gpu_queue *queue, uint32_t subqueue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    struct panvk_subqueue *subq = &queue->subqueues[subqueue];
-   uint8_t *input_page = (uint8_t *)subq->kbase.user_io + kbase_kmod_page_size();
+   uint8_t *input_page = (uint8_t *)subq->kbase.user_io + 4096;
 
    /* kbase_subqueue_emit_job() has already cleaned the CPU-written ring
     * cachelines and completed that clean with kbase_gpu_wmb().  Do not issue
@@ -822,7 +697,7 @@ kbase_subqueue_publish(struct panvk_gpu_queue *queue, uint32_t subqueue)
     * CS_ACTIVE again after ringing it; if a suspend raced the write, the
     * scheduler kick below safely resumes the group. */
    kbase_gpu_wmb();
-   uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 2 * kbase_kmod_page_size();
+   uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 8192;
    volatile uint32_t *active =
       (volatile uint32_t *)(output_page + CS_USER_IO_OUTPUT_CS_ACTIVE);
 
@@ -860,41 +735,24 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
    volatile uint32_t *stream_progress =
       (volatile uint32_t *)((volatile uint8_t *)cell +
                             KBASE_SEQNO_STREAM_PROGRESS_OFFSET);
-   const uint8_t *input_page = (uint8_t *)subq->kbase.user_io + kbase_kmod_page_size();
-   const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 2 * kbase_kmod_page_size();
+   const uint8_t *output_page = (uint8_t *)subq->kbase.user_io + 8192;
    uint64_t target_insert = subq->kbase.insert;
    uint64_t seqno_addr = kbase_subqueue_seqno_dev_addr(queue, subqueue);
    int64_t start = os_time_get_nano();
    int64_t last_kick = start;
    uint64_t watchdog = (uint64_t)start + KBASE_WAIT_TIMEOUT_NS;
    uint64_t deadline = MIN2(abs_timeout_ns, watchdog);
-   uint32_t last_job_offset = subq->kbase.last_job_offset;
-   uint32_t last_last_job_offset = subq->kbase.last_last_job_offset;
-   // mesa_logd("kbase: starting subqueue %u job %" PRIu64
-   //           ": seqno %" PRIu64 ", ls_copy %" PRIu64
-   //           ", stream progress 0x%x",
-   //           subqueue, target_seqno, (uint64_t)cell->seqno, *ls_copy,
-   //           *stream_progress);
 
    /* CS_EXTRACT only reports how far firmware has fetched the command stream;
     * asynchronous GPU jobs issued by those commands may still be running.
     * Only accept the completion writes emitted after the all-scoreboard wait.
     */
-   uint64_t prev_extract = 0xffffffffffffffffULL;
-   uint64_t prev_seqno = 0xffffffffffffffffULL;
-   int prev_error_type = 0xffffffff;
    while (true) {
-      uint64_t insert = *(volatile uint64_t *)(input_page +
-                                                CS_USER_IO_INPUT_CS_INSERT);
       uint64_t extract = *(volatile uint64_t *)(output_page +
                                                 CS_USER_IO_OUTPUT_CS_EXTRACT);
       uint32_t active = *(volatile uint32_t *)(output_page +
                                                CS_USER_IO_OUTPUT_CS_ACTIVE);
-      if (prev_extract != extract || prev_seqno != cell->seqno) {
-         (void)active;
-         prev_extract = extract;
-         prev_seqno = cell->seqno;
-      }
+
       kbase_cache_invalidate_range((const void *)cell, kbase_seqno_stride());
       if (cell->seqno >= target_seqno ||
           (PANVK_DEBUG(KBASE_DIAG) && *ls_copy >= target_seqno) ||
@@ -902,28 +760,12 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
          break;
 
       if (cell->error) {
-         /* CS output block mirrors the CS registers. cell->error is only
-          * a fault flag; CS_FAULT (0x80) and CS_FAULT_INFO (0x88) carry
-          * the exception type and the fault address. A real fault has a
-          * non-zero exception type. Exception type 0 with info 0 is not
-          * a GPU exception — keep waiting for the seqno. */
-         uint32_t cs_fault = *(volatile uint32_t *)(output_page + 0x80);
-         uint32_t cs_fault_lo = *(volatile uint32_t *)(output_page + 0x88);
-         uint32_t cs_fault_hi = *(volatile uint32_t *)(output_page + 0x8c);
-         uint32_t exc = cs_fault & 0xffu;
-         if (exc == 0 && cs_fault_lo == 0 && cs_fault_hi == 0)
-            goto kbase_wait_continue;
-         mesa_loge("kbase: CS error 0x%x on subqueue %u"
-                   " fault 0x%x info 0x%08x%08x",
-                   cell->error, subqueue, cs_fault, cs_fault_hi, cs_fault_lo);
+         mesa_loge("kbase: CS error 0x%x on subqueue %u", cell->error,
+                   subqueue);
          return vk_queue_set_lost(&queue->vk,
-                                  "kbase: CS error 0x%x on subqueue %u"
-                                  " fault 0x%x info 0x%08x%08x",
-                                  cell->error, subqueue, cs_fault,
-                                  cs_fault_hi, cs_fault_lo);
+                                  "kbase: CS error 0x%x on subqueue %u",
+                                  cell->error, subqueue);
       }
-
-   kbase_wait_continue:
 
       int64_t now = os_time_get_nano();
 
@@ -1005,24 +847,6 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
          for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
             kbase_log_subqueue_state(queue, i, "timeout snapshot");
 
-         if (dev->debug.decode_ctx && insert > extract) {
-            // pandecode_user_msg(dev->debug.decode_ctx,
-            //    "\nSubqueue %d Ringbuffer Trampoline [job %lu, gpu_va: %lx, cpu=%p, Size %u bytes, to %lx]:\n",
-            //    subqueue, subq->kbase.emitted_jobs, subq->kbase.ringbuf_dev + offset,
-            //    subq->kbase.ringbuf_cpu + offset, padded_size, stream_addr);
-            mesa_logi("kbase: csf timeout on subqueue %d @ job %lu / %lu: insert %lu (gpu_va: %lx), extract %lu (gpu_va: %lx)"
-               ", last_job_offset %u (gpu_va: %lx), last_last_job_offset %u (gpu_va: %lx)",
-               subqueue, cell->seqno, target_seqno, insert, subq->kbase.ringbuf_dev + insert,
-               extract, subq->kbase.ringbuf_dev + extract,
-               last_job_offset, subq->kbase.ringbuf_dev + last_job_offset,
-               last_last_job_offset, subq->kbase.ringbuf_dev + last_last_job_offset);
-            struct panvk_physical_device *phys_dev = to_panvk_physical_device(dev->vk.physical);
-            pandecode_cs_binary(dev->debug.decode_ctx,
-                                 subq->kbase.ringbuf_dev + last_last_job_offset,
-                                 insert - last_last_job_offset,
-                                 phys_dev->kmod.dev->props.gpu_id);
-         }
-
          return vk_queue_set_lost(&queue->vk,
                                   "kbase: timeout on subqueue %u", subqueue);
       }
@@ -1042,29 +866,8 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
                             dev->kmod.dev, seqno_addr, target_seqno - 1,
                             remaining)
                        : -1;
-
-      if (cqs_ret < 0) {
-         int error_type = kbase_kmod_csf_wait_event(dev->kmod.dev, remaining);
-
-         if (dev->debug.decode_ctx && insert > extract && error_type) {
-            // pandecode_user_msg(dev->debug.decode_ctx,
-            //    "\nSubqueue %d Ringbuffer Trampoline [job %lu, gpu_va: %lx, cpu=%p, Size %u bytes, to %lx]:\n",
-            //    subqueue, subq->kbase.emitted_jobs, subq->kbase.ringbuf_dev + offset,
-            //    subq->kbase.ringbuf_cpu + offset, padded_size, stream_addr);
-            mesa_logi("kbase: csf error/potential timeout (error=%d) on subqueue %d @ job %lu / %lu: insert %lu (gpu_va: %lx), extract %lu (gpu_va: %lx)"
-               ", last_job_offset %u (gpu_va: %lx), last_last_job_offset %u (gpu_va: %lx)",
-               error_type, subqueue, cell->seqno, target_seqno, insert, subq->kbase.ringbuf_dev + insert,
-               extract, subq->kbase.ringbuf_dev + extract,
-               last_job_offset, subq->kbase.ringbuf_dev + last_job_offset,
-               last_last_job_offset, subq->kbase.ringbuf_dev + last_last_job_offset);
-            struct panvk_physical_device *phys_dev = to_panvk_physical_device(dev->vk.physical);
-            pandecode_cs_binary(dev->debug.decode_ctx,
-                                 subq->kbase.ringbuf_dev + extract,
-                                 insert - extract,
-                                 phys_dev->kmod.dev->props.gpu_id);
-         }
-         prev_error_type = error_type;
-      }
+      if (cqs_ret < 0)
+         kbase_kmod_csf_wait_event(dev->kmod.dev, remaining);
    }
 
    bool completed =
@@ -1076,8 +879,6 @@ kbase_subqueue_wait_seqno(struct panvk_gpu_queue *queue, uint32_t subqueue,
              ", stream progress 0x%x%s",
              subqueue, target_seqno, (uint64_t)cell->seqno, *ls_copy,
              *stream_progress, completed ? "" : " (ring-drain init fallback)");
-
-   // print_stack_trace();
 
    return VK_SUCCESS;
 }
@@ -1097,31 +898,12 @@ kbase_queue_wait_current(struct panvk_gpu_queue *queue,
       VkResult result = kbase_subqueue_wait_seqno(
          queue, i, queue->subqueues[i].kbase.emitted_jobs, target_mask, false,
          abs_timeout_ns);
-      if (result != VK_SUCCESS) {
-         mesa_loge("%s: failed to wait for subqueue %u seqno %" PRIu64,
-                   __func__, i, queue->subqueues[i].kbase.emitted_jobs);
+      if (result != VK_SUCCESS)
          return result;
-      }
    }
 
-   mesa_logd("%s: wait completed successfully", __func__);
    return VK_SUCCESS;
 }
-
-/* All subqueues in one kbase queue group (CS i = subqueue i, the panthor
- * layout), with the tiler OOM exception flag.  At max_chunks kbase then
- * answers a tiler OOM with a NULL chunk instead of terminating the group, and
- * the firmware runs the fragment CS's TILER_OOM handler (incremental
- * rendering, panvk_vX_exception_handler.c), which only reaches CSs of the
- * group that hit the OOM.  One group per subqueue (PANVK_KBASE_TILER_IR=0,
- * the old layout) turns every heap exhaustion into DEVICE_LOST. */
-/* jm-v7-wip 0167: on by default only where verified (v11 X6 Pro, v13 S11
- * Ultra).  On v14 G1-Ultra the first submit hangs (subqueue 1 timeout,
- * DEVICE_LOST at vkCreateDevice); v10/v12 are untested.  PANVK_KBASE_TILER_IR
- * =1 forces it on, =0 off.  jm-v7-wip 0174: also on for v12 (SM-X926B
- * workload_perf: gs_layer -45 %, msaa -8 to -14 %, no failures). */
-DEBUG_GET_ONCE_BOOL_OPTION(kbase_one_group, "PANVK_KBASE_TILER_IR",
-                           PAN_ARCH == 11 || PAN_ARCH == 12 || PAN_ARCH == 13)
 
 static void
 kbase_destroy_group(struct panvk_gpu_queue *queue)
@@ -1139,18 +921,10 @@ kbase_destroy_group(struct panvk_gpu_queue *queue)
       subq->kbase.ringbuf_bo = NULL;
       subq->kbase.user_io = NULL;
 
-   }
-
-   /* In the one-group layout every subqueue holds the same handle. */
-   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      const uint32_t handle = queue->subqueues[i].kbase.group_handle;
-
-      if (handle == UINT32_MAX)
-         continue;
-      kbase_kmod_csf_group_destroy(dev->kmod.dev, handle);
-      for (uint32_t j = i; j < PANVK_SUBQUEUE_COUNT; j++) {
-         if (queue->subqueues[j].kbase.group_handle == handle)
-            queue->subqueues[j].kbase.group_handle = UINT32_MAX;
+      if (subq->kbase.group_handle != UINT32_MAX) {
+         kbase_kmod_csf_group_destroy(dev->kmod.dev,
+                                      subq->kbase.group_handle);
+         subq->kbase.group_handle = UINT32_MAX;
       }
    }
 }
@@ -1166,17 +940,11 @@ kbase_create_group(struct panvk_gpu_queue *queue)
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
       queue->subqueues[i].kbase.group_handle = UINT32_MAX;
 
-   const bool one_group = debug_get_option_kbase_one_group();
-
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       struct panvk_subqueue *subq = &queue->subqueues[i];
 
-      if (one_group && i > 0) {
-         subq->kbase.group_handle = queue->subqueues[0].kbase.group_handle;
-      } else if (kbase_kmod_csf_group_create(
-                    dev->kmod.dev, one_group ? PANVK_SUBQUEUE_COUNT : 1,
-                    one_group,
-                    &subq->kbase.group_handle)) {
+      if (kbase_kmod_csf_group_create(dev->kmod.dev, 1,
+                                      &subq->kbase.group_handle)) {
          result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                                "Failed to create a kbase queue group");
          goto err_destroy_group;
@@ -1185,7 +953,6 @@ kbase_create_group(struct panvk_gpu_queue *queue)
       subq->kbase.ringbuf_bo =
          pan_kmod_bo_alloc(dev->kmod.dev, dev->kmod.vm, KBASE_RINGBUF_SIZE,
                            0);
-      // TODO: register this mapping
       if (!subq->kbase.ringbuf_bo) {
          result = panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                                "Failed to allocate a kbase CS ring buffer");
@@ -1220,13 +987,8 @@ kbase_create_group(struct panvk_gpu_queue *queue)
       }
       subq->kbase.ringbuf_dev = op.va.start;
 
-      if (dev->debug.decode_ctx) {
-         pandecode_inject_mmap(dev->debug.decode_ctx, subq->kbase.ringbuf_dev,
-                               subq->kbase.ringbuf_cpu, KBASE_RINGBUF_SIZE, "kbase_ringbuf");
-      }
-
       subq->kbase.user_io = kbase_kmod_csf_queue_bind(
-         dev->kmod.dev, subq->kbase.group_handle, one_group ? i : 0,
+         dev->kmod.dev, subq->kbase.group_handle, 0,
          subq->kbase.ringbuf_dev,
          KBASE_RINGBUF_SIZE);
       if (!subq->kbase.user_io) {
@@ -1259,6 +1021,8 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    const bool tracing_enabled = PANVK_DEBUG(TRACE);
    struct panvk_desc_ringbuf *ringbuf = &queue->render_desc_ringbuf;
+
+   panvk_pool_free_mem(&ringbuf->syncobj);
 
    if (dev->debug.decode_ctx && ringbuf->addr.dev) {
       pandecode_inject_free(dev->debug.decode_ctx, ringbuf->addr.dev,
@@ -1294,8 +1058,7 @@ finish_render_desc_ringbuf(struct panvk_gpu_queue *queue)
          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
       assert(!ret);
 
-      panvk_as_free(dev, dev->as.priv_heap, ringbuf->addr.dev,
-                    ringbuf->size * 2);
+      panvk_as_free(dev, ringbuf->addr.dev, ringbuf->size * 2);
    }
 
    if (ringbuf->addr.host) {
@@ -1383,7 +1146,7 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
    /* We choose the alignment to guarantee that we won't ever cross a 4G
     * boundary when accessing the mapping. This way we can encode the wraparound
     * using 32-bit operations. */
-   dev_addr = panvk_as_alloc(dev, dev->as.priv_heap, ringbuf->size * 2,
+   dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP, ringbuf->size * 2,
                              ringbuf->size * 2);
 
    if (!dev_addr)
@@ -1420,7 +1183,7 @@ init_render_desc_ringbuf(struct panvk_gpu_queue *queue)
    ret = pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, vm_ops,
                           tracing_enabled ? 1 : ARRAY_SIZE(vm_ops));
    if (ret) {
-      panvk_as_free(dev, dev->as.priv_heap, dev_addr, ringbuf->size * 2);
+      panvk_as_free(dev, dev_addr, ringbuf->size * 2);
       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to GPU map ringbuf BO");
    }
@@ -1439,10 +1202,29 @@ ringbuf_mapped:
          pandecode_inject_mmap(dev->debug.decode_ctx,
                                ringbuf->addr.dev + ringbuf->size,
                                ringbuf->addr.host, ringbuf->size, NULL);
-    }
+   }
 
-   /* The ringbuf sync lives in the queue syncobjs BO, which is CSF event
-    * memory on kbase. init_queue() wrote its initial seqno. */
+   struct panvk_pool_alloc_info alloc_info = {
+      .size = sizeof(struct panvk_cs_sync32),
+      .alignment = 64,
+   };
+
+   ringbuf->syncobj = panvk_pool_alloc_mem(&dev->mempools.rw, alloc_info);
+   if (!panvk_priv_mem_check_alloc(ringbuf->syncobj))
+      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to create the render desc ringbuf context");
+
+   panvk_priv_mem_write(ringbuf->syncobj, 0, struct panvk_cs_sync32, syncobj) {
+      *syncobj = (struct panvk_cs_sync32){
+         .seqno = RENDER_DESC_RINGBUF_SIZE,
+      };
+   }
+#ifdef HAVE_PAN_KMOD_KBASE
+   if (gpu_queue_uses_kbase(dev))
+      kbase_clean_priv_mem(ringbuf->syncobj, 0,
+                           sizeof(struct panvk_cs_sync32));
+#endif
+
    return VK_SUCCESS;
 }
 
@@ -1475,9 +1257,7 @@ finish_subqueue_tracing(struct panvk_gpu_queue *queue,
          pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
       assert(!ret);
 
-      if (!(dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA))
-         panvk_as_free(dev, dev->as.priv_heap, subq->tracebuf.addr.dev,
-                       subq->tracebuf.size + pgsize);
+      panvk_as_free(dev, subq->tracebuf.addr.dev, subq->tracebuf.size + pgsize);
    }
 
    if (subq->tracebuf.addr.host) {
@@ -1497,7 +1277,6 @@ static VkResult
 kbase_submit_init_subqueues(struct panvk_gpu_queue *queue)
 {
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   struct panvk_physical_device *phys_dev = to_panvk_physical_device(dev->vk.physical);
    uint32_t touched = 0;
 
    for (uint32_t subqueue = 0; subqueue < PANVK_SUBQUEUE_COUNT; subqueue++) {
@@ -1509,8 +1288,7 @@ kbase_submit_init_subqueues(struct panvk_gpu_queue *queue)
       VkResult res =
          kbase_subqueue_emit_job(queue, subqueue, subq->kbase.init_stream_addr,
                                  subq->kbase.init_stream_size,
-                                 subq->kbase.init_flush_id,
-                                 phys_dev->kmod.dev->props.gpu_id, NULL);
+                                 subq->kbase.init_flush_id);
       if (res != VK_SUCCESS)
          return panvk_errorf(dev->vk.physical, VK_ERROR_INITIALIZATION_FAILED,
                              "Failed to initialize subqueue");
@@ -1573,19 +1351,14 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
                           "Failed to CPU map tracebuf");
    }
 
-   /* Add a guard page.  kbase (AUTO_VA) assigns the VA itself and cannot map
-    * at a caller-chosen address, so there is no guard page there. */
+   /* Add a guard page. */
    uint64_t pgsize = panvk_get_gpu_page_size(dev);
-   const bool auto_va = dev->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA;
-   dev_addr = PAN_KMOD_VM_MAP_AUTO_VA;
-   if (!auto_va) {
-      dev_addr = panvk_as_alloc(dev, dev->as.priv_heap,
-                                subq->tracebuf.size + pgsize, pgsize);
+   dev_addr = panvk_as_alloc(dev, PANVK_NO_EXEC_VA_HEAP,
+                             subq->tracebuf.size + pgsize, pgsize);
 
-      if (!dev_addr)
-         return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-                             "Failed to allocate virtual address for tracebuf");
-   }
+   if (!dev_addr)
+      return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to allocate virtual address for tracebuf");
 
    struct pan_kmod_vm_op vm_op = {
       .type = PAN_KMOD_VM_OP_TYPE_MAP,
@@ -1604,14 +1377,12 @@ init_subqueue_tracing(struct panvk_gpu_queue *queue,
    int ret =
       pan_kmod_vm_bind(dev->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &vm_op, 1);
    if (ret) {
-      if (!auto_va)
-         panvk_as_free(dev, dev->as.priv_heap, dev_addr,
-                       subq->tracebuf.size + pgsize);
+      panvk_as_free(dev, dev_addr, subq->tracebuf.size + pgsize);
       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to GPU map ringbuf BO");
    }
 
-   subq->tracebuf.addr.dev = auto_va ? vm_op.va.start : dev_addr;
+   subq->tracebuf.addr.dev = dev_addr;
 
    panvk_address_binding_report(dev, NULL, subq->tracebuf.addr.dev,
                                 subq->tracebuf.size,
@@ -1650,7 +1421,8 @@ init_utrace(struct panvk_gpu_queue *queue)
 
 #ifdef HAVE_PAN_KMOD_KBASE
    /* kbase queues use the synchronous submission model and never process
-    * utrace on the GPU timeline, so no utrace sync object is needed. */
+    * utrace on the GPU timeline (timestamp_frequency is 0 there), so no
+    * utrace sync object is needed. */
    if (gpu_queue_uses_kbase(dev))
       return VK_SUCCESS;
 #endif
@@ -1792,14 +1564,11 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
           * to the tiler descriptors. */
          cs_ctx->render.geom_buf =
             (cs_ctx->render.tiler_heap + 4096) | ((64 * 1024) >> 12);
-#ifdef HAVE_PAN_KMOD_KBASE
-         subq->kbase.heap_desc = cs_ctx->render.tiler_heap;
-#endif
 
          /* Initialize the ringbuf */
          cs_ctx->render.desc_ringbuf = (struct panvk_cs_desc_ringbuf){
-            .syncobj = panvk_priv_mem_dev_addr(queue->syncobjs) +
-                       PANVK_QUEUE_DESC_RINGBUF_SYNC_OFFSET,
+            .syncobj =
+               panvk_priv_mem_dev_addr(queue->render_desc_ringbuf.syncobj),
             .ptr = queue->render_desc_ringbuf.addr.dev,
             .pos = 0,
          };
@@ -1992,19 +1761,9 @@ init_queue(struct panvk_gpu_queue *queue)
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
    VkResult result;
 
-   static_assert(sizeof(struct panvk_cs_sync64) * PANVK_SUBQUEUE_COUNT <=
-                    PANVK_QUEUE_TESS_READY_SYNC_OFFSET,
-                 "subqueue syncobjs overlap the tess syncs");
-   static_assert(PANVK_QUEUE_TESS_FREE_SYNC_OFFSET +
-                    sizeof(struct panvk_cs_sync32) <=
-                    PANVK_QUEUE_DESC_RINGBUF_SYNC_OFFSET,
-                 "tess syncs overlap the render desc ringbuf sync");
-   static_assert(PANVK_QUEUE_DESC_RINGBUF_SYNC_OFFSET +
-                    sizeof(struct panvk_cs_sync32) <=
-                    PANVK_QUEUE_SYNCOBJS_SIZE,
-                 "render desc ringbuf sync exceeds the syncobjs BO");
    struct panvk_pool_alloc_info alloc_info = {
-      .size = PANVK_QUEUE_SYNCOBJS_SIZE,
+      .size =
+         ALIGN_POT(sizeof(struct panvk_cs_sync64), 64) * PANVK_SUBQUEUE_COUNT,
       .alignment = 64,
    };
 
@@ -2031,47 +1790,11 @@ init_queue(struct panvk_gpu_queue *queue)
       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to allocate subqueue sync objects");
 
-   /* The tessellation loops leave ready at 0 and free at 1. */
-   panvk_priv_mem_write(queue->syncobjs, PANVK_QUEUE_TESS_READY_SYNC_OFFSET,
-                        struct panvk_cs_sync32, sync) {
-      *sync = (struct panvk_cs_sync32){0};
-   }
-   panvk_priv_mem_write(queue->syncobjs, PANVK_QUEUE_TESS_FREE_SYNC_OFFSET,
-                        struct panvk_cs_sync32, sync) {
-      *sync = (struct panvk_cs_sync32){.seqno = 1};
-   }
-   /* Same for the second tessellation arena's pair. */
-   static_assert(PANVK_QUEUE_TESS_READY2_SYNC_OFFSET +
-                    sizeof(struct panvk_cs_sync32) <=
-                    PANVK_QUEUE_TESS_FREE_SYNC_OFFSET,
-                 "second tess ready sync overlaps the free sync");
-   static_assert(PANVK_QUEUE_TESS_FREE2_SYNC_OFFSET +
-                    sizeof(struct panvk_cs_sync32) <=
-                    PANVK_QUEUE_DESC_RINGBUF_SYNC_OFFSET,
-                 "second tess free sync overlaps the ringbuf sync");
-   panvk_priv_mem_write(queue->syncobjs, PANVK_QUEUE_TESS_READY2_SYNC_OFFSET,
-                        struct panvk_cs_sync32, sync) {
-      *sync = (struct panvk_cs_sync32){0};
-   }
-   panvk_priv_mem_write(queue->syncobjs, PANVK_QUEUE_TESS_FREE2_SYNC_OFFSET,
-                        struct panvk_cs_sync32, sync) {
-      *sync = (struct panvk_cs_sync32){.seqno = 1};
-   }
-   /* The fragment subqueue releases RENDER_DESC_RINGBUF_SIZE back into this
-    * counter; a reserve waits until it covers the request. */
-   panvk_priv_mem_write(queue->syncobjs, PANVK_QUEUE_DESC_RINGBUF_SYNC_OFFSET,
-                        struct panvk_cs_sync32, sync) {
-      *sync = (struct panvk_cs_sync32){.seqno = RENDER_DESC_RINGBUF_SIZE};
-   }
-
 #ifdef HAVE_PAN_KMOD_KBASE
    if (gpu_queue_uses_kbase(dev)) {
-      kbase_clean_priv_mem(queue->syncobjs, PANVK_QUEUE_TESS_READY_SYNC_OFFSET,
-                           PANVK_QUEUE_SYNCOBJS_SIZE -
-                              PANVK_QUEUE_TESS_READY_SYNC_OFFSET);
       result = kbase_init_seqnos(queue);
       if (result != VK_SUCCESS)
-         goto err_cleanup_queue;
+         return result;
    }
 #endif
 
@@ -2176,282 +1899,6 @@ destroy_group(struct panvk_gpu_queue *queue)
    assert(!ret);
 }
 
-#ifdef HAVE_PAN_KMOD_KBASE
-/* csf-v11 223: kbase tiler heap contexts, counted for PANVK_DEBUG=mem. The
- * bytes are what HEAP_INIT commits (initial chunks); growth by the kernel
- * on tiler OOM is not visible from user space. */
-static int
-kbase_heap_create_counted(struct pan_kmod_dev *kdev, uint32_t chunk_size,
-                          uint32_t initial_chunks, uint32_t max_chunks,
-                          uint32_t target_in_flight, uint32_t mem_group_id,
-                          uint64_t *heap_ctx_va, uint64_t *first_chunk_va)
-{
-   int ret = kbase_kmod_csf_tiler_heap_create(
-      kdev, chunk_size, initial_chunks, max_chunks, target_in_flight,
-      mem_group_id, heap_ctx_va, first_chunk_va);
-
-   if (!ret) {
-      uint64_t live = p_atomic_add_return(&panvk_mem_stats.heap_ctx_live, 1);
-      if (live > p_atomic_read_relaxed(&panvk_mem_stats.heap_ctx_peak))
-         p_atomic_set(&panvk_mem_stats.heap_ctx_peak, live);
-      p_atomic_add(&panvk_mem_stats.heap_init_B,
-                   (uint64_t)chunk_size * initial_chunks);
-   }
-   return ret;
-}
-
-static void
-kbase_heap_destroy_counted(struct pan_kmod_dev *kdev, uint64_t heap_ctx_va)
-{
-   kbase_kmod_csf_tiler_heap_destroy(kdev, heap_ctx_va);
-   p_atomic_dec(&panvk_mem_stats.heap_ctx_live);
-}
-
-/* csf-v11 224: kbase tiler heap sizes. Every renewal (about every submit in
- * big games, KBASE_TILER_HEAP_RENEW_WORK) creates a heap that commits and
- * zeroes its initial chunks, and up to PANVK_KBASE_HEAP_SLOTS heaps plus a
- * spare plus the TERM backlog are alive at once, so the initial size is
- * paid 5-20 times. The heap grows on demand (kbase tiler OOM), so fewer
- * initial chunks only cost a few more growth events per heap.
- * PANVK_KBASE_HEAP_CHUNKS=<initial>[,<max>]: default 4,<physical max>;
- * "10,400" is the old behaviour. */
-static void
-kbase_heap_chunks(const struct panvk_physical_device *phys_dev,
-                  uint32_t *initial, uint32_t *max)
-{
-   static uint32_t init_v, max_v;
-
-   if (!p_atomic_read(&max_v)) {
-      uint32_t i = MIN2(phys_dev->csf.tiler.initial_chunks, 4);
-      uint32_t m = MAX2(phys_dev->csf.tiler.max_chunks, 200);
-      const char *e = os_get_option("PANVK_KBASE_HEAP_CHUNKS");
-
-      if (e && e[0]) {
-         char *end;
-         unsigned long v = strtoul(e, &end, 10);
-         if (v >= 1 && v <= 1024)
-            i = v;
-         if (*end == ',') {
-            v = strtoul(end + 1, NULL, 10);
-            if (v >= 8 && v <= 4096)
-               m = v;
-         }
-      }
-      i = MIN2(i, m);
-      p_atomic_set(&init_v, i);
-      p_atomic_set(&max_v, m);
-      mesa_logi("kbase: tiler heaps %u initial / %u max chunks of %u KiB",
-                i, m, phys_dev->csf.tiler.chunk_size / 1024);
-   }
-   *initial = p_atomic_read(&init_v);
-   *max = p_atomic_read(&max_v);
-}
-
-/* csf-v11 224: retired heaps queued for TERM on the heap thread still hold
- * every chunk they grew. PANVK_KBASE_HEAP_TERM_MAX (default 2, old 16, 0 =
- * always on the submitting thread) bounds the backlog; beyond it, TERM runs
- * on the submitting thread. */
-static uint32_t
-kbase_heap_term_max(void)
-{
-   static int v = -1;
-
-   if (p_atomic_read(&v) < 0) {
-      int64_t n = debug_get_num_option("PANVK_KBASE_HEAP_TERM_MAX", 2);
-      p_atomic_set(&v, (int)CLAMP(n, 0, PANVK_KBASE_HEAP_TERM_MAX));
-   }
-   return p_atomic_read(&v);
-}
-
-static void
-kbase_spare_heap_job(void *job, void *gdata, int thread_index)
-{
-   struct panvk_gpu_queue *queue = job;
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   const struct panvk_physical_device *phys_dev =
-      to_panvk_physical_device(dev->vk.physical);
-
-   uint32_t initial_chunks, max_chunks;
-   kbase_heap_chunks(phys_dev, &initial_chunks, &max_chunks);
-
-   /* On failure ctx stays 0 and the renewal creates the heap itself. */
-   if (kbase_heap_create_counted(
-          dev->kmod.dev, queue->tiler_heap.chunk_size, initial_chunks,
-          max_chunks, 65535, 0,
-          &queue->kbase_spare_heap.ctx, &queue->kbase_spare_heap.first_chunk))
-      queue->kbase_spare_heap.ctx = 0;
-}
-
-static void
-kbase_spare_heap_kick(struct panvk_gpu_queue *queue)
-{
-   if (!queue->kbase_spare_heap.enabled || queue->kbase_spare_heap.pending ||
-       queue->kbase_spare_heap.ctx)
-      return;
-
-   queue->kbase_spare_heap.pending = true;
-   util_queue_add_job(&queue->kbase_spare_heap.thread, queue,
-                      &queue->kbase_spare_heap.fence, kbase_spare_heap_job,
-                      NULL, 0);
-}
-
-/* Takes the pre-created heap context, if any (0 otherwise). */
-static uint64_t
-kbase_spare_heap_take(struct panvk_gpu_queue *queue, uint64_t *first_chunk)
-{
-   if (queue->kbase_spare_heap.pending) {
-      util_queue_fence_wait(&queue->kbase_spare_heap.fence);
-      queue->kbase_spare_heap.pending = false;
-   }
-
-   uint64_t ctx = queue->kbase_spare_heap.ctx;
-   *first_chunk = queue->kbase_spare_heap.first_chunk;
-   queue->kbase_spare_heap.ctx = 0;
-   return ctx;
-}
-
-/* Retired tiler heaps are destroyed on the heap thread by default.
- * PANVK_KBASE_ASYNC_HEAP_TERM=0 destroys them on the submitting thread. */
-DEBUG_GET_ONCE_BOOL_OPTION(kbase_async_heap_term, "PANVK_KBASE_ASYNC_HEAP_TERM",
-                           true)
-
-/* A retired heap keeps every chunk it grew until it is destroyed, and the
- * completion test used to run only when the next renewal was due (about one
- * frame later in heavy games, up to 128 submissions in light ones).
- * PANVK_KBASE_HEAP_EAGER_TERM=0 runs it at renewal only. */
-DEBUG_GET_ONCE_BOOL_OPTION(kbase_heap_eager_term, "PANVK_KBASE_HEAP_EAGER_TERM",
-                           true)
-
-/* Every live heap keeps the chunks it grew, and with 4 slots up to 3 retired
- * heaps wait for the GPU. Fewer slots free memory sooner, but a renewal is
- * skipped while all retired slots are still in use, and the current heap
- * then keeps growing (107 saw submit stalls with 1 retired heap). */
-DEBUG_GET_ONCE_NUM_OPTION(kbase_heap_slots, "PANVK_KBASE_HEAP_SLOTS",
-                          PANVK_KBASE_HEAP_SLOTS)
-
-static void
-kbase_heap_term_job(void *job, void *gdata, int thread_index)
-{
-   struct panvk_gpu_queue *queue = job;
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   uint64_t ctxs[PANVK_KBASE_HEAP_TERM_MAX];
-
-   while (true) {
-      mtx_lock(&queue->kbase_heap_term.lock);
-      const uint32_t count = queue->kbase_heap_term.count;
-      if (!count) {
-         queue->kbase_heap_term.queued = false;
-         mtx_unlock(&queue->kbase_heap_term.lock);
-         return;
-      }
-      memcpy(ctxs, queue->kbase_heap_term.ctxs, count * sizeof(ctxs[0]));
-      queue->kbase_heap_term.count = 0;
-      mtx_unlock(&queue->kbase_heap_term.lock);
-
-      for (uint32_t i = 0; i < count; i++)
-         kbase_heap_destroy_counted(dev->kmod.dev, ctxs[i]);
-   }
-}
-
-/* Destroys heap contexts that are no longer firmware-visible (the caller
- * checked the graphics seqnos), on the heap thread when possible.  Destroying
- * later than that point is always safe; only earlier is not. */
-static void
-kbase_heap_term_push(struct panvk_gpu_queue *queue, const uint64_t *ctxs,
-                     uint32_t count)
-{
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   uint32_t pushed = 0;
-   bool add_job = false;
-
-   if (queue->kbase_heap_term.enabled) {
-      mtx_lock(&queue->kbase_heap_term.lock);
-      const uint32_t term_max = kbase_heap_term_max();
-      while (pushed < count && queue->kbase_heap_term.count < term_max)
-         queue->kbase_heap_term.ctxs[queue->kbase_heap_term.count++] =
-            ctxs[pushed++];
-      if (queue->kbase_heap_term.count >
-          p_atomic_read_relaxed(&panvk_mem_stats.heap_term_queued_max))
-         p_atomic_set(&panvk_mem_stats.heap_term_queued_max,
-                      queue->kbase_heap_term.count);
-      if (pushed && !queue->kbase_heap_term.queued) {
-         queue->kbase_heap_term.queued = true;
-         add_job = true;
-      }
-      mtx_unlock(&queue->kbase_heap_term.lock);
-   }
-
-   if (add_job) {
-      /* A previous job that just cleared queued may not have signalled its
-       * fence yet; that is a few instructions away. */
-      util_queue_fence_wait(&queue->kbase_heap_term.fence);
-      util_queue_add_job(&queue->kbase_spare_heap.thread, queue,
-                         &queue->kbase_heap_term.fence, kbase_heap_term_job,
-                         NULL, 0);
-   }
-
-   /* Disabled, or the thread is PANVK_KBASE_HEAP_TERM_MAX contexts behind. */
-   for (uint32_t i = pushed; i < count; i++) {
-      kbase_heap_destroy_counted(dev->kmod.dev, ctxs[i]);
-      p_atomic_inc(&panvk_mem_stats.heap_term_sync);
-   }
-}
-
-static void
-kbase_spare_heap_init(struct panvk_gpu_queue *queue)
-{
-   util_queue_fence_init(&queue->kbase_spare_heap.fence);
-   queue->kbase_spare_heap.enabled =
-      util_queue_init(&queue->kbase_spare_heap.thread, "panvk_heap", 2, 1, 0,
-                      NULL);
-
-   /* The thread holds at most one spare-heap job and one term job, so
-    * util_queue_add_job() never blocks on its two job slots. */
-   util_queue_fence_init(&queue->kbase_heap_term.fence);
-   queue->kbase_heap_term.queued = false;
-   queue->kbase_heap_term.count = 0;
-   queue->kbase_heap_term.enabled =
-      queue->kbase_spare_heap.enabled &&
-      debug_get_option_kbase_async_heap_term() &&
-      mtx_init(&queue->kbase_heap_term.lock, mtx_plain) == thrd_success;
-   queue->kbase_heap_eager_term = debug_get_option_kbase_heap_eager_term();
-   queue->kbase_heap_slots =
-      CLAMP(debug_get_option_kbase_heap_slots(), 2, PANVK_KBASE_HEAP_SLOTS);
-
-   kbase_spare_heap_kick(queue);
-}
-
-static void
-kbase_spare_heap_finish(struct panvk_gpu_queue *queue)
-{
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   uint64_t first_chunk;
-   uint64_t ctx = kbase_spare_heap_take(queue, &first_chunk);
-
-   /* util_queue_destroy() drops jobs that have not started: run the
-    * pending heap destructions first. */
-   if (queue->kbase_heap_term.enabled)
-      util_queue_fence_wait(&queue->kbase_heap_term.fence);
-
-   if (queue->kbase_spare_heap.enabled)
-      util_queue_destroy(&queue->kbase_spare_heap.thread);
-   queue->kbase_spare_heap.enabled = false;
-   util_queue_fence_destroy(&queue->kbase_spare_heap.fence);
-   if (ctx)
-      kbase_heap_destroy_counted(dev->kmod.dev, ctx);
-
-   if (queue->kbase_heap_term.enabled) {
-      for (uint32_t i = 0; i < queue->kbase_heap_term.count; i++)
-         kbase_heap_destroy_counted(dev->kmod.dev,
-                                           queue->kbase_heap_term.ctxs[i]);
-      queue->kbase_heap_term.count = 0;
-      mtx_destroy(&queue->kbase_heap_term.lock);
-   }
-   queue->kbase_heap_term.enabled = false;
-   util_queue_fence_destroy(&queue->kbase_heap_term.fence);
-}
-#endif
-
 static VkResult
 init_tiler(struct panvk_gpu_queue *queue)
 {
@@ -2465,7 +1912,7 @@ init_tiler(struct panvk_gpu_queue *queue)
     * so we can pass it through a single 64-bit register to the VERTEX_TILER
     * command streams. */
    struct panvk_pool_alloc_info alloc_info = {
-      .size = (64 * 1024) + 8192,
+      .size = (64 * 1024) + 4096,
       .alignment = 4096,
    };
 
@@ -2503,13 +1950,12 @@ init_tiler(struct panvk_gpu_queue *queue)
       /* Match the Valhall G610/G710 kbase reference.  The panthor-derived
        * limit of 64 can strand large geometry workloads on the tiler iterator;
        * larger multi-GiB limits can trigger Android's global OOM killer. */
-      uint32_t tiler_heap_initial_chunks, tiler_heap_max_chunks;
-      kbase_heap_chunks(phys_dev, &tiler_heap_initial_chunks,
-                        &tiler_heap_max_chunks);
+      const uint32_t tiler_heap_max_chunks =
+         MAX2(phys_dev->csf.tiler.max_chunks, 200);
 
-      if (kbase_heap_create_counted(
+      if (kbase_kmod_csf_tiler_heap_create(
              dev->kmod.dev, tiler_heap->chunk_size,
-             tiler_heap_initial_chunks, tiler_heap_max_chunks,
+             phys_dev->csf.tiler.initial_chunks, tiler_heap_max_chunks,
              65535, tiler_heap_mem_group, &heap_ctx_va, &first_chunk_va)) {
          result = panvk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
                                "Failed to create a tiler heap context");
@@ -2562,7 +2008,6 @@ init_tiler(struct panvk_gpu_queue *queue)
                 first_heap_chunk + tiler_heap->chunk_size,
                 panvk_priv_mem_dev_addr(tiler_heap->desc) + 4096,
                 panvk_priv_mem_dev_addr(tiler_heap->oom_fbd));
-      kbase_spare_heap_init(queue);
    }
 #endif
 
@@ -2585,12 +2030,12 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
       /* The queue groups are terminated by now, so the retired context (if
        * any) is no longer firmware-visible and can be destroyed with the
        * current one. */
-      kbase_spare_heap_finish(queue);
-      for (uint32_t i = 0; i < queue->kbase_retired_heap_count; i++)
-         kbase_heap_destroy_counted(dev->kmod.dev,
-                                           queue->kbase_retired_heaps[i].ctx);
-      queue->kbase_retired_heap_count = 0;
-      kbase_heap_destroy_counted(dev->kmod.dev,
+      if (queue->kbase_retired_heap.ctx) {
+         kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
+                                           queue->kbase_retired_heap.ctx);
+         queue->kbase_retired_heap.ctx = 0;
+      }
+      kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
                                         tiler_heap->context.dev_addr);
    } else
 #endif
@@ -2608,54 +2053,35 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
 }
 
 #ifdef HAVE_PAN_KMOD_KBASE
-/* Destroy the retired heap contexts, oldest first, whose graphics subqueues
- * have completed a ring entry emitted after the retirement.
- * Each ring entry re-issues HEAP_SET (and its TILER_HEAP descriptor slot)
- * before its CALL and entries retire in order, so the firmware provably no
- * longer holds a reference to the retired context.  Destroying
+/* Destroy the heap context retired by the previous renewal, provided every
+ * graphics subqueue has executed a ring entry emitted after the retirement.
+ * Each ring entry re-issues HEAP_SET before its CALL, and the caller's
+ * pre-renewal drain guarantees those entries completed, so the firmware
+ * provably no longer holds a reference to the retired context.  Destroying
  * it any earlier lets kbase free (and the custom-VA allocator reuse) its
  * chunks while a CS HEAP_SET register can still point at them: the firmware
  * then walks whatever now lives at the old chunk VAs as a chunk list and
  * faults on a garbage pointer (observed as an exception 0xc0 CSG fatal at a
  * wild sideband address during heavy allocation churn).  Returns false when
- * every retired slot is still in use. */
+ * the context must stay retired for now. */
 static bool
 kbase_try_destroy_retired_heap(struct panvk_gpu_queue *queue)
 {
-   if (!queue->kbase_retired_heap_count)
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+
+   if (!queue->kbase_retired_heap.ctx)
       return true;
 
-   /* The seqno cells are CPU-cached: drop stale lines before reading. */
-   kbase_cache_invalidate_range(
-      (const void *)kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_VERTEX_TILER),
-      kbase_seqno_stride());
-   kbase_cache_invalidate_range(
-      (const void *)kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_FRAGMENT),
-      kbase_seqno_stride());
+   if (queue->subqueues[PANVK_SUBQUEUE_VERTEX_TILER].kbase.emitted_jobs <=
+          queue->kbase_retired_heap.vt_jobs ||
+       queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].kbase.emitted_jobs <=
+          queue->kbase_retired_heap.frag_jobs)
+      return false;
 
-   const uint64_t vt_seqno =
-      kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_VERTEX_TILER)->seqno;
-   const uint64_t frag_seqno =
-      kbase_subqueue_seqno_cell(queue, PANVK_SUBQUEUE_FRAGMENT)->seqno;
-   uint64_t ctxs[ARRAY_SIZE(queue->kbase_retired_heaps)];
-   uint32_t done = 0;
-
-   while (done < queue->kbase_retired_heap_count &&
-          vt_seqno > queue->kbase_retired_heaps[done].vt_jobs &&
-          frag_seqno > queue->kbase_retired_heaps[done].frag_jobs) {
-      ctxs[done] = queue->kbase_retired_heaps[done].ctx;
-      done++;
-   }
-
-   if (done)
-      kbase_heap_term_push(queue, ctxs, done);
-
-   queue->kbase_retired_heap_count -= done;
-   memmove(queue->kbase_retired_heaps, queue->kbase_retired_heaps + done,
-           queue->kbase_retired_heap_count *
-              sizeof(queue->kbase_retired_heaps[0]));
-
-   return queue->kbase_retired_heap_count < queue->kbase_heap_slots - 1;
+   kbase_kmod_csf_tiler_heap_destroy(dev->kmod.dev,
+                                     queue->kbase_retired_heap.ctx);
+   queue->kbase_retired_heap.ctx = 0;
+   return true;
 }
 
 static VkResult
@@ -2665,49 +2091,39 @@ kbase_renew_tiler_heap(struct panvk_gpu_queue *queue)
    const struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(dev->vk.physical);
    struct panvk_tiler_heap *tiler_heap = &queue->tiler_heap;
-   uint32_t initial_chunks, max_chunks;
-   kbase_heap_chunks(phys_dev, &initial_chunks, &max_chunks);
+   const uint32_t max_chunks = MAX2(phys_dev->csf.tiler.max_chunks, 200);
    uint64_t new_ctx, first_chunk;
 
-   /* Hold at most kbase_heap_slots - 1 retired contexts: if they are all
-    * still firmware-visible, skip this renewal (VK_INCOMPLETE) and retry on
-    * a later graphics submission.  The next descriptor slot belonged to the
-    * oldest heap, which the firmware no longer reads. */
+   /* Hold at most one retired context: if the previous one is still
+    * firmware-visible (no graphics ring entry ran since), skip this
+    * renewal and retry on a later graphics submission. */
    if (!kbase_try_destroy_retired_heap(queue))
-      return VK_INCOMPLETE;
+      return VK_SUCCESS;
 
-   new_ctx = kbase_spare_heap_take(queue, &first_chunk);
-   if (!new_ctx &&
-       kbase_heap_create_counted(
+   if (kbase_kmod_csf_tiler_heap_create(
           dev->kmod.dev, tiler_heap->chunk_size,
-          initial_chunks, max_chunks, 65535, 0,
+          phys_dev->csf.tiler.initial_chunks, max_chunks, 65535, 0,
           &new_ctx, &first_chunk)) {
       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to renew the kbase tiler heap");
    }
-   kbase_spare_heap_kick(queue);
 
    uint64_t old_ctx = tiler_heap->context.dev_addr;
    tiler_heap->context.dev_addr = new_ctx;
 
-   const uint32_t slot = (queue->kbase_heap_slot + 1) % queue->kbase_heap_slots;
-   const uint32_t slot_offset = slot * KBASE_HEAP_DESC_SLOT_STRIDE;
-   panvk_priv_mem_write_desc(tiler_heap->desc, slot_offset, TILER_HEAP, cfg) {
+   panvk_priv_mem_write_desc(tiler_heap->desc, 0, TILER_HEAP, cfg) {
       cfg.size = tiler_heap->chunk_size;
       cfg.base = first_chunk;
       cfg.bottom = cfg.base + 64;
       cfg.top = cfg.base + cfg.size;
    }
-   kbase_clean_priv_mem(tiler_heap->desc, slot_offset, pan_size(TILER_HEAP));
-   queue->kbase_heap_slot = slot;
+   kbase_clean_priv_mem(tiler_heap->desc, 0, pan_size(TILER_HEAP));
 
-   uint32_t r = queue->kbase_retired_heap_count++;
-   queue->kbase_retired_heaps[r].ctx = old_ctx;
-   queue->kbase_retired_heaps[r].vt_jobs =
+   queue->kbase_retired_heap.ctx = old_ctx;
+   queue->kbase_retired_heap.vt_jobs =
       queue->subqueues[PANVK_SUBQUEUE_VERTEX_TILER].kbase.emitted_jobs;
-   queue->kbase_retired_heaps[r].frag_jobs =
+   queue->kbase_retired_heap.frag_jobs =
       queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].kbase.emitted_jobs;
-   p_atomic_inc(&panvk_mem_stats.heap_renewals);
    return VK_SUCCESS;
 }
 #endif
@@ -2767,15 +2183,11 @@ panvk_queue_submit_init(struct panvk_queue_submit *submit,
    submit->process_utrace =
       u_trace_should_process(&submit->dev->utrace.utctx) &&
       submit->phys_dev->kmod.dev->props.timestamp_frequency;
-#ifdef HAVE_PAN_KMOD_KBASE
-   if (gpu_queue_uses_kbase(submit->dev))
-      submit->process_utrace = false;
-#endif
 
    submit->force_sync = PANVK_DEBUG(TRACE) || PANVK_DEBUG(SYNC);
 }
 
-static void
+static VkResult
 panvk_queue_submit_init_storage(
    struct panvk_queue_submit *submit, const struct vk_queue_submit *vk_submit,
    struct panvk_queue_submit_stack_storage *stack_storage)
@@ -2885,10 +2297,15 @@ panvk_queue_submit_init_storage(
       submit->qsubmit_count <= ARRAY_SIZE(stack_storage->qsubmits)
          ? stack_storage->qsubmits
          : malloc(sizeof(*submit->qsubmits) * submit->qsubmit_count);
+   if (!submit->qsubmits)
+      return panvk_error(submit->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    submit->wait_ops = syncop_count <= ARRAY_SIZE(stack_storage->syncops)
                          ? stack_storage->syncops
                          : malloc(sizeof(*submit->wait_ops) * syncop_count);
+   if (!submit->wait_ops)
+      return panvk_error(submit->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
    submit->signal_ops = submit->wait_ops + vk_submit->wait_count;
 
    /* reset so that we can initialize submit->qsubmits incrementally */
@@ -2898,7 +2315,11 @@ panvk_queue_submit_init_storage(
       submit->utrace.data_storage =
          malloc(sizeof(*submit->utrace.data_storage) *
                 util_bitcount(submit->utrace.queue_mask));
+      if (!submit->utrace.data_storage)
+         return panvk_error(submit->dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
+
+   return VK_SUCCESS;
 }
 
 static void
@@ -3026,12 +2447,11 @@ panvk_queue_submit_init_cmdbufs(struct panvk_queue_submit *submit,
             continue;
 
 #ifdef HAVE_PAN_KMOD_KBASE
-         // if (gpu_queue_uses_kbase(dev) && PANVK_DEBUG(KBASE_DIAG)) {
-         //    kbase_log_stream_prefix(j, cs_root_chunk_gpu_addr(b),
-         //                            cs_root_chunk_size(b),
-         //                            b->root_chunk.buffer.cpu);
-         // }
-         // Use csf decoding instead
+         if (gpu_queue_uses_kbase(dev) && PANVK_DEBUG(KBASE_DIAG)) {
+            kbase_log_stream_prefix(j, cs_root_chunk_gpu_addr(b),
+                                    cs_root_chunk_size(b),
+                                    b->root_chunk.buffer.cpu);
+         }
 #endif
 
          submit->qsubmits[submit->qsubmit_count++] =
@@ -3138,53 +2558,7 @@ panvk_queue_submit_init_signals(struct panvk_queue_submit *submit,
    }
 }
 
-/* If we're tracing, reset the desc ringbufs and the CS tracebufs before each
- * submission (tracing forces synchronous submits, so nothing is in flight).
- * Without the reset on kbase, every submit re-decoded all earlier traces:
- * one PanProbe test wrote a 700 MB log with PANVK_DEBUG=trace. */
-static void
-reset_trace_bufs(struct panvk_gpu_queue *queue)
-{
-   if (!PANVK_DEBUG(TRACE))
-      return;
-
-   for (uint32_t i = 0; i < ARRAY_SIZE(queue->subqueues); i++) {
-      panvk_priv_mem_rmw(queue->subqueues[i].context, 0,
-                         struct panvk_cs_subqueue_context, ctx) {
-         if (ctx->render.desc_ringbuf.ptr) {
-            ctx->render.desc_ringbuf.ptr = queue->render_desc_ringbuf.addr.dev;
-            ctx->render.desc_ringbuf.pos = 0;
-         }
-
-         if (ctx->debug.tracebuf.cs)
-            ctx->debug.tracebuf.cs = queue->subqueues[i].tracebuf.addr.dev;
-      }
 #ifdef HAVE_PAN_KMOD_KBASE
-      if (gpu_queue_uses_kbase(to_panvk_device(queue->vk.base.device)))
-         kbase_clean_priv_mem(queue->subqueues[i].context, 0,
-                              sizeof(struct panvk_cs_subqueue_context));
-#endif
-   }
-}
-
-#ifdef HAVE_PAN_KMOD_KBASE
-/* Binary semaphores pending on this queue are waited for on the GPU: each
- * new ring entry SYNC_WAITs for the other subqueues' seqnos, and its own
- * subqueue is already in order.  The CPU wait this replaces stalled
- * vkQueueSubmit/vkQueuePresentKHR until the previous frame finished, so the
- * CPU and GPU never overlapped (NFS Most Wanted: one 20 ms stall per frame).
- * Signal targets cover every subqueue's emitted seqno, which already
- * includes the waited-for targets, so an empty submit still signals after
- * its waits.  PANVK_KBASE_GPU_SEMAPHORE_WAITS=0 restores the CPU waits. */
-DEBUG_GET_ONCE_BOOL_OPTION(kbase_gpu_semaphore_waits,
-                           "PANVK_KBASE_GPU_SEMAPHORE_WAITS", true)
-
-static bool
-kbase_gpu_waits_disabled(void)
-{
-   return !debug_get_option_kbase_gpu_semaphore_waits();
-}
-
 static VkResult
 kbase_wait_sync_targets(
    void *data, const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
@@ -3211,6 +2585,29 @@ kbase_wait_sync_targets(
    return VK_SUCCESS;
 }
 
+static VkResult
+kbase_wait_graphics_targets(
+   struct panvk_gpu_queue *queue,
+   const uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT],
+   uint64_t abs_timeout_ns)
+{
+   const uint32_t graphics_mask =
+      BITFIELD_BIT(PANVK_SUBQUEUE_VERTEX_TILER) |
+      BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
+
+   u_foreach_bit(i, graphics_mask) {
+      if (!targets[i])
+         continue;
+
+      VkResult result = kbase_subqueue_wait_seqno(
+         queue, i, targets[i], graphics_mask, false, abs_timeout_ns);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return VK_SUCCESS;
+}
+
 /* Incoming CPU syncs are resolved before emission.  The new work itself is
  * only published here; completion is represented by the seqno snapshot and
  * consumed later by fence/semaphore waits. */
@@ -3222,51 +2619,13 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
    struct panvk_gpu_queue *queue = submit->queue;
    VkResult result;
 
-   // struct pandecode_context *decode_ctx = submit->dev->debug.decode_ctx;
-   // const struct pan_kmod_dev_props *props =
-   //    &submit->phys_dev->kmod.dev->props;
-   // if (decode_ctx) {
-   //    for (uint32_t i = 0; i < submit->qsubmit_count; i++) {
-   //       const struct drm_panthor_queue_submit *qsubmit = &submit->qsubmits[i];
-   //       if (!qsubmit->stream_size)
-   //          continue;
-
-   //       pandecode_user_msg(decode_ctx, "CS %d on subqueue %d binaries\n\n", i,
-   //                         qsubmit->queue_index);
-   //       pandecode_cs_binary(decode_ctx, qsubmit->stream_addr,
-   //                         qsubmit->stream_size, props->gpu_id);
-   //       pandecode_user_msg(decode_ctx, "\n");
-   //    }
-   // } else {
-   //    mesa_loge("%s: decode context not available, skipping CS binary dump",
-   //              __func__);
-   // }
-
-   for (uint32_t w = 0; w < vk_submit->wait_count; w++) {
-      const struct vk_sync_wait *wait = &vk_submit->waits[w];
-      uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT];
-      void *owner;
-
-      if (!kbase_gpu_waits_disabled() && wait->wait_value == 0 &&
-          panvk_kbase_sync_peek(wait->sync, &owner, targets) &&
-          (owner == NULL || owner == queue)) {
-         for (uint32_t i = 0; owner && i < PANVK_SUBQUEUE_COUNT; i++) {
-            if (targets[i] <= kbase_subqueue_seqno_cell(queue, i)->seqno)
-               continue;
-            for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++)
-               queue->kbase_gpu_waits[j][i] =
-                  MAX2(queue->kbase_gpu_waits[j][i], targets[i]);
-         }
-         continue;
-      }
-
-      result = vk_sync_wait(&dev->vk, wait->sync, wait->wait_value,
-                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+   if (vk_submit->wait_count) {
+      result = vk_sync_wait_many(&dev->vk, vk_submit->wait_count,
+                                 vk_submit->waits, VK_SYNC_WAIT_COMPLETE,
+                                 UINT64_MAX);
       if (result != VK_SUCCESS)
          return result;
    }
-
-   reset_trace_bufs(queue);
 
    /* Flush pending synchronization requests before submitting the job, to
     * make sure things are GPU-visible. */
@@ -3282,14 +2641,9 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
       result = kbase_subqueue_emit_job(queue, qsubmit->queue_index,
                                        qsubmit->stream_addr,
                                        qsubmit->stream_size,
-                                       qsubmit->latest_flush,
-                                       submit->phys_dev->kmod.dev->props.gpu_id,
-                                       queue->kbase_gpu_waits[qsubmit->queue_index]);
+                                       qsubmit->latest_flush);
       if (result != VK_SUCCESS)
          return vk_queue_set_lost(&queue->vk, "kbase: ring emission failed");
-
-      memset(queue->kbase_gpu_waits[qsubmit->queue_index], 0,
-             sizeof(queue->kbase_gpu_waits[0]));
 
       touched |= BITFIELD_BIT(qsubmit->queue_index);
    }
@@ -3323,54 +2677,26 @@ panvk_queue_submit_ioctl_kbase(struct panvk_queue_submit *submit,
          queue->kbase_tiler_work_count += submit->tiler_work_estimate;
    }
 
-   /* Destroy the retired heaps whose work has completed now rather than at
-    * the next renewal: the same completion test (two cache-line invalidates
-    * and two loads), and TERM still goes to the heap thread. */
-   if (touched && queue->kbase_heap_eager_term &&
-       queue->kbase_retired_heap_count)
-      kbase_try_destroy_retired_heap(queue);
-
    uint64_t renew_work = kbase_tiler_heap_renew_work();
    if (submit->tiler_work_estimate &&
        (queue->kbase_tiler_submit_count >=
            kbase_tiler_heap_renew_interval() ||
         (renew_work && queue->kbase_tiler_work_count >= renew_work))) {
-      /* No graphics drain: in-flight entries keep the retired heap and its
-       * descriptor slot (see kbase_subqueue_emit_job()).  Draining here
-       * serialized the CPU and GPU on nearly every NFS Most Wanted frame. */
+      /* Heap generations are referenced only by graphics streams.  Preserve
+       * overlap with unrelated compute work instead of draining every
+       * subqueue before replacing the tiler heap. */
+      result = kbase_wait_graphics_targets(
+         queue, submit->kbase_target_seqnos, UINT64_MAX);
+      if (result != VK_SUCCESS)
+         return result;
+
       result = kbase_renew_tiler_heap(queue);
-
-      /* Backpressure: the heap does not recycle chunks between renewals, so
-       * if the retired heap stays busy for 4x the renewal budget, drain the
-       * graphics subqueues once and renew, to bound the current heap. */
-      const uint32_t interval = kbase_tiler_heap_renew_interval();
-      if (result == VK_INCOMPLETE &&
-          ((interval && queue->kbase_tiler_submit_count >= 4ull * interval) ||
-           (renew_work && queue->kbase_tiler_work_count / 4 >= renew_work))) {
-         /* Only wait until the retired heap can be destroyed (the first
-          * entries emitted after its retirement completed), not for the
-          * whole backlog: a full drain stalled the submit thread 35-55 ms. */
-         uint64_t targets[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
-         targets[PANVK_SUBQUEUE_VERTEX_TILER] = MIN2(
-            queue->kbase_retired_heaps[0].vt_jobs + 1,
-            queue->subqueues[PANVK_SUBQUEUE_VERTEX_TILER].kbase.emitted_jobs);
-         targets[PANVK_SUBQUEUE_FRAGMENT] = MIN2(
-            queue->kbase_retired_heaps[0].frag_jobs + 1,
-            queue->subqueues[PANVK_SUBQUEUE_FRAGMENT].kbase.emitted_jobs);
-         result = kbase_wait_sync_targets(queue, targets, UINT64_MAX);
-         if (result != VK_SUCCESS)
-            return result;
-         result = kbase_renew_tiler_heap(queue);
-      }
-
-      if (result < 0)
+      if (result != VK_SUCCESS)
          return vk_queue_set_lost(&queue->vk,
                                   "kbase: tiler heap renewal failed");
 
-      if (result == VK_SUCCESS) {
-         queue->kbase_tiler_submit_count = 0;
-         queue->kbase_tiler_work_count = 0;
-      }
+      queue->kbase_tiler_submit_count = 0;
+      queue->kbase_tiler_work_count = 0;
    }
 
    return VK_SUCCESS;
@@ -3380,17 +2706,13 @@ static void
 panvk_queue_submit_process_signals_kbase(struct panvk_queue_submit *submit,
                                          const struct vk_queue_submit *vk_submit)
 {
-   uint64_t addrs[PANVK_KBASE_SYNC_TARGET_COUNT] = {0};
-
-   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
-      addrs[i] = kbase_subqueue_seqno_dev_addr(submit->queue, i);
-
    for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
       const struct vk_sync_signal *signal = &vk_submit->signals[i];
       assert(signal->signal_value == 0);
+      /* No kernel fence for SYNC_FD export here: CPU wait + -1. */
       panvk_kbase_sync_set_pending(signal->sync, submit->queue,
-                                   kbase_wait_sync_targets,
-                                   submit->kbase_target_seqnos, addrs);
+                                   kbase_wait_sync_targets, NULL,
+                                   submit->kbase_target_seqnos);
    }
 }
 #endif /* HAVE_PAN_KMOD_KBASE */
@@ -3402,7 +2724,23 @@ panvk_queue_submit_ioctl(struct panvk_queue_submit *submit)
    struct panvk_gpu_queue *queue = submit->queue;
    int ret;
 
-   reset_trace_bufs(queue);
+   if (PANVK_DEBUG(TRACE)) {
+      /* If we're tracing, we need to reset the desc ringbufs and the CS
+       * tracebuf. */
+      for (uint32_t i = 0; i < ARRAY_SIZE(queue->subqueues); i++) {
+         panvk_priv_mem_rmw(queue->subqueues[i].context, 0,
+                            struct panvk_cs_subqueue_context, ctx) {
+            if (ctx->render.desc_ringbuf.ptr) {
+               ctx->render.desc_ringbuf.ptr =
+                  queue->render_desc_ringbuf.addr.dev;
+               ctx->render.desc_ringbuf.pos = 0;
+            }
+
+            if (ctx->debug.tracebuf.cs)
+               ctx->debug.tracebuf.cs = queue->subqueues[i].tracebuf.addr.dev;
+         }
+      }
+   }
 
    /* Flush pending synchronization requests before submitting the job, to
     * make sure things are GPU-visible. */
@@ -3556,7 +2894,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    }
 
    panvk_queue_submit_init(&submit, vk_queue);
-   panvk_queue_submit_init_storage(&submit, vk_submit, &stack_storage);
+   result = panvk_queue_submit_init_storage(&submit, vk_submit, &stack_storage);
+   if (result != VK_SUCCESS)
+      goto out;
    panvk_queue_submit_init_utrace(&submit, vk_submit);
    panvk_queue_submit_init_req_resource(&submit);
    panvk_queue_submit_init_waits(&submit, vk_submit);
@@ -3565,11 +2905,6 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
 #ifdef HAVE_PAN_KMOD_KBASE
    if (gpu_queue_uses_kbase(submit.dev)) {
-      /* Non-coherent CPU-mapped imports (PANVK_KBASE_IMPORT_SYNC=1): the
-       * list is empty otherwise, then this is only a lock. */
-      if (vk_submit->command_buffer_count)
-         kbase_kmod_jm_clean_imports(submit.dev->kmod.dev);
-
       result = panvk_queue_submit_ioctl_kbase(&submit, vk_submit);
       if (result != VK_SUCCESS)
          goto out;
@@ -3589,8 +2924,6 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
 out:
    panvk_queue_submit_cleanup_storage(&submit, &stack_storage);
-   /* csf-v11 223: PANVK_DEBUG=mem, rate-limited. */
-   panvk_mem_report(submit.dev, false);
    return result;
 }
 
@@ -3730,8 +3063,6 @@ panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
       kbase_queue_wait_current(queue, UINT64_MAX);
 #endif
 
-   /* csf-v11 223: last PANVK_DEBUG=mem line, before the heaps go. */
-   panvk_mem_report(dev, true);
    cleanup_queue(queue);
 #ifdef HAVE_PAN_KMOD_KBASE
    if (gpu_queue_uses_kbase(dev)) {

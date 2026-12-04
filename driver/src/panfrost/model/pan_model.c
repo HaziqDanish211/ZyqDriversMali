@@ -84,24 +84,14 @@ const struct pan_model pan_model_list[] = {
    BIFROST_MODEL(PAN_PROD_ID(7, 2, 2),    "G52",    "G52", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192), MODEL_RATES(2, 2, 24)),
    BIFROST_MODEL(PAN_PROD_ID(7, 4, 2),    "G52 r1", "G52", MODEL_ANISO(ALL),  MODEL_TB_SIZES( 8192,  8192), MODEL_RATES(2, 2, 24)),
 
-   /* G77 (kbase TTRX, 0x9080): same Valhall v9 core as G57, 7-16 cores. */
-   VALHALL_MODEL(PAN_PROD_ID(9, 0, 0), 0, "G77",    "G77", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
-                                              MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
    VALHALL_MODEL(PAN_PROD_ID(9, 0, 1), 0, "G57",    "G77", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
    VALHALL_MODEL(PAN_PROD_ID(9, 0, 3), 0, "G57",    "G77", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
    VALHALL_MODEL(PAN_PROD_ID(9, 2, 4), 0, "G68",    "G78", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
                                               MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
-   /* G78 (kbase TBEX, product major 2; Tensor gs101 reports 0x9202) and
-    * G78AE (product major 5): same v9 core and 16 KiB colour tile buffer as
-    * the G57/G68. Transaction elimination produces stale tiles on G78
-    * (gs101); panvk only enables CRC on v10+, so it stays off here. */
-   VALHALL_MODEL(PAN_PROD_ID(9, 2, 2), 0, "G78",    "G78", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
-                                              MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
-   VALHALL_MODEL(PAN_PROD_ID(9, 0, 5), 0, "G78AE",  "G78", MODEL_ANISO(ALL),  MODEL_TB_SIZES(16384,  8192),
-                                              MODEL_RATES_X(2, 4, 8,  32,  32, 8)),
-   /* G710 (kbase TODX, 0xa862): same Valhall v10 core as G610, 7-16 cores. */
+   /* Mali-G710 (Odin, e.g. Google Tensor G2 / Pixel 7, GPU_ID 0xa862xxxx).
+    * It shares the G710 family rates used by the G610 product below. */
    VALHALL_MODEL(PAN_PROD_ID(10, 8, 2), 0, "G710",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
                                               MODEL_RATES_X(4, 8, 16,  64,  64, 16)),
    VALHALL_MODEL(PAN_PROD_ID(10, 8, 7), 0, "G610",   "G710", MODEL_ANISO(ALL),  MODEL_TB_SIZES(32768, 16384),
@@ -124,10 +114,7 @@ const struct pan_model pan_model_list[] = {
 
    FIFTHGEN_MODEL(PAN_PROD_ID(12, 8, 0), 4, "G720",  "G720", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 32768),
                                               MODEL_RATES_X(4, 8, 32,  64, 128, 16)),
-   /* One product id, three marketing names by core count (Immortalis-G925,
-    * G725, G625); panvk picks the Vulkan deviceName in
-    * panvk_marketing_name(). */
-   FIFTHGEN_MODEL(PAN_PROD_ID(13, 8, 0), 4, "G725/G925",  "G725", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
+   FIFTHGEN_MODEL(PAN_PROD_ID(13, 8, 0), 4, "G725",  "G725", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
                                               MODEL_RATES_X(4, 8, 32, 128, 128, 16)),
    FIFTHGEN_MODEL(PAN_PROD_ID(14, 8, 0), 4, "G1-Ultra",  "G1", MODEL_ANISO(ALL),  MODEL_TB_SIZES(65536, 65536),
                                               MODEL_RATES(4, 8, 128)),
@@ -171,27 +158,62 @@ pan_get_model(uint64_t gpu_id, uint32_t gpu_variant)
          return &pan_model_list[i];
    }
 
-   /* kbase names v9 products by arch major and product major only
-    * (GPU_ID2_PRODUCT_MODEL, mask 0xf00f): arch minor is not part of the
-    * product, and parts report different values (gs101's G78: 0x9202). */
-   if ((gpu_prod_id >> 16) == 9) {
-      for (unsigned i = 0; i < ARRAY_SIZE(pan_model_list); ++i) {
-         if ((pan_model_list[i].gpu_prod_id & ~0xff00) ==
-                (gpu_prod_id & ~0xff00) &&
-             pan_model_list[i].gpu_variant == gpu_variant)
-            return &pan_model_list[i];
-      }
-   }
-
-   /* Bifrost (v6/v7) rows carry no variant, but some kbase kernels report
-    * one anyway (G52 r1 0x74021000 says variant 0x2), so match on the
-    * product id alone there. */
-   if ((gpu_prod_id >> 16) >= 6 && (gpu_prod_id >> 16) < 9) {
-      for (unsigned i = 0; i < ARRAY_SIZE(pan_model_list); ++i) {
-         if (pan_model_list[i].gpu_prod_id == gpu_prod_id)
-            return &pan_model_list[i];
-      }
-   }
-
    return NULL;
+}
+
+/* Conservative per-arch defaults for GPUs that are not in the model table.
+ * Tilebuffer sizes are the smallest of any model of the same architecture,
+ * which is always safe (larger-than-real sizes would corrupt rendering);
+ * rates are left at 0 ("can't be determined") and anisotropic filtering is
+ * disabled. */
+static const struct pan_model pan_model_unknown_midgard = {
+   .name = "Mali (unknown Midgard)",
+   .min_rev_anisotropic = ~0,
+   .tilebuffer = { .color_size = 4096, .z_size = 4096 },
+   .quirks = { .max_4x_msaa = true },
+};
+
+static const struct pan_model pan_model_unknown_bifrost = {
+   .name = "Mali (unknown Bifrost)",
+   .min_rev_anisotropic = ~0,
+   .tilebuffer = { .color_size = 4096, .z_size = 4096 },
+};
+
+static const struct pan_model pan_model_unknown_valhall = {
+   .name = "Mali (unknown Valhall)",
+   .min_rev_anisotropic = ~0,
+   .tilebuffer = { .color_size = 16384, .z_size = 8192 },
+};
+
+static const struct pan_model pan_model_unknown_fifthgen = {
+   .name = "Mali (unknown 5th gen)",
+   .min_rev_anisotropic = ~0,
+   .tilebuffer = { .color_size = 65536, .z_size = 32768 },
+};
+
+/*
+ * Return a conservative fallback model for a GPU that pan_get_model() does
+ * not know about, so that drivers can still expose the device instead of
+ * refusing to probe.  Returns NULL if not even the architecture is usable.
+ */
+const struct pan_model *
+pan_get_fallback_model(uint64_t gpu_id)
+{
+   switch (pan_arch(gpu_id)) {
+   case 4:
+   case 5:
+      return &pan_model_unknown_midgard;
+   case 6:
+   case 7:
+      return &pan_model_unknown_bifrost;
+   case 9:
+   case 10:
+      return &pan_model_unknown_valhall;
+   case 12:
+   case 13:
+   case 14:
+      return &pan_model_unknown_fifthgen;
+   default:
+      return NULL;
+   }
 }

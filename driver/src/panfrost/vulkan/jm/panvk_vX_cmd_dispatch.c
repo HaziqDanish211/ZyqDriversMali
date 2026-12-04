@@ -22,7 +22,9 @@
 #include "panvk_macros.h"
 #include "panvk_meta.h"
 #include "panvk_physical_device.h"
-#include "panvk_perf_knobs.h"
+#if PAN_ARCH == 9
+#include "geometry_helper.h" /* PATCH v9: pipeline statistics */
+#endif
 
 #include "pan_desc.h"
 #include "pan_encoder.h"
@@ -46,14 +48,20 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    panvk_per_arch(cmd_alloc_tls_desc)(cmdbuf, false);
 
    batch->tlsinfo.tls.size = MAX2(cs->info.tls_size, batch->tlsinfo.tls.size);
-   batch->tlsinfo.wls.size = MAX2(cs->info.wls_size, batch->tlsinfo.wls.size);
-
-   if (batch->tlsinfo.wls.size) {
+   /* PATCH v9: tessellation queues several compute jobs (and precompiled
+    * kernels) in one draw batch, which shares one TLS descriptor. Keep the
+    * largest WLS need instead of letting the last job overwrite it. A normal
+    * dispatch has its own batch, so it gets the same values as before. */
+   if (cs->info.wls_size) {
       unsigned core_id_range =
          pan_query_core_id_range(&phys_dev->kmod.dev->props);
-
-      batch->tlsinfo.wls.instances = pan_calc_wls_instances(
+      unsigned instances = pan_calc_wls_instances(
          &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
+
+      batch->tlsinfo.wls.size =
+         MAX2(batch->tlsinfo.wls.size, cs->info.wls_size);
+      batch->tlsinfo.wls.instances =
+         MAX2(batch->tlsinfo.wls.instances, instances);
       batch->wls_total_size = pan_calc_total_wls_size(
          batch->tlsinfo.wls.size, batch->tlsinfo.wls.instances, core_id_range);
    }
@@ -61,18 +69,39 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
    return batch->tls.gpu;
 }
 
-#if PAN_ARCH == 9
-/* v9 uses the same resource-table/driver_set descriptor design as CSF
- * archs (>= 9), but still submits through JM. This mirrors
- * csf/panvk_vX_cmd_dispatch.c's prepare_driver_set(), which has no CSF
- * dependency of its own. */
+#if PAN_ARCH >= 9
+/*
+ * Builds the compute driver set: resource table entry 0.
+ *
+ * Valhall replaces the Bifrost UBO/texture/sampler/image tables with a single
+ * resource table whose first entry ("driver set") holds what the driver
+ * synthesises rather than the application. For the compute stage that is a
+ * dummy sampler followed by the dynamic buffers.
+ *
+ * The layout is not a free choice - panvk_vX_nir_lower_descriptors.c hardcodes
+ * it for PAN_ARCH >= 9 in create_copy_table():
+ *
+ *   MESA_SHADER_COMPUTE: dummy_sampler_idx = 0
+ *                        dyn_bufs_start    = dummy_sampler_idx + 1
+ *
+ * and the handle it hands the compiler is pan_res_handle(0, 0), i.e. table 0
+ * index 0. So descs[0] MUST be the sampler even when there are no dynamic
+ * buffers at all.
+ *
+ * Without this, cmd_prepare_shader_res_table() below still runs, but
+ * driver_set.dev_addr / .size stay zero, so res_table[0] is emitted with
+ * contains_descriptors = false and table 0 is empty. Any texelFetch the
+ * compiler lowered to the dummy sampler then reads an empty table - which is
+ * exactly the failure mode seen when a compute-based image copy returned all
+ * zeroes with the job still reporting DONE.
+ *
+ * This mirrors prepare_driver_set() in csf/panvk_vX_cmd_dispatch.c. It is
+ * duplicated rather than hoisted because sharing it would mean touching the
+ * CSF backend.
+ */
 static VkResult
 prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
 {
-   if (!compute_state_dirty(cmdbuf, CS) &&
-       !compute_state_dirty(cmdbuf, DESC_STATE))
-      return VK_SUCCESS;
-
    const struct panvk_shader_desc_info *cs_desc_info =
       &cmdbuf->state.compute.shader->desc_info;
    const struct panvk_descriptor_state *desc_state =
@@ -97,84 +126,194 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
 
    cs_desc_state->driver_set.dev_addr = driver_set.gpu;
    cs_desc_state->driver_set.size = desc_count * PANVK_DESCRIPTOR_SIZE;
-   compute_state_set_dirty(cmdbuf, DESC_STATE);
    return VK_SUCCESS;
 }
 
-#endif /* PAN_ARCH == 9 */
-
-/* Compute shader invocations of a pipeline statistics query, counted on the
- * GPU by panlib_update_pstats_dispatch() like CSF cmd_pstats_dispatch() does
- * for indirect dispatches (JM has no command stream to add the direct count
- * with, so it gets a VkDispatchIndirectCommand written at record time).
- * ponytail: vk_meta dispatches are counted too, as on CSF. */
 static void
-pstats_dispatch(struct panvk_cmd_buffer *cmdbuf,
-                const struct panvk_shader_variant *cs,
-                const struct panvk_dispatch_info *info)
-{
-   const uint64_t counter = panvk_pstats_counter_addr(
-      &cmdbuf->state.gfx.pstats_query,
-      VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT, true);
-   uint64_t cmd = info->indirect.buffer_dev_addr;
-
-   if (!counter)
-      return;
-
-   if (!cmd) {
-      struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, sizeof(VkDispatchIndirectCommand), 16);
-      if (!ptr.gpu)
-         return;
-
-      *(VkDispatchIndirectCommand *)ptr.cpu = (VkDispatchIndirectCommand){
-         .x = info->direct.wg_count.x,
-         .y = info->direct.wg_count.y,
-         .z = info->direct.wg_count.z,
-      };
-      cmd = ptr.gpu;
-   }
-
-   const uint32_t local_size =
-      cs->cs.local_size.x * cs->cs.local_size.y * cs->cs.local_size.z;
-   const bool had_batch = cmdbuf->cur_batch != NULL;
-   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
-
-#if PAN_ARCH == 9
-   const struct panlib_update_pstats_dispatch_args args = {
-      .counter = counter,
-      .cmd = cmd,
-      .local_size = local_size,
-   };
-   panlib_update_pstats_dispatch_struct(&ctx, panlib_1d(1),
-                                        PANLIB_BARRIER_JM_BARRIER, args);
-#else
-   /* v6/v7 (jm-v7 016): the same count, from a Bifrost kernel. */
-   panlib_v7_update_pstats_dispatch(&ctx, panlib_1d(1),
-                                    PANLIB_BARRIER_JM_BARRIER, counter, cmd,
-                                    local_size);
-#endif
-   if (!had_batch)
-      panvk_per_arch(cmd_close_batch)(cmdbuf);
-}
-
-static void
-cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+cmd_dispatch_impl(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 {
    const struct panvk_shader_variant *cs =
       panvk_shader_only_variant(cmdbuf->state.compute.shader);
    VkResult result;
 
-   /* Before the empty-shader skip below, as on CSF: a shader compiled to
-    * nothing still has invocations. */
-   pstats_dispatch(cmdbuf, cs, info);
+   /* PATCH v9: cs->rsd tidak ada di v9+, dipakai cs->spd (union spd/spds --
+    * compute pakai member "spd" langsung, bukan "spds" yang khusus vertex). */
+   if (!panvk_priv_mem_check_alloc(cs->spd))
+      return;
+
+   bool indirect = info->indirect.buffer_dev_addr != 0;
+
+   panvk_per_arch(cmd_close_batch)(cmdbuf);
+   panvk_per_arch(cmd_cond_render_begin)(cmdbuf);
+   struct panvk_batch *batch = cmdbuf->cur_batch
+      ? cmdbuf->cur_batch : panvk_per_arch(cmd_open_batch)(cmdbuf);
+
+   const struct panvk_shader_desc_info *cs_desc_info =
+      &cmdbuf->state.compute.shader->desc_info;
+   struct panvk_descriptor_state *desc_state =
+      &cmdbuf->state.compute.desc_state;
+   struct panvk_shader_desc_state *cs_desc_state =
+      &cmdbuf->state.compute.cs.desc;
+
+   struct pan_compute_dim wg_count = {
+      info->direct.wg_count.x,
+      info->direct.wg_count.y,
+      info->direct.wg_count.z,
+   };
+   uint64_t tsd = panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, cs,
+                                                           &wg_count, indirect);
+
+   result = panvk_per_arch(cmd_prepare_push_descs)(
+      cmdbuf, desc_state, cs_desc_info->used_set_mask);
+   if (result != VK_SUCCESS)
+      return;
+
+   struct pan_ptr copy_desc_job = {0};
+
+   if (compute_state_dirty(cmdbuf, CS) ||
+       compute_state_dirty(cmdbuf, DESC_STATE)) {
+      /* Must run before cmd_prepare_shader_res_table(): that function reads
+       * driver_set.{dev_addr,size} to emit res_table[0]. */
+      result = prepare_driver_set(cmdbuf);
+      if (result != VK_SUCCESS)
+         return;
+
+      /* PATCH v9: satu resource table gabungan, ganti
+       * cmd_prepare_shader_desc_tables + cmd_prepare_dyn_ssbos. */
+      result = panvk_per_arch(cmd_prepare_shader_res_table)(
+         cmdbuf, desc_state, cs_desc_info, cs_desc_state, 1);
+      if (result != VK_SUCCESS)
+         return;
+
+      /* PATCH v9: meta_get_copy_desc_job() cuma ada untuk PAN_ARCH < 9
+       * (lihat panvk_meta.h) -- cmd_prepare_shader_res_table sudah
+       * menyiapkan resource table langsung, tidak butuh job GPU
+       * tambahan untuk copy descriptor. */
+   }
+
+   panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
+
+   struct pan_ptr push_uniforms;
+   result = panvk_per_arch(cmd_prepare_compute_push_uniforms)(
+      cmdbuf, cs, &push_uniforms);
+   if (result != VK_SUCCESS)
+      return;
+   cmdbuf->state.compute.push_uniforms = push_uniforms.gpu;
+
+   struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
+   if (!job.gpu)
+      return;
+
+   util_dynarray_append(&batch->jobs, job.cpu);
+
+   /* PATCH v9: satu section PAYLOAD flat, ganti INVOCATION+PARAMETERS+DRAW
+    * terpisah ala Bifrost. */
+   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
+      cfg.workgroup_size_x = cs->cs.local_size.x;
+      cfg.workgroup_size_y = cs->cs.local_size.y;
+      cfg.workgroup_size_z = cs->cs.local_size.z;
+      cfg.workgroup_count_x = wg_count.x;
+      cfg.workgroup_count_y = wg_count.y;
+      cfg.workgroup_count_z = wg_count.z;
+
+      cfg.compute.resources = cs_desc_state->res_table;
+      cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);
+      cfg.compute.thread_storage = tsd;
+      cfg.compute.fau = cmdbuf->state.compute.push_uniforms;
+      /* PATCH v9: the FAU pointer alone is not enough. The Shader Environment
+       * carries a separate count, and with it left at 0 the hardware uploads no
+       * fast-access uniforms, so any constant that lives in FAU reads back as
+       * zero. Same defect that was fixed on the v9 graphics path
+       * (panvk_vX_cmd_draw.c fau_count), and the same thing CSF does for compute
+       * via cs->fau.total_count. Comes from shader metadata; never hardcode. */
+      cfg.compute.fau_count = cs->fau.total_count;
+   }
+
+   unsigned indirect_dep = 0;
+   if (indirect) {
+      /* PATCH v9: sama pola dgn Bifrost -- precomp shader panlib_indirect_dispatch
+       * (indirect_dispatch.cl, cabang PAN_ARCH==9) baca VkDispatchIndirectCommand,
+       * lalu unpack+repack section COMPUTE_JOB.PAYLOAD yg udah di-pack CPU di atas,
+       * timpa cuma workgroup_count_x/y/z + patch job_header.type (NULL kalau 0). */
+      uint64_t num_work_groups_x_sysval_addr = 0x8ull << 60;
+      uint64_t num_work_groups_y_sysval_addr = 0x8ull << 60;
+      uint64_t num_work_groups_z_sysval_addr = 0x8ull << 60;
+
+      if (shader_uses_sysval(cs, compute, num_work_groups.x)) {
+         num_work_groups_x_sysval_addr =
+            cmdbuf->state.compute.push_uniforms +
+            shader_remapped_sysval_offset(
+               cs, sysval_offset(compute, num_work_groups.x));
+      }
+      if (shader_uses_sysval(cs, compute, num_work_groups.y)) {
+         num_work_groups_y_sysval_addr =
+            cmdbuf->state.compute.push_uniforms +
+            shader_remapped_sysval_offset(
+               cs, sysval_offset(compute, num_work_groups.y));
+      }
+      if (shader_uses_sysval(cs, compute, num_work_groups.z)) {
+         num_work_groups_z_sysval_addr =
+            cmdbuf->state.compute.push_uniforms +
+            shader_remapped_sysval_offset(
+               cs, sysval_offset(compute, num_work_groups.z));
+      }
+
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      panlib_indirect_dispatch(
+         &precomp_ctx, panlib_1d(1), PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+         info->indirect.buffer_dev_addr, cs->cs.local_size.x,
+         cs->cs.local_size.y, cs->cs.local_size.z, job.gpu,
+         num_work_groups_x_sysval_addr, num_work_groups_y_sysval_addr,
+         num_work_groups_z_sysval_addr);
+      indirect_dep = batch->vtc_jc.job_index;
+   }
+
+   util_dynarray_append(&batch->jobs, job.cpu);
+
+   pan_jc_add_job(&batch->vtc_jc,
+                  indirect ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
+                  false, false, 0, indirect_dep, &job, false);
+
+   /* PATCH v9: compute shader invocations of a pipeline statistics query
+    * (panlib_stats_add, geometry.cl). */
+   const uint64_t cs_counter = panvk_v9_stats_counter(cmdbuf, 10);
+   if (cs_counter) {
+      struct pan_ptr args = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, sizeof(struct panlib_stats_params), 16);
+      if (args.gpu) {
+         struct panlib_stats_params *a = args.cpu;
+         memset(a, 0, sizeof(*a));
+         a->counter[10] = cs_counter;
+         a->compute = 1;
+         a->cs_local_size =
+            cs->cs.local_size.x * cs->cs.local_size.y * cs->cs.local_size.z;
+         if (indirect)
+            a->cmd = info->indirect.buffer_dev_addr;
+         else
+            a->cs_invocations = (uint64_t)wg_count.x * wg_count.y *
+                                wg_count.z * a->cs_local_size;
+         struct panvk_precomp_ctx precomp_ctx =
+            panvk_per_arch(precomp_cs)(cmdbuf);
+         panlib_stats_add(&precomp_ctx, panlib_1d(1),
+                          (enum panlib_barrier)(PANLIB_BARRIER_JM_BARRIER |
+                                                PANLIB_BARRIER_JM_SUPPRESS_PREFETCH),
+                          args.gpu);
+      }
+   }
+
+   panvk_per_arch(cmd_close_batch)(cmdbuf);
+   clear_dirty_after_dispatch(cmdbuf);
+}
+#else
+static void
+cmd_dispatch_impl(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+{
+   const struct panvk_shader_variant *cs =
+      panvk_shader_only_variant(cmdbuf->state.compute.shader);
+   VkResult result;
 
    /* If there's no compute shader, we can skip the dispatch. */
-#if PAN_ARCH < 9
    if (!panvk_priv_mem_check_alloc(cs->rsd))
-#else
-   if (!panvk_priv_mem_check_alloc(cs->spd))
-#endif
       return;
 
    panvk_per_arch(cmd_close_batch)(cmdbuf);
@@ -203,20 +342,6 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 
    struct pan_ptr copy_desc_job = {0};
 
-#if PAN_ARCH == 9
-   /* v9 uses the resource-table descriptor design: driver_set (dummy
-    * sampler + dynamic buffers) is prepared in one step, then the
-    * resource table itself is built referencing it. There is no separate
-    * copy-desc job on this path. */
-   result = prepare_driver_set(cmdbuf);
-   if (result != VK_SUCCESS)
-      return;
-
-   result = panvk_per_arch(cmd_prepare_shader_res_table)(
-      cmdbuf, desc_state, cs_desc_info, cs_desc_state, 1);
-   if (result != VK_SUCCESS)
-      return;
-#else
    if (compute_state_dirty(cmdbuf, CS) ||
        compute_state_dirty(cmdbuf, DESC_STATE)) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
@@ -238,7 +363,6 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       if (copy_desc_job.cpu)
          util_dynarray_append(&batch->jobs, copy_desc_job.cpu);
    }
-#endif
 
    panvk_per_arch(cmd_prepare_dispatch_sysvals)(cmdbuf, info);
 
@@ -255,40 +379,13 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 
    util_dynarray_append(&batch->jobs, job.cpu);
 
-#if PAN_ARCH != 9
-   /* v9 has no separate INVOCATION section; workgroup dims are written
-    * directly into the PAYLOAD section below instead. */
    if (!indirect) {
       pan_pack_work_groups_compute(
          pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), wg_count.x,
          wg_count.y, wg_count.z, cs->cs.local_size.x,
          cs->cs.local_size.y, cs->cs.local_size.z, false, false);
    }
-#endif
 
-#if PAN_ARCH == 9
-   /* v9: no separate PARAMETERS/DRAW sections; COMPUTE_JOB has a single
-    * PAYLOAD combining workgroup dims and the shader environment. There is
-    * no job_task_split field on this arch. */
-   pan_section_pack(job.cpu, COMPUTE_JOB, PAYLOAD, cfg) {
-      cfg.workgroup_size_x = cs->cs.local_size.x;
-      cfg.workgroup_size_y = cs->cs.local_size.y;
-      cfg.workgroup_size_z = cs->cs.local_size.z;
-      cfg.workgroup_count_x = wg_count.x;
-      cfg.workgroup_count_y = wg_count.y;
-      cfg.workgroup_count_z = wg_count.z;
-      cfg.allow_merging_workgroups =
-         PANVK_PERF(V9_JM_MERGE_WG) && cs->info.cs.allow_merging_workgroups;
-      /* Same as panfrost (Valhall JM). */
-      cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
-      cfg.compute.resources = cs_desc_state->res_table;
-      cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);
-      cfg.compute.thread_storage = tsd;
-      cfg.compute.fau = cmdbuf->state.compute.push_uniforms;
-      cfg.compute.fau_count = cs->fau.total_count;
-   }
-#else
    pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
       cfg.job_task_split = util_logbase2_ceil(cs->cs.local_size.x + 1) +
                            util_logbase2_ceil(cs->cs.local_size.y + 1) +
@@ -306,7 +403,6 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       cfg.textures = cs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
       cfg.samplers = cs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
    }
-#endif
 
    unsigned indirect_dep = 0;
    if (indirect) {
@@ -365,6 +461,16 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    panvk_per_arch(cmd_close_batch)(cmdbuf);
    clear_dirty_after_dispatch(cmdbuf);
 }
+#endif
+
+static void
+cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
+{
+   cmd_dispatch_impl(cmdbuf, info);
+#if PAN_ARCH == 9
+   panvk_per_arch(cmd_cond_render_end)(cmdbuf);
+#endif
+}
 
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
@@ -381,14 +487,7 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .wg_base = {baseGroupX, baseGroupY, baseGroupZ},
       .direct.wg_count = {groupCountX, groupCountY, groupCountZ},
    };
-#if PAN_ARCH <= 9
-   struct panvk_cond_render_mark cond;
-   panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
-#endif
    cmd_dispatch(cmdbuf, &info);
-#if PAN_ARCH <= 9
-   panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
-#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -401,12 +500,5 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    struct panvk_dispatch_info info = {
       .indirect.buffer_dev_addr = buffer_gpu,
    };
-#if PAN_ARCH <= 9
-   struct panvk_cond_render_mark cond;
-   panvk_per_arch(cmd_cond_render_begin)(cmdbuf, &cond);
-#endif
    cmd_dispatch(cmdbuf, &info);
-#if PAN_ARCH <= 9
-   panvk_per_arch(cmd_cond_render_end)(cmdbuf, &cond);
-#endif
 }

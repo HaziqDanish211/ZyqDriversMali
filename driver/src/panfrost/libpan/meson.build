@@ -6,9 +6,10 @@ libpan_shader_files = files(
   'libpan_copy.cl',
   'query_pool.cl',
   'draw_helper.cl',
-  'fan_chunks.cl',
   'indirect_dispatch.cl',
-  'tess_fast.cl',
+  'tessellation.cl',
+  'xfb_helper.cl',  # PATCH v9: JM transform feedback offsets
+  'geometry.cl',  # PATCH v9: JM geometry shader prefix sum
 )
 
 idep_libpan_per_arch = {}
@@ -51,4 +52,3 @@ foreach ver : ['4', '5', '6', '7', '9', '10', '11', '12', '13', '14']
   )
   idep_libpan_per_arch += {ver: idep_libpan_cur_ver}
 endforeach
-

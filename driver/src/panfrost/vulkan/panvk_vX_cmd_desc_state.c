@@ -11,14 +11,14 @@
 
 #include "genxml/gen_macros.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_desc_state.h"
-#include "panvk_device.h"
 #include "panvk_entrypoints.h"
-#include "panvk_perf_knobs.h"
-#include "panvk_v7_knobs.h"
 
 #include "pan_pool.h"
 
@@ -27,21 +27,17 @@
 #include "vk_alloc.h"
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
+#include "pan_v9_trace.h"
+#include "panfrost/lib/pan_env.h"
 
-/* Returns the mask of the sets whose binding (handle or dynamic offsets)
- * changed.
- */
-static uint32_t
+static void
 cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
                          const VkBindDescriptorSetsInfoKHR *info)
 {
-   uint32_t changed = 0;
    unsigned dynoffset_idx = 0;
    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
       unsigned set_idx = i + info->firstSet;
       VK_FROM_HANDLE(panvk_descriptor_set, set, info->pDescriptorSets[i]);
-
-      bool same = desc_state->sets[set_idx] == set;
 
       /* Invalidate the push set. */
       if (desc_state->sets[set_idx] &&
@@ -52,77 +48,15 @@ cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
 
       if (set) {
          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
-            const uint32_t off = info->pDynamicOffsets[dynoffset_idx++];
-            if (desc_state->dyn_buf_offsets[set_idx][b] != off)
-               same = false;
-            desc_state->dyn_buf_offsets[set_idx][b] = off;
+            desc_state->dyn_buf_offsets[set_idx][b] =
+               info->pDynamicOffsets[dynoffset_idx++];
          }
          desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
       }
-
-      if (!same)
-         changed |= BITFIELD_BIT(set_idx);
    }
 
    assert(dynoffset_idx == info->dynamicOffsetCount);
-   return changed;
 }
-
-#if PAN_ARCH < 9
-/* jm-v7 097: DESC_STATE for the graphics sets in @sets only. The mask stays
- * exact while every DESC_STATE dirtying since the last draw came through
- * here; any other one (meta restore, ...) makes DESC_STATE mean every set,
- * and those also dirty VS and FS, which rebuild both sides anyway.
- */
-static void
-v7_gfx_desc_dirty_sets(struct panvk_cmd_buffer *cmdbuf, uint32_t sets)
-{
-   if (!panvk_v7_knob_desc_dirty()) {
-      gfx_state_set_dirty(cmdbuf, DESC_STATE);
-      return;
-   }
-
-   if (!sets)
-      return;
-
-   if (!gfx_state_dirty(cmdbuf, DESC_STATE)) {
-      cmdbuf->state.gfx.v7_dirty_sets = 0;
-      cmdbuf->state.gfx.v7_dirty_sets_valid = true;
-   }
-   cmdbuf->state.gfx.v7_dirty_sets |= sets;
-   gfx_state_set_dirty(cmdbuf, DESC_STATE);
-}
-#endif
-
-#if PAN_ARCH >= 10
-/* A2 (115): the CSF form of jm-v7 097. DESC_STATE for the graphics sets in
- * @sets only: a draw rebuilds the tables of the stages that use one of them
- * (vs_desc_dirty(), fs_desc_dirty()), and an identical rebind dirties
- * nothing. The mask stays exact while every DESC_STATE dirtying since the
- * last draw came through here; any other one (meta restore, secondaries)
- * makes DESC_STATE mean every set, and those also dirty VS and FS, which
- * rebuild both stages anyway. PANVK_CSF_DESC_DIRTY=0 = 114 (any bind or
- * push rebuilds both).
- */
-static void
-csf_gfx_desc_dirty_sets(struct panvk_cmd_buffer *cmdbuf, uint32_t sets)
-{
-   if (!PANVK_PERF(CSF_DESC_DIRTY)) {
-      gfx_state_set_dirty(cmdbuf, DESC_STATE);
-      return;
-   }
-
-   if (!sets)
-      return;
-
-   if (!gfx_state_dirty(cmdbuf, DESC_STATE)) {
-      cmdbuf->state.gfx.csf_dirty_sets = 0;
-      cmdbuf->state.gfx.csf_dirty_sets_valid = true;
-   }
-   cmdbuf->state.gfx.csf_dirty_sets |= sets;
-   gfx_state_set_dirty(cmdbuf, DESC_STATE);
-}
-#endif
 
 static struct panvk_descriptor_set *
 cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
@@ -282,20 +216,6 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
    uint32_t sampler_count =
       desc_info->others.count[PANVK_BIFROST_DESC_TABLE_SAMPLER];
 
-   if (desc_info->direct_mask) {
-      const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-      uint64_t base = panvk_desc_direct_base(dev);
-
-      if (desc_info->direct_mask & PANVK_DIRECT_TEX) {
-         shader_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE] = base;
-         tex_count = 1;
-      }
-      if (desc_info->direct_mask & PANVK_DIRECT_SAMPLER) {
-         shader_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER] = base;
-         sampler_count = 1;
-      }
-   }
-
    if (tex_count && !sampler_count) {
       struct pan_ptr sampler = panvk_cmd_alloc_desc(cmdbuf, SAMPLER);
       if (!sampler.gpu)
@@ -353,6 +273,25 @@ panvk_per_arch(cmd_prepare_shader_res_table)(
    if (!ptr.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
+   /* PHASE4-RESTAB: observation only, gated on PANVK_DEBUG_RESTAB.
+    * Emits nothing and changes no descriptor when the variable is unset, so
+    * the validated baseline is bit-identical without it. */
+   static int restab_dbg = -1;
+   if (restab_dbg < 0)
+      restab_dbg = pan_env_flag("PANVK_DEBUG_RESTAB") ? 1 : 0;
+   if (restab_dbg)
+      PAN_V9_TRACE(
+              "[PANVK_DEBUG_RESTAB] used_set_mask=0x%x first_unused_set=%u "
+              "res_count=%u align=%u repeat=%u ptr.gpu=0x%llx "
+              "res_table=0x%llx entry_bytes=%u table_bytes=%u\n",
+              desc_info->used_set_mask, first_unused_set, res_count,
+              (unsigned)MALI_RESOURCE_TABLE_SIZE_ALIGNMENT, repeat_count,
+              (unsigned long long)ptr.gpu,
+              (unsigned long long)(ptr.gpu | res_count),
+              (unsigned)sizeof(struct mali_resource_packed),
+              (unsigned)(res_count * repeat_count *
+                         sizeof(struct mali_resource_packed)));
+
    struct mali_resource_packed *res_table = ptr.cpu;
 
    for (uint32_t r = 0; r < repeat_count; r++) {
@@ -366,6 +305,13 @@ panvk_per_arch(cmd_prepare_shader_res_table)(
          cfg.size = shader_desc_state->driver_set.size;
          cfg.contains_descriptors = cfg.size > 0;
       }
+      if (restab_dbg)
+         PAN_V9_TRACE(
+                 "[PANVK_DEBUG_RESTAB]   r=%u entry[0] DRIVER_SET "
+                 "addr=0x%llx size=%u contains_desc=%d\n",
+                 r, (unsigned long long)drv_set_addr,
+                 shader_desc_state->driver_set.size,
+                 shader_desc_state->driver_set.size > 0);
 
       for (uint32_t i = 0; i < first_unused_set; i++) {
          const struct panvk_descriptor_set *set = desc_state->sets[i];
@@ -381,6 +327,20 @@ panvk_per_arch(cmd_prepare_shader_res_table)(
                cfg.size = 0;
             }
          }
+         if (restab_dbg) {
+            if (desc_info->used_set_mask & BITFIELD_BIT(i))
+               PAN_V9_TRACE(
+                       "[PANVK_DEBUG_RESTAB]   r=%u entry[%u] SET%u "
+                       "addr=0x%llx size=%u desc_count=%u\n",
+                       r, i + 1, i, (unsigned long long)set->descs.dev,
+                       set->desc_count * PANVK_DESCRIPTOR_SIZE,
+                       set->desc_count);
+            else
+               PAN_V9_TRACE(
+                       "[PANVK_DEBUG_RESTAB]   r=%u entry[%u] SET%u "
+                       "UNUSED (zeroed)\n",
+                       r, i + 1, i);
+         }
       }
       for (uint32_t i = first_unused_set + 1; i < res_count; i++) {
          pan_pack(&res_table[i], RESOURCE, cfg) {
@@ -388,6 +348,10 @@ panvk_per_arch(cmd_prepare_shader_res_table)(
             cfg.contains_descriptors = false;
             cfg.size = 0;
          }
+         if (restab_dbg)
+            PAN_V9_TRACE(
+                    "[PANVK_DEBUG_RESTAB]   r=%u entry[%u] PAD (zeroed)\n",
+                    r, i);
       }
 
       res_table += res_count;
@@ -436,17 +400,10 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 
    /* TODO: Invalidate only if the shader tables are disturbed */
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
-      const uint32_t changed = cmd_desc_state_bind_sets(
-         &cmdbuf->state.gfx.desc_state, pBindDescriptorSetsInfo);
+      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+                               pBindDescriptorSetsInfo);
 
-#if PAN_ARCH < 9
-      v7_gfx_desc_dirty_sets(cmdbuf, changed);
-#elif PAN_ARCH >= 10
-      csf_gfx_desc_dirty_sets(cmdbuf, changed);
-#else
-      (void)changed;
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
-#endif
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
@@ -494,15 +451,7 @@ panvk_per_arch(CmdPushDescriptorSet2KHR)(
       push_desc_set_write(cmdbuf, &cmdbuf->state.gfx.desc_state,
                           pPushDescriptorSetInfo);
 
-#if PAN_ARCH < 9
-      v7_gfx_desc_dirty_sets(cmdbuf,
-                             BITFIELD_BIT(pPushDescriptorSetInfo->set));
-#elif PAN_ARCH >= 10
-      csf_gfx_desc_dirty_sets(cmdbuf,
-                              BITFIELD_BIT(pPushDescriptorSetInfo->set));
-#else
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
-#endif
    }
 
    if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
@@ -543,13 +492,7 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
    push_set->layout = NULL;
 
    if (template->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
-#if PAN_ARCH < 9
-      v7_gfx_desc_dirty_sets(cmdbuf, BITFIELD_BIT(set));
-#elif PAN_ARCH >= 10
-      csf_gfx_desc_dirty_sets(cmdbuf, BITFIELD_BIT(set));
-#else
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
-#endif
    else
       compute_state_set_dirty(cmdbuf, DESC_STATE);
 }

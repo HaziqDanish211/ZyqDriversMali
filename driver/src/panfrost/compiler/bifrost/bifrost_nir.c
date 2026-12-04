@@ -5,11 +5,13 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
 #include "util/perf/cpu_trace.h"
+#include "util/u_dynarray.h"
 
 #include "panfrost/model/pan_model.h"
 #include "valhall/valhall.h"
@@ -18,6 +20,7 @@
 #include "bifrost_nir.h"
 #include "compiler.h"
 #include "../kraid/kraid.h"
+#include "panfrost/lib/pan_env.h"
 
 static bool
 bi_use_kraid(nir_shader *nir, uint64_t gpu_id)
@@ -319,12 +322,45 @@ bi_optimize_loop(nir_shader *nir, uint64_t gpu_id, bool allow_copies)
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 }
 
+static nir_mem_access_size_align
+mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
+                         uint8_t bit_size, uint32_t align_mul,
+                         uint32_t align_offset, bool offset_is_const,
+                         enum gl_access_qualifier access, const void *cb_data);
+
 static void
 bi_optimize_late(nir_shader *nir, uint64_t gpu_id,
-                const struct pan_shader_info *info)
+                const struct pan_shader_info *info,
+                nir_variable_mode robust_modes)
 {
    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
    bi_optimize_loop(nir, gpu_id, false /* allow_copies */);
+
+   /* PAN_LATE_VECTORIZE: the only vectoriser run is in postprocess, before
+    * the offsets are CSE'd, so scalar UBO loads with the same indexed base
+    * (e.g. per-instance matrices, imul(instance_id, 192) + 4*k) stay scalar:
+    * one LD_PKA.i32 plus one IADD_IMM per word. Run it again for UBOs only
+    * (read-only, no aliasing), with the same robustness and size rules, then
+    * re-split anything the hardware can't load. */
+   if (bifrost_late_vectorize()) {
+      bool vec_progress = false;
+      nir_load_store_vectorize_options vec_opts = {
+         .modes = nir_var_mem_ubo,
+         .callback = mem_vectorize_cb,
+         .cb_data = (void *)&gpu_id,
+         .robust_modes = robust_modes,
+      };
+      NIR_PASS(vec_progress, nir, nir_opt_load_store_vectorize, &vec_opts);
+      if (vec_progress) {
+         nir_lower_mem_access_bit_sizes_options size_opts = {
+            .modes = nir_var_mem_ubo,
+            .callback = mem_access_size_align_cb,
+            .cb_data = (void *)&gpu_id,
+         };
+         NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &size_opts);
+         bi_optimize_loop(nir, gpu_id, false /* allow_copies */);
+      }
+   }
 
    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
 
@@ -813,202 +849,11 @@ nir_shader_has_local_variables(const nir_shader *nir)
    return false;
 }
 
-/*
- * LEA_BUF does not bounds check texel buffer accesses on v9/v10. With robust
- * buffer access, run them only when the index is below the element count of
- * the Buffer descriptor. Out-of-bounds loads return zero, with alpha 1 when
- * the format has no alpha (PAN_VA_BUF_CVT_NO_ALPHA, robustBufferAccess2),
- * atomics return zero and stores are dropped. v11+ checks this in hardware.
- */
-static bool
-bi_lower_robust_texel_buf(nir_builder *b, nir_instr *instr, void *data)
-{
-   const nir_variable_mode *modes = data;
-   nir_alu_type dest_type = nir_type_invalid;
-   nir_def *handle, *index, *def = NULL;
-
-   if (instr->type == nir_instr_type_intrinsic) {
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-      switch (intr->intrinsic) {
-      case nir_intrinsic_image_load:
-         dest_type = nir_intrinsic_dest_type(intr);
-         FALLTHROUGH;
-      case nir_intrinsic_image_store:
-      case nir_intrinsic_image_atomic:
-      case nir_intrinsic_image_atomic_swap:
-         break;
-      default:
-         return false;
-      }
-
-      /* Storage texel buffers follow the storage buffer robustness. */
-      if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF ||
-          !(*modes & nir_var_mem_ssbo))
-         return false;
-
-      b->cursor = nir_before_instr(instr);
-      handle = intr->src[0].ssa;
-      index = nir_channel(b, intr->src[1].ssa, 0);
-      if (nir_intrinsic_infos[intr->intrinsic].has_dest)
-         def = &intr->def;
-   } else if (instr->type == nir_instr_type_tex) {
-      nir_tex_instr *tex = nir_instr_as_tex(instr);
-
-      /* Uniform texel buffers follow the uniform buffer robustness. */
-      if (tex->op != nir_texop_txf ||
-          tex->sampler_dim != GLSL_SAMPLER_DIM_BUF ||
-          !(*modes & nir_var_mem_ubo))
-         return false;
-
-      b->cursor = nir_before_instr(instr);
-      int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
-      if (h < 0)
-         h = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
-      handle = h >= 0 ? nir_iadd_imm(b, tex->src[h].src.ssa, tex->texture_index)
-                      : nir_imm_int(b, tex->texture_index);
-      int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-      index = nir_channel(b, tex->src[c].src.ssa, 0);
-      dest_type = tex->dest_type;
-      def = &tex->def;
-   } else {
-      return false;
-   }
-
-   /* Null descriptors have size and stride 0, so every access is out of
-    * bounds and loads return zero.
-    */
-   nir_def *size = pan_nir_load_va_desc(b, 1, 32, handle, 1 * 4);
-   nir_def *stride = pan_nir_load_va_desc(b, 1, 32, handle, 4 * 4);
-   nir_def *size_el = nir_udiv(b, size, nir_umax(b, stride, nir_imm_int(b, 1)));
-   nir_def *in_bounds = nir_ult(b, index, size_el);
-
-   nir_def *oob = NULL;
-   if (def) {
-      oob = nir_imm_zero(b, def->num_components, def->bit_size);
-      if (dest_type != nir_type_invalid && def->num_components == 4) {
-         nir_def *cvt = pan_nir_load_va_desc(b, 1, 32, handle, 7 * 4);
-         nir_def *one =
-            nir_alu_type_get_base_type(dest_type) == nir_type_float
-               ? nir_imm_floatN_t(b, 1.0, def->bit_size)
-               : nir_imm_intN_t(b, 1, def->bit_size);
-         nir_def *alpha =
-            nir_bcsel(b, nir_test_mask(b, cvt, PAN_VA_BUF_CVT_NO_ALPHA), one,
-                      nir_imm_zero(b, 1, def->bit_size));
-         oob = nir_vector_insert_imm(b, oob, alpha, 3);
-      }
-   }
-
-   nir_push_if(b, in_bounds);
-   nir_instr *clone = nir_instr_clone(b->shader, instr);
-   nir_builder_instr_insert(b, clone);
-   nir_pop_if(b, NULL);
-
-   if (def)
-      nir_def_rewrite_uses(def, nir_if_phi(b, nir_instr_def(clone), oob));
-
-   nir_instr_remove(instr);
-   return true;
-}
-
-/*
- * v10 LD_TEX out-of-bounds storage image alpha is wrong both ways: 1 for
- * formats with alpha (rgba8) and 0 without (r32ui); robustImageAccess2 wants
- * 0 and 1, as v11 returns. RGB is already zero, so only fix alpha when
- * the coordinates are outside the Texture descriptor (Width, Height,
- * Array size or Depth, all minus(1); a null descriptor has word 0 == 0).
- * Unsigned compares also catch negative and >16-bit coordinates.
- */
-static bool
-bi_lower_robust_image_alpha_v10(nir_builder *b, nir_intrinsic_instr *intr,
-                                UNUSED void *data)
-{
-   if (intr->intrinsic != nir_intrinsic_image_load ||
-       intr->def.num_components < 4)
-      return false;
-
-   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-   if (dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D &&
-       dim != GLSL_SAMPLER_DIM_3D && dim != GLSL_SAMPLER_DIM_CUBE)
-      return false;
-
-   const enum pipe_format format = nir_intrinsic_format(intr);
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *handle = intr->src[0].ssa;
-   nir_def *coords = intr->src[1].ssa;
-
-   nir_def *w01 = pan_nir_load_va_desc(b, 2, 32, handle, 0);
-   nir_def *w0 = nir_channel(b, w01, 0);
-   nir_def *w1 = nir_channel(b, w01, 1);
-
-   nir_def *oob = nir_ieq_imm(b, w0, 0);
-   oob = nir_ior(b, oob, nir_ult(b, nir_iand_imm(b, w1, 0xffff),
-                                 nir_channel(b, coords, 0)));
-   if (dim != GLSL_SAMPLER_DIM_1D)
-      oob = nir_ior(b, oob, nir_ult(b, nir_ushr_imm(b, w1, 16),
-                                    nir_channel(b, coords, 1)));
-
-   /* Storage cube views are 2D arrays, the face is in coords.z. */
-   if (dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE ||
-       nir_intrinsic_image_array(intr)) {
-      nir_def *n = pan_nir_load_va_desc(b, 1, 32, handle,
-                                        dim == GLSL_SAMPLER_DIM_3D ? 7 * 4
-                                                                   : 6 * 4);
-      unsigned c = dim == GLSL_SAMPLER_DIM_1D ? 1 : 2;
-      oob = nir_ior(b, oob, nir_ult(b, nir_iand_imm(b, n, 0xffff),
-                                    nir_channel(b, coords, c)));
-   }
-
-   /* OOB alpha is 0 with an alpha channel, else 1. Formatless: the view
-    * component order (Format bits 0:7, word 0 bit 10) is RGB1/GRB1/BGR1/
-    * 1RGB/... without alpha, which all have bit 4 set; RGBA/BGRA/... clear.
-    */
-   const unsigned bit_size = intr->def.bit_size;
-   const bool is_float =
-      nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) ==
-      nir_type_float;
-   nir_def *oob_alpha;
-   if (format != PIPE_FORMAT_NONE) {
-      const bool one = !util_format_has_alpha(format);
-      oob_alpha = is_float ? nir_imm_floatN_t(b, one, bit_size)
-                           : nir_imm_intN_t(b, one, bit_size);
-   } else {
-      nir_def *no_alpha = nir_test_mask(b, w0, 1u << 14);
-      oob_alpha = is_float ? nir_b2fN(b, no_alpha, bit_size)
-                           : nir_b2iN(b, no_alpha, bit_size);
-   }
-
-   b->cursor = nir_after_instr(&intr->instr);
-   nir_def *alpha =
-      nir_bcsel(b, oob, oob_alpha, nir_channel(b, &intr->def, 3));
-   nir_def *res = nir_vector_insert_imm(b, &intr->def, alpha, 3);
-   nir_def_rewrite_uses_after(&intr->def, res);
-   return true;
-}
-
 static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
+static bool pan_nir_lower_texel_buf_oob(nir_shader *nir);
 static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
 static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
-
-/* nir_lower_atomics filter: true = native. */
-static bool
-bi_atomic_i64_supported(const nir_instr *instr, const void *data)
-{
-   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-   if (intr->def.bit_size != 64)
-      return true;
-
-   /* Only xchg/cmpxchg (which build their staging vector explicitly) are
-    * trusted at 64 bits; every arithmetic op goes through the CAS loop. */
-   switch (nir_intrinsic_atomic_op(intr)) {
-   case nir_atomic_op_xchg:
-   case nir_atomic_op_cmpxchg:
-      return true;
-   default:
-      return false;
-   }
-}
+static bool bifrost_nir_lower_vs_stores(nir_shader *nir);
 
 void
 bifrost_postprocess_nir(nir_shader *nir,
@@ -1023,32 +868,15 @@ bifrost_postprocess_nir(nir_shader *nir,
    if (gpu_arch >= 9)
       NIR_PASS(_, nir, pan_nir_lower_image_64bit);
 
-   /* Bifrost ATOM_C.i64 stores a value whose high word is the low word
-    * (jm-v7 047, A06 int64_atomics max = 0x13e7_000013e7). Lower 64-bit
-    * arithmetic atomics to a 64-bit ACMPXCHG loop. */
-   if (gpu_arch < 9)
-      NIR_PASS(_, nir, nir_lower_atomics, bi_atomic_i64_supported);
-
-   if ((gpu_arch == 9 || gpu_arch == 10) &&
-       (inputs->robust_modes & (nir_var_mem_ssbo | nir_var_mem_ubo))) {
-      nir_variable_mode robust_modes = inputs->robust_modes;
-      NIR_PASS(_, nir, nir_shader_instructions_pass, bi_lower_robust_texel_buf,
-               nir_metadata_none, &robust_modes);
-   }
-
-   /* v9 (G57) LD_TEX returns the same wrong OOB alpha as v10, and its
-    * Texture descriptor and pixel format layouts are the same. */
-   if ((gpu_arch == 9 || gpu_arch == 10) &&
-       (inputs->robust_modes & nir_var_image))
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
-               bi_lower_robust_image_alpha_v10, nir_metadata_control_flow,
-               NULL);
-
    NIR_PASS(_, nir, nir_lower_image_atomics_to_global, NULL, NULL);
 
    /* on Bifrost, lower MSAA load/stores to 3D load/stores */
    if (gpu_arch < 9)
       NIR_PASS(_, nir, pan_nir_lower_image_ms);
+
+   /* PATCH v9: before the texel buffer accesses become LEA_BUF + LD_CVT. */
+   if (gpu_arch >= 9 && gpu_arch < 11 && inputs->robust_texel_buffers)
+      NIR_PASS(_, nir, pan_nir_lower_texel_buf_oob);
 
    NIR_PASS(_, nir, pan_nir_lower_buf_image_access, gpu_arch);
 
@@ -1092,8 +920,7 @@ bifrost_postprocess_nir(nir_shader *nir,
       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest,
                inputs->fragcolor_nr_cbufs);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
-      if (!inputs->skip_viewport_transform)
-         NIR_PASS(_, nir, nir_lower_viewport_transform);
+      NIR_PASS(_, nir, nir_lower_viewport_transform);
       NIR_PASS(_, nir, nir_lower_point_size, 1.0, 0.0);
 
       /* Copy varying format & Layout */
@@ -1108,6 +935,16 @@ bifrost_postprocess_nir(nir_shader *nir,
 
       if (info->vs.idvs && nir->info.writes_memory)
          NIR_PASS(_, nir, bifrost_nir_lower_vs_atomics);
+
+      /* PATCH v9: IDVS runs the whole shader twice per vertex, once as the
+       * position shader and once as the varying shader. The atomics are made
+       * exclusive to one stage above, but plain stores (and the stores of an
+       * atomic result) still ran in both, the varying copy with an undefined
+       * atomic result. Run them in the position shader only.
+       * PAN_V9_IDVS_STORES_BOTH=1 keeps the old behaviour (control). */
+      if (info->vs.idvs && nir->info.writes_memory && gpu_arch < 13 &&
+          !pan_env_flag("PAN_V9_IDVS_STORES_BOTH"))
+         NIR_PASS(_, nir, bifrost_nir_lower_vs_stores);
 
       /* Needs to run after lower_vs_atomics as it inserts operations between
        * ssbo_atomic and store_output */
@@ -1309,7 +1146,7 @@ lower_buf_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *texel_addr, *icd;
    if (*arch >= 9) {
       texel_addr = nir_lea_buf_pan(b, res_handle, buf_index);
-      icd = pan_nir_load_va_buf_cvt(b, res_handle, *arch);
+      icd = pan_nir_load_va_buf_cvt(b, res_handle);
    } else {
       nir_def *attr = nir_lea_attr_pan(b, res_handle, buf_index,
                                        nir_imm_int(b, 0),
@@ -1358,6 +1195,87 @@ pan_nir_lower_buf_image_access(nir_shader *shader, unsigned arch)
 {
    return nir_shader_intrinsics_pass(shader, lower_buf_image_access,
                                      nir_metadata_control_flow, &arch);
+}
+
+/* PATCH v9: robustBufferAccess2 wants a texel buffer read outside the view
+ * to return 0 for the components of the format and (0, 0, 1) for a missing
+ * G, B, A. LEA_BUF + LD_CVT on v9 bounds-check (stores and atomics are
+ * dropped, the components read are 0) but return alpha 0 for formats
+ * without alpha (R32_UINT, R32G32_SFLOAT) and 1 for formats with alpha
+ * (R8G8B8A8_UNORM). pan_buffer_texture_emit stores the element count in
+ * dword 5 and "format has no alpha" in dword 6; select the spec value when
+ * the index is not below the element count. */
+static nir_def *
+texel_buf_oob_select(nir_builder *b, nir_def *val, nir_def *handle,
+                     nir_def *index, nir_alu_type type)
+{
+   nir_def *count = pan_nir_load_va_desc(b, 1, 32, handle, 5 * 4);
+   nir_def *no_alpha = pan_nir_load_va_desc(b, 1, 32, handle, 6 * 4);
+   nir_def *in_range = nir_ult(b, index, count);
+   unsigned bits = val->bit_size;
+   nir_def *zero = nir_imm_intN_t(b, 0, bits);
+   nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
+                     ? nir_imm_floatN_t(b, 1.0, bits)
+                     : nir_imm_intN_t(b, 1, bits);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+   for (unsigned c = 0; c < val->num_components; c++) {
+      nir_def *oob =
+         c == 3 ? nir_bcsel(b, nir_ine_imm(b, no_alpha, 0), one, zero) : zero;
+      comps[c] = nir_bcsel(b, in_range, nir_channel(b, val, c), oob);
+   }
+
+   return nir_vec(b, comps, val->num_components);
+}
+
+static bool
+lower_texel_buf_oob_instr(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   nir_def *def, *handle, *index;
+   nir_alu_type type;
+
+   b->cursor = nir_before_instr(instr);
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_image_load ||
+          nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+         return false;
+      def = &intr->def;
+      handle = intr->src[0].ssa;
+      index = nir_channel(b, intr->src[1].ssa, 0);
+      type = nir_intrinsic_dest_type(intr);
+   } else if (instr->type == nir_instr_type_tex) {
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (tex->op != nir_texop_txf || tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+         return false;
+      int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+      if (h < 0)
+         h = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+      int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (c < 0)
+         return false;
+      def = &tex->def;
+      /* Same handle as steal_tex_srcs() + combine_index() build. */
+      handle = h >= 0 ? nir_iadd_imm(b, tex->src[h].src.ssa, tex->texture_index)
+                      : nir_imm_int(b, tex->texture_index);
+      index = nir_channel(b, tex->src[c].src.ssa, 0);
+      type = tex->dest_type;
+   } else {
+      return false;
+   }
+
+   b->cursor = nir_after_instr(instr);
+   nir_def *res = texel_buf_oob_select(b, def, handle, index, type);
+   nir_def_rewrite_uses_after(def, res);
+   return true;
+}
+
+static bool
+pan_nir_lower_texel_buf_oob(nir_shader *shader)
+{
+   return nir_shader_instructions_pass(shader, lower_texel_buf_oob_instr,
+                                       nir_metadata_control_flow, NULL);
 }
 
 /* Decide if Index-Driven Vertex Shading should be used for a given shader */
@@ -1448,6 +1366,54 @@ bifrost_nir_lower_vs_atomics_impl(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def_replace(&intr->def, res);
 
    return true;
+}
+
+static bool
+bifrost_is_vs_store(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_cvt_pan:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+bifrost_nir_lower_vs_stores(nir_shader *shader)
+{
+   assert(shader->info.stage == MESA_SHADER_VERTEX);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   struct util_dynarray stores;
+   util_dynarray_init(&stores, NULL);
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             bifrost_is_vs_store(nir_instr_as_intrinsic(instr)))
+            util_dynarray_append(&stores, instr);
+      }
+   }
+
+   util_dynarray_foreach(&stores, nir_instr *, pinstr) {
+      nir_instr *instr = *pinstr;
+      nir_builder b = nir_builder_at(nir_before_instr(instr));
+      nir_def *shader_output = nir_load_shader_output_pan(&b);
+      nir_push_if(&b, nir_i2b(&b, nir_iand_imm(&b, shader_output,
+                                               VA_SHADER_OUTPUT_POSITION_BIT)));
+      nir_builder_instr_insert(&b, nir_instr_clone(shader, instr));
+      nir_pop_if(&b, NULL);
+      nir_instr_remove(instr);
+   }
+
+   bool progress = util_dynarray_num_elements(&stores, nir_instr *) > 0;
+   util_dynarray_fini(&stores);
+   return nir_progress(progress, impl, nir_metadata_none);
 }
 
 static bool
@@ -1622,6 +1588,62 @@ bifrost_dump_shader(nir_shader *nir, struct util_dynarray *binary,
       fclose(dump_stream);
 }
 
+static void
+kraid_compile_variant(nir_shader *nir,
+                      const struct pan_compile_inputs *inputs,
+                      struct util_dynarray *binary,
+                      struct pan_shader_info *info,
+                      enum kraid_idvs_mode idvs)
+{
+   unsigned offset = binary->size;
+   if ((offset == 0) && (idvs == KRAID_IDVS_VARYING))
+      return;
+
+   nir_shader *clone = NULL;
+
+   /* Specialize IDVS variant */
+   if (idvs == KRAID_IDVS_POSITION || idvs == KRAID_IDVS_VARYING) {
+      /* Specializing shaders for IDVS is destructive, so we need to clone.
+       * However, the last (second) IDVS shader does not need to be preserved so
+       * we can skip cloning that one.
+       */
+      if (offset == 0)
+         clone = nir = nir_shader_clone(NULL, nir);
+
+      uint64_t position = VA_SHADER_OUTPUT_POSITION_BIT |
+                          VA_SHADER_OUTPUT_ATTRIB_BIT;
+
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_shader_output_pan,
+               (idvs == KRAID_IDVS_POSITION) ? position : VA_SHADER_OUTPUT_VARY_BIT);
+
+      /* After specializing, clean up the mess */
+      bool progress = true;
+      while (progress) {
+         progress = false;
+
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_dce);
+         NIR_PASS(progress, nir, nir_opt_dead_cf);
+         NIR_PASS(progress, nir, nir_opt_cse);
+      }
+   }
+
+#ifdef WITH_PANFROST_RUST
+      kraid_compile_nir(nir, inputs, binary, info, idvs);
+#else
+      UNREACHABLE("Must have rust enabled");
+#endif
+
+   if (idvs == KRAID_IDVS_VARYING) {
+      info->vs.secondary_enable = (binary->size > offset);
+      info->vs.secondary_offset = offset;
+   } else {
+      assert(offset == 0);
+   }
+
+   ralloc_free(clone);
+}
+
 void
 bifrost_compile_shader_nir(nir_shader *nir,
                            const struct pan_compile_inputs *inputs,
@@ -1639,7 +1661,7 @@ bifrost_compile_shader_nir(nir_shader *nir,
       bifrost_handle_unified_idvs_shader(nir);
    }
 
-   bi_optimize_late(nir, inputs->gpu_id, info);
+   bi_optimize_late(nir, inputs->gpu_id, info, inputs->robust_modes);
 
    /* Lower constants to scalar but then immediately fold so we get minimum-
     * width vectors instead of scalars
@@ -1664,9 +1686,18 @@ bifrost_compile_shader_nir(nir_shader *nir,
          NIR_PASS(_, nir, pan_nir_opt_push_ubo, inputs->fau.pushable_ubos,
                   &info->fau, &info->ubo_mask);
       }
-#ifdef WITH_PANFROST_RUST
-      kraid_compile_nir(nir, inputs, binary, info);
-#endif
+
+      if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs) {
+         /* On 5th Gen, IDVS is only in one binary */
+         if (pan_arch(inputs->gpu_id) >= 12)
+            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_ALL);
+         else {
+            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_POSITION);
+            kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_VARYING);
+         }
+      } else {
+         kraid_compile_variant(nir, inputs, binary, info, KRAID_IDVS_NONE);
+      }
    } else if (nir->info.stage == MESA_SHADER_VERTEX && info->vs.idvs) {
       /* On 5th Gen, IDVS is only in one binary */
       if (pan_arch(inputs->gpu_id) >= 12)

@@ -13,8 +13,7 @@ lower_vs_input_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
-   bool poly = *(bool *)data;
-   nir_def *vtx_id = poly ? nir_load_vertex_id(b) : nir_load_raw_vertex_id(b);
+   nir_def *vtx_id = nir_load_raw_vertex_id(b);
    nir_def *ins_id = nir_load_instance_id(b);
    nir_def *offset = intr->src[0].ssa;
 
@@ -52,17 +51,7 @@ lower_vs_input_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 bool
 pan_nir_lower_vs_inputs(nir_shader *shader, uint64_t gpu_id)
 {
-   bool poly = false;
    return nir_shader_intrinsics_pass(shader, lower_vs_input_intr,
-                                     nir_metadata_control_flow,
-                                     &poly);
-}
-
-bool
-pan_nir_lower_vs_inputs_poly(nir_shader *shader, uint64_t gpu_id)
-{
-   bool poly = true;
-   return nir_shader_intrinsics_pass(shader, lower_vs_input_intr,
-                                     nir_metadata_control_flow,
-                                     &poly);
+                                    nir_metadata_control_flow,
+                                    (void *)&gpu_id);
 }

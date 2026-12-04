@@ -17,15 +17,10 @@
 
 #include "panvk_blend.h"
 #include "panvk_cmd_buffer.h"
-#include "panvk_perf_knobs.h"
 #include "panvk_device.h"
 #include "panvk_meta.h"
 #include "panvk_shader.h"
-
-#if PAN_ARCH == 9
-#include "util/u_debug.h"
-DEBUG_GET_ONCE_OPTION(v9_rt128, "PANVK_V9_RT128", NULL)
-#endif
+#include "pan_v9_trace.h"
 
 struct panvk_blend_shader_key {
    enum panvk_meta_object_key_type type;
@@ -191,18 +186,6 @@ emit_blend_desc(const struct pan_blend_state *state, uint8_t rt_idx,
          }
 #endif
 
-#if PAN_ARCH == 9
-         /* Bisect knob for the v9 bc_decode blit into RGBA32F
-          * (worklogs/v9-jm/PROGRESS.md): 128-bit RTs only. */
-         if (util_format_get_blocksizebits(rt->format) == 128) {
-            const char *dbg = debug_get_option_v9_rt128();
-            if (dbg && strstr(dbg, "noround"))
-               cfg.round_to_fb_precision = false;
-            if (dbg && strstr(dbg, "raw"))
-               cfg.internal.fixed_function.conversion.raw = true;
-         }
-#endif
-
          cfg.internal.fixed_function.rt = rt_idx;
 
 #if PAN_ARCH < 9
@@ -223,27 +206,6 @@ emit_blend_desc(const struct pan_blend_state *state, uint8_t rt_idx,
          }
 #endif
       }
-   }
-}
-
-/* Whether a logic op combines with the destination. CLEAR, COPY,
- * COPY_INVERTED and SET give the same result whatever lies underneath, so
- * forward pixel kill may drop earlier fragments (PANVK_LOGICOP_FPK=0: every
- * logic op counts as a destination read, as 0138). */
-static bool
-logicop_reads_dest(enum pipe_logicop func)
-{
-   if (!PANVK_PERF(LOGICOP_FPK))
-      return true;
-
-   switch (func) {
-   case PIPE_LOGICOP_CLEAR:
-   case PIPE_LOGICOP_COPY:
-   case PIPE_LOGICOP_COPY_INVERTED:
-   case PIPE_LOGICOP_SET:
-      return false;
-   default:
-      return true;
    }
 }
 
@@ -315,7 +277,7 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
    const struct vk_color_blend_state *cb = &dyns->cb;
    const struct vk_color_attachment_location_state *cal = &dyns->cal;
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
+      panvk_shader_only_variant(get_fs(cmdbuf));
    const struct pan_shader_info *fs_info = &fs->info;
    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
    const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
@@ -359,14 +321,23 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
       rt_loc[i] = loc;
       loc_rt[loc] = i;
 
-      if (!(cb->color_write_enables & BITFIELD_BIT(i)))
-         continue;
+      PAN_V9_TRACE( "[PANVK_DEBUG_BLEND] rt=%u color_write_enables=0x%x fmt=%u write_mask=0x%x\n",
+              i, cb->color_write_enables, color_attachment_formats[i], cb->attachments[i].write_mask);
 
-      if (color_attachment_formats[i] == VK_FORMAT_UNDEFINED)
+      if (!(cb->color_write_enables & BITFIELD_BIT(i))) {
+         PAN_V9_TRACE( "[PANVK_DEBUG_BLEND] rt=%u SKIP: color_write_enables\n", i);
          continue;
+      }
 
-      if (!cb->attachments[i].write_mask)
+      if (color_attachment_formats[i] == VK_FORMAT_UNDEFINED) {
+         PAN_V9_TRACE( "[PANVK_DEBUG_BLEND] rt=%u SKIP: format undefined\n", i);
          continue;
+      }
+
+      if (!cb->attachments[i].write_mask) {
+         PAN_V9_TRACE( "[PANVK_DEBUG_BLEND] rt=%u SKIP: write_mask zero\n", i);
+         continue;
+      }
 
       rt->format = vk_format_to_pipe_format(color_attachment_formats[i]);
 
@@ -399,12 +370,7 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
        */
       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
 
-      /* A logic op reads the destination (gallium's load_dest): forward
-       * pixel kill must not drop the fragments it combines with. A partial
-       * write mask is caught by pan_blend_reads_dest(). */
-      blend_info->any_dest_read |=
-         (bs.logicop_enable && logicop_reads_dest(bs.logicop_func)) ||
-         pan_blend_reads_dest(rt->equation);
+      blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
 
       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;
