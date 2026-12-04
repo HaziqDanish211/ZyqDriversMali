@@ -3,7 +3,7 @@
 #
 # usage: ./build.sh [path-to-android-ndk-r27d]
 # The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT.
-# BUILD_DIR overrides the build and source cache (default: build-panvk-g57-test9).
+# BUILD_DIR overrides the build and source cache (default: build-zyq-g57-alpha-0.1.0).
 # MESA_DIR can point at a clean checkout of the pinned upstream Mesa commit.
 set -eu
 
@@ -13,8 +13,10 @@ ROOT=$(pwd)
 MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
 MESA_COMMIT=feeadb5f55f4ba14a5c5ddc84ba20177e419cffb
 PATCH_STACK_SOURCE_COMMIT=7f28e47db6e50215fbe2935cecaf048f23d6dbfb
+PATCH_STACK_ID=zyq-g57-alpha-0.1.0
 ANDROID_API_LEVEL=29
 NDK_REVISION=27.3.13750724
+BUILD_JOBS="${BUILD_JOBS:-1}"
 PATCH_DIR="$ROOT/patches/fourfectvk-test9"
 PATCH_SERIES="$PATCH_DIR/series"
 MESON_PACKAGE_CACHE_DIR="${MESON_PACKAGE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/meson-packagecache}"
@@ -24,6 +26,17 @@ export MESON_PACKAGE_CACHE_DIR
 NDK="${1:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
 if [ -z "$NDK" ] || [ ! -f "$NDK/source.properties" ]; then
    echo "error: pass the Android NDK r27d path or set ANDROID_NDK_HOME" >&2
+   exit 1
+fi
+
+case "$BUILD_JOBS" in
+   ""|*[!0-9]*)
+      echo "error: BUILD_JOBS must be a positive integer" >&2
+      exit 1
+      ;;
+esac
+if [ "$BUILD_JOBS" -lt 1 ]; then
+   echo "error: BUILD_JOBS must be a positive integer" >&2
    exit 1
 fi
 
@@ -45,7 +58,7 @@ for tool in git meson ninja python3 pkg-config glslangValidator; do
    fi
 done
 
-BUILD="${BUILD_DIR:-build-panvk-g57-test9}"
+BUILD="${BUILD_DIR:-build-zyq-g57-alpha-0.1.0}"
 case "$BUILD" in
    /*) ;;
    *) BUILD="$ROOT/$BUILD" ;;
@@ -144,7 +157,7 @@ source_tree_hash()
 BASE_TREE=$(git -C "$MESA" rev-parse 'HEAD^{tree}')
 MESA_TREE=$(source_tree_hash)
 GIT_DIR=$(git -C "$MESA" rev-parse --absolute-git-dir)
-SOURCE_STATE="$GIT_DIR/zyq-panvk-test9-source-state"
+SOURCE_STATE="$GIT_DIR/zyq-g57-alpha-0.1.0-source-state"
 EXPECTED_STATE=$(printf '%s\n%s\n%s' "$MESA_COMMIT" "$PATCH_STACK_SHA256" "$MESA_TREE")
 
 if [ "$MESA_TREE" = "$BASE_TREE" ]; then
@@ -159,6 +172,7 @@ if [ "$MESA_TREE" = "$BASE_TREE" ]; then
       PATCH_FILE="$PATCH_DIR/$PATCH_REL"
       git -C "$MESA" apply --whitespace=fix --check "$PATCH_FILE"
       git -C "$MESA" apply --whitespace=fix "$PATCH_FILE"
+      echo "Applied patch: $PATCH_REL"
    done < "$PATCH_SERIES"
    python3 "$ROOT/android/apply-android-logging.py" "$MESA"
    MESA_TREE=$(source_tree_hash)
@@ -166,12 +180,40 @@ if [ "$MESA_TREE" = "$BASE_TREE" ]; then
    printf '%s\n%s\n%s\n' "$MESA_COMMIT" "$PATCH_STACK_SHA256" "$MESA_TREE" > "$STATE_TMP"
    mv "$STATE_TMP" "$SOURCE_STATE"
 elif [ -f "$SOURCE_STATE" ] && [ "$(cat "$SOURCE_STATE")" = "$EXPECTED_STATE" ]; then
-   echo "Verified existing Mesa source and Test9 patch stack."
+   echo "Verified existing Mesa source and ZyqDriversMali G57 Alpha core patch stack."
 else
    echo "error: Mesa checkout is neither the clean pinned base nor the verified patched source" >&2
    echo "error: use a fresh MESA_DIR or investigate unexpected source changes" >&2
    exit 1
 fi
+
+BUILD_MANIFEST="$BUILD/source-manifest.txt"
+{
+   printf 'project=ZyqDriversMali\n'
+   printf 'profile=g57-v9-jm\n'
+   printf 'mesa_repository=%s\n' "$MESA_REPO"
+   printf 'mesa_commit=%s\n' "$MESA_COMMIT"
+   printf 'mesa_source_tree=%s\n' "$MESA_TREE"
+   printf 'patch_stack_id=%s\n' "$PATCH_STACK_ID"
+   printf 'patch_stack_source_commit=%s\n' "$PATCH_STACK_SOURCE_COMMIT"
+   printf 'patch_stack_sha256=sha256:%s\n' "$PATCH_STACK_SHA256"
+   printf 'android_ndk_revision=%s\n' "$NDK_REVISION"
+   printf 'android_api_level=%s\n' "$ANDROID_API_LEVEL"
+   printf 'build_jobs=%s\n' "$BUILD_JOBS"
+   printf 'host_build_optimization=0\n'
+   printf 'target_abi=arm64-v8a\n'
+   printf 'meson_version=%s\n' "$(meson --version)"
+   printf 'ninja_version=%s\n' "$(ninja --version)"
+   printf 'clang_version=%s\n' "$("$NDK_BIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang" --version | sed -n '1p')"
+   printf 'glslang_version=%s\n' "$(glslangValidator --version | sed -n '1p')"
+   printf 'core_patch_manifest:\n'
+   while IFS= read -r PATCH_REL || [ -n "$PATCH_REL" ]; do
+      case "$PATCH_REL" in ""|\#*) continue ;; esac
+      printf '  %s  %s\n' "$(sha256sum "$PATCH_DIR/$PATCH_REL" | cut -d ' ' -f 1)" "$PATCH_REL"
+   done < "$PATCH_SERIES"
+   printf 'meson_options=vulkan-drivers:panfrost;panfrost-kmds:kbase;android-api:%s;android-platform\n' "$ANDROID_API_LEVEL"
+} > "$BUILD_MANIFEST.tmp.$$"
+mv "$BUILD_MANIFEST.tmp.$$" "$BUILD_MANIFEST"
 
 PATH="$NDK_BIN:$PATH"
 export PATH
@@ -180,7 +222,7 @@ export MESA_GIT_SHA1_OVERRIDE="$MESA_COMMIT"
 HOSTB="$BUILD/build-host"
 if [ ! -f "$HOSTB/build.ninja" ]; then
    meson setup "$HOSTB" "$MESA" \
-      -Dbuildtype=debugoptimized \
+      -Dbuildtype=custom -Doptimization=0 -Ddebug=false \
       -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
       -Dvulkan-drivers=panfrost -Dpanfrost-kmds=kbase \
       -Dgallium-drivers= -Dplatforms= -Dllvm=enabled \
@@ -188,8 +230,10 @@ if [ ! -f "$HOSTB/build.ninja" ]; then
       -Dtools= -Dvideo-codecs= \
       -Dallow-fallback-for=libdrm --force-fallback-for=libdrm,expat,zlib \
       -Dlibdrm:default_library=static
+else
+   meson configure "$HOSTB" -Dbuildtype=custom -Doptimization=0 -Ddebug=false
 fi
-ninja -C "$HOSTB" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
+ninja -j "$BUILD_JOBS" -C "$HOSTB" src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
    src/panfrost/clc/panfrost_compile
 mkdir -p "$HOSTB/bin"
 cp "$HOSTB/src/compiler/clc/mesa_clc" "$HOSTB/src/compiler/spirv/vtn_bindgen2" \
@@ -239,20 +283,21 @@ else
    configure_android "$ANDROIDB" "$MESA"
 fi
 
-ninja -C "$ANDROIDB" src/panfrost/vulkan/libvulkan_panfrost.so
+ninja -j "$BUILD_JOBS" -C "$ANDROIDB" src/panfrost/vulkan/libvulkan_panfrost.so
 
 STRIPPED_SO="$BUILD/libvulkan_panfrost.so"
 "$NDK_BIN/llvm-strip" -o "$STRIPPED_SO" \
    "$ANDROIDB/src/panfrost/vulkan/libvulkan_panfrost.so"
 MESA_SOURCE_DIR="$MESA" \
 MESA_SOURCE_COMMIT="$MESA_COMMIT" \
-PATCH_STACK_ID="noysz-fourfectvk-test9" \
+MESA_SOURCE_TREE="$MESA_TREE" \
+PATCH_STACK_ID="$PATCH_STACK_ID" \
 PATCH_STACK_SOURCE_COMMIT="$PATCH_STACK_SOURCE_COMMIT" \
 PATCH_STACK_SHA256="sha256:$PATCH_STACK_SHA256" \
 KBASE_PROFILE=g57-v9-jm \
 ANDROID_NDK_REVISION="$NDK_REVISION" \
 ANDROID_API_LEVEL="$ANDROID_API_LEVEL" \
-PACKAGE_ID=mali-panvk-g57-jm \
+PACKAGE_ID=zyqdriversmali-g57-0.1.0 \
 python3 "$ROOT/android/package.py" "$STRIPPED_SO" "$ROOT/dist"
 
 echo "Build and package complete."

@@ -1,15 +1,19 @@
 # Third-party notices
 
-The build fetches official
+The provisional build fetches official
 [Mesa](https://gitlab.freedesktop.org/mesa/mesa) commit
 `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb` (`26.3.0-devel`) and applies the
-ordered patch series in `patches/fourfectvk-test9/series`. The patch files are
+8-entry core series in `patches/fourfectvk-test9/series`. The 14 experimental
+patches and dependent ZyqDiagnostics patch are listed separately in
+`patches/fourfectvk-test9/series-candidates` and excluded from the default
+build. Patch purpose, ordering, application evidence, and SHA-256 digests are
+recorded in `patches/fourfectvk-test9/manifest.txt`. The upstream patch files are
 from [Noysz/panvk-g99-jm](https://github.com/Noysz/panvk-g99-jm), public Test9
 source commit `7f28e47db6e50215fbe2935cecaf048f23d6dbfb`. The upstream project
 reports Test9 CTS and device results; those results do not validate this
 repository's migrated source, NDK build or package.
 
-The ordered series also includes a ZyqDriversMali-local NIR lowering change
+The provisional core series also includes a ZyqDriversMali-local NIR lowering change
 for Panfrost CLC helper shaders. It is not part of the Noysz source commit.
 
 The G57 JM core-requirement fix in

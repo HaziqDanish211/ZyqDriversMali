@@ -114,13 +114,14 @@ def main():
 
     source_root = os.environ.get('MESA_SOURCE_DIR')
     source_commit = os.environ.get('MESA_SOURCE_COMMIT')
+    source_tree = os.environ.get('MESA_SOURCE_TREE')
     patch_stack_id = os.environ.get('PATCH_STACK_ID')
     patch_stack_source_commit = os.environ.get('PATCH_STACK_SOURCE_COMMIT')
     port_patch_sha256 = os.environ.get('PATCH_STACK_SHA256')
     profile = os.environ.get('KBASE_PROFILE')
     ndk_revision = os.environ.get('ANDROID_NDK_REVISION')
     api_level = os.environ.get('ANDROID_API_LEVEL')
-    if not all((source_root, source_commit, patch_stack_id,
+    if not all((source_root, source_commit, source_tree, patch_stack_id,
                 patch_stack_source_commit, port_patch_sha256, profile,
                 ndk_revision, api_level)):
         sys.exit('error: missing pinned source/toolchain metadata in environment')
@@ -128,6 +129,8 @@ def main():
         sys.exit('error: MESA_SOURCE_DIR is not a Mesa source checkout')
     if not re.fullmatch(r'[0-9a-f]{40}', source_commit):
         sys.exit('error: Mesa source commit must be a full lowercase Git SHA')
+    if not re.fullmatch(r'[0-9a-f]{40}', source_tree):
+        sys.exit('error: Mesa source tree must be a full lowercase Git tree SHA')
     if not re.fullmatch(r'[0-9a-f]{40}', patch_stack_source_commit):
         sys.exit('error: patch stack source commit must be a full lowercase Git SHA')
     if not re.fullmatch(r'sha256:[0-9a-f]{64}', port_patch_sha256):
@@ -147,12 +150,12 @@ def main():
     documents = license_documents(source_root)
     meta = {
         'schemaVersion': 1,
-        'name': 'Ziquや PanVK Mali-G57 JM (Mesa %s%s)' %
+        'name': 'ZyqDriversMali G57 0.1.0 (Mesa %s%s)' %
                 (mesa_version, suffix),
         'description': 'Experimental PanVK port for Mali-G57 Valhall v9 job-manager devices on '
                        'Android kbase, based on Mesa %s and patch stack %s.' %
                        (mesa_version, patch_stack_id),
-        'author': 'Ziquや',
+        'author': 'ZyqDriversMali',
         'packageVersion': count,
         'vendor': 'Mesa',
         'driverVersion': vulkan,
@@ -161,6 +164,7 @@ def main():
         'targetGpu': 'Mali-G57',
         'backend': 'Valhall v9 job manager',
         'sourceCommit': source_commit,
+        'sourceTree': source_tree,
         'patchStackSourceCommit': patch_stack_source_commit,
         'portPatch': patch_stack_id,
         'portPatchSha256': port_patch_sha256,
@@ -174,7 +178,7 @@ def main():
         sys.exit('error: meta.json exceeds the 60 KiB Android driver package limit')
 
     os.makedirs(out_dir, exist_ok=True)
-    package_id = os.environ.get('PACKAGE_ID', 'mali-panvk')
+    package_id = os.environ.get('PACKAGE_ID', 'zyqdriversmali-g57-0.1.0')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', package_id):
         sys.exit('error: PACKAGE_ID must contain only letters, digits, dot, underscore, or hyphen')
     zip_path = os.path.join(out_dir, '%s-%s%s.adpkg.zip' % (package_id, mesa_version, suffix))

@@ -5,5 +5,8 @@
 *.pyo
 *.out
 /build
+/build-panvk-g57-test9/
+/build-zyq-g57-alpha-0.1.0/
+/build-zyq-g57-alpha-0.1.0-*/
 .venv/
 *.mda.tar

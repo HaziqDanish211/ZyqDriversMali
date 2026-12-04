@@ -1,0 +1,83 @@
+ZyqDriversMali G57 0.1.0 patch manifest
+=============================================
+
+Target: Mali-G57, Valhall v9, Android kbase Job Manager, arm64, API 29
+Mesa repository: https://gitlab.freedesktop.org/mesa/mesa.git
+Mesa commit: feeadb5f55f4ba14a5c5ddc84ba20177e419cffb
+Patch-source repository: https://github.com/Noysz/panvk-g99-jm
+Patch-source commit: 7f28e47db6e50215fbe2935cecaf048f23d6dbfb
+Core stack digest: sha256:ec08734107cb4df4ebfda3b85d1db2a98c23cd9edf9a09fada6355d63924cafe
+Candidate stack digest: sha256:9dbfb59ba09198c0a5e4e33cdc4ee55dfc4d3bf6c97772adf5d4986eb970f172
+
+Status definitions
+------------------
+core-provisional: sequential apply verified on the pinned Mesa checkout;
+                  clean Android arm64 build passed; semantic review and
+                  physical-device validation are pending.
+candidate:        excluded from build.sh; application order verified only in
+                  the aggregate candidate stack, not individually accepted.
+
+Core series: series (8 patches; provisional, not a stable baseline)
+--------------------------------------------------------------------
+01 4a83248ada0c4f39f3f4f5174bee011bc1fab5ab34338a1f4563250c405ec23c patches-upstream/0001-base-upstream-rebase-52a7497a.patch — G57 v9 JM PanVK port
+02 7f4013d2994653715e46f8670365244d817d650ce50afb99c322030bf9d085dc patches-upstream/0002-fourfectvk-0060-0077-frame-prof.patch — FourFectVK frame profiling and JM feature port
+03 1f0a0c0c92f4e90cbb70120cd9cb791ac23f847ba0a491d6e3f45ab78198a858 patches-upstream/0003-fourfectvk-perf-knobs-2026-10-10.patch — Panfrost performance/debug controls
+04 aa360d0cace26be4d0a81e46105707c7c65ad461dbd5a3f13df577829b7eff29 patches-upstream/0004-fourfectvk-ubo-push-clip-cull-drirc-exec-va.patch — UBO push, clip/cull, DRIRC and execution fixes
+05 249f9d08bd992541956cfd147aa040f989d61a76cb7596bf2f73b0bb910ef2e4 patches-upstream/0005-fourfectvk-v9-timestamp-queries.patch — v9 timestamp queries
+06 16538aaf34fc6a225b1e32de4f8f67f6df847cc7675bbb41bb520cd61fcfc750 patches-local/0001-pan-clc-lower-dynamic-function-arrays.patch — lower small dynamic CLC function-temporary arrays
+07 a06445c524f202f35815343d24ec5cdad56d42c30eab654378874e589b6c90c8 patches-local/0002-bifrost-honor-limited-clper-for-read-invocation.patch — use limited-CLPER fallback for Bifrost read_invocation
+08 f41136b4d560f4b3d330fcef77ae538cbefbd269ec4b1c835393c0bce27834d6 patches-local/0003-panvk-guard-unbuilt-panthor-fallbacks.patch — guard Panthor paths in kbase-only build
+
+Candidate series: series-candidates (15 patches; not built by default)
+-----------------------------------------------------------------------
+01 38018ae74c52c89ec7c5fd6c9693322a4eb5501d6ba67821571c316dccf1a437 patches-candidates/2026-10-19/0000-local-checkpoint.patch — clip/cull and forward-pixel-kill adjustment
+02 253dddd91cd15f335bf7771ffaaff1e601ac06aeb520cbcb92da30768cbb47b6 patches-candidates/2026-10-19/0001-shader-cache-key-controls.patch — shader cache keys for compiler options
+03 5368e352c6c8a5a2e2932032347c0e3551ad8a380f5ea5ef5bbebc677c082992 patches-candidates/2026-10-19/152-ra-interference-over-live-nodes-and-one-pass-solve.patch — Bifrost LCRA register allocation performance
+04 d7768024deab17e567616c5ce7adb037500efbf388945d4916a9aec2435f8b20 patches-candidates/2026-10-19/162-repair-ssa-flat-definition-map.patch — Bifrost SSA repair map performance
+05 06163811f5dacdaba5524cc6fe4d7efb95565fc1fc3578f3b14e62d0fe5dc92b patches-candidates/2026-10-19/163-nir-skip-opt-loop-passes-that-cannot-progress.patch — skip NIR optimization loops that cannot progress
+06 25e40b5ea9f512f76b72190bee578d1cee302094b908b586b1e1e1176792c886 patches-candidates/2026-10-19/170-keep-the-shader-disk-cache-on-by-default-on-android.patch — enable Android shader disk cache by default
+07 0f1ab40c880545ed3cb0f1c876bb5a224901d27c81d92644ce80913c2fcba5a7 patches-candidates/2026-10-19/171-look-each-android-property-option-up-once.patch — cache Android property lookups
+08 36679176d49cd5c6f826ae030d9379291d8bc66b269adbc815e0b9396e69028a patches-candidates/2026-10-19-deferred-query/0001-defer-occlusion-availability.patch — defer occlusion-query availability
+09 22005b010364d605a50744deedd61e569bdc605b151598e4d715a6166d743e98 patches-candidates/2026-10-23-memory/0001-jm-import-coherency-incremental-tiler.patch — kbase dma-buf coherency and tiler heap changes
+10 ef79d1d209c994d4b6238cff0cc44f63085d73404eee098f9e47dd678a10295b patches-local/0004-zyqdiagnostics-panvk-memory-tracker.patch — memory tracker; depends on candidate 09's initial_commit field
+11 079fa562ac8784711d1d008c5cbb240b7e228230d7761ed2800ea82f007f4b07 patches-candidates/2026-10-26-api/0001-jm-sync-overlap-timestamp-prerequisites.patch — JM synchronization and timestamp prerequisites
+12 a029d05a3ae8d4ad6c442bfbc1d1a5a976a44e0635a58fb3235184e08477f650 patches-candidates/2026-10-26-api/0002-v9-timestamp-lifetime.patch — v9 timestamp lifetime and ordering
+13 48d5fc6bbeb803ccad75f745eb3b7399c5af5bf48dac65b8d4e97e2b4297e0c1 patches-candidates/2026-10-26-api/0003-v9-vertex-robustness-gpl-null.patch — v9 vertex-input robustness and GPL handling
+14 c2545e4f71c83a4a803a5d35dc0e090330faf49b7eb979e592dd60f3b0107254 patches-candidates/2026-10-26-api/0004-jm-conditional-rendering.patch — JM conditional rendering
+15 72cb093a663b3faa23d88407ae4909293c993b81cfe39cc8ac9f55544a7c22da patches-candidates/2026-10-26-api/0005-v9-opt-in-depth-bounds.patch — opt-in v9 depth bounds
+
+Application audit
+-----------------
+- All 8 core patches applied in order to a clean detached checkout of the exact
+  Mesa commit above.
+- All 15 candidate-series entries applied in order after the core series; the
+  local diagnostics patch was placed after the memory candidate it depends on.
+- The previous combined 23-entry order failed at local diagnostics patch 09:
+  it referenced initial_commit before the later memory candidate introduced it.
+- The reordered aggregate source tree, including Android logging support, had
+  Git tree ID ed64193199378ece26b3bd94cd44baa18d69f22b.
+- This tree ID records source applicability only; it is distinct from the
+  core-only build tree ID below.
+- The checked-in pre-rebrand package is not evidence that the current patch
+  order built successfully.
+
+Build identity
+--------------
+The clean core build completed successfully using four workers.
+
+- Build cache: `driver/build-zyq-g57-alpha-0.1.0-rebuild/`
+- Output package: `driver/dist/zyqdriversmali-g57-0.1.0-26.3.0-devel.adpkg.zip`
+- Package SHA-256: `190cb3a7e245a37fc9767d90166d342a1abae2613fc718357fea4f1475a73833`
+- Mesa commit: `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
+- Patched source tree: `33a42a6dd8e3421826ff053f5b33ca4dde68f6bb`
+- Build-input digest, including patch source revision and Android logging files:
+  `sha256:53f269379fd75e86d9567328715c91cacfe8613cd562a5243e62e37be8a9ce03`
+- NDK r27d (`27.3.13750724`), API 29, arm64-v8a, Meson 1.7.0,
+  Ninja 1.11.1, Android Clang 18.0.4, glslang 15.1.0.
+- Package metadata `sourceTree` matches the source manifest; the package
+  contains the stripped ELF64 AArch64 ICD library.
+- No Mali-G57 device was connected. Loader, Vulkan device creation, rendering,
+  conformance, and stability remain untested.
+
+Each build's `source-manifest.txt` records the applied Mesa tree, ordered core
+patch digests, NDK/API, build options, and compiler/tool versions.

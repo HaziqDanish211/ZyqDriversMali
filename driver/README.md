@@ -1,9 +1,9 @@
-# PanVK Android build for Mali-G57
+# ZyqDriversMali PanVK Android build for Mali-G57
 
-This is an experimental Android kbase build targeting Mali-G57 (Valhall v9,
-job manager). The source has been migrated to upstream Mesa with the published
-FourFectVK Test9 patch stack. The migrated source now builds and packages; it
-has not yet been run on physical hardware.
+This is a provisional experimental Android kbase build targeting Mali-G57
+(Valhall v9, job manager). It uses pinned upstream Mesa and a provisional core
+patch series. The clean Android arm64 build and G57 0.1.0 package completed;
+physical-device validation is pending.
 
 The selected Mesa base is `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
 (`26.3.0-devel`). The patch stack is pinned to Noysz
@@ -12,6 +12,17 @@ The selected Mesa base is `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
 [`patches/fourfectvk-test9/series`](patches/fourfectvk-test9/series).
 Test9 is the upstream snapshot's name; it was not a previous build in this
 repository.
+
+`build.sh` applies only the 8 entries in `series`. The 14 experimental
+`patches-candidates/` patches and the dependent ZyqDiagnostics patch are
+separately ordered in `series-candidates` and excluded from the default build.
+The old 23-entry order was not valid from a clean checkout: the ZyqDiagnostics
+patch depended on `initial_commit` added later by the memory candidate. The
+new candidate order fixes source applicability. The candidate stack has not
+been compiled or device-tested. The 8-patch provisional core compiled and
+packaged successfully; physical-device validation remains pending. See
+[`manifest.txt`](patches/fourfectvk-test9/manifest.txt) for patch hashes,
+intent, dependencies, and application evidence.
 
 ## Building
 
@@ -26,12 +37,15 @@ The build requires Linux or WSL, network access, and:
 | `glslangValidator` | 12.2 or newer |
 | LLVM, clang, libclc, SPIR-V LLVM translator | Matching major versions; LLVM 18.1.3 was used for the previous source, not validated against this migration |
 
-On Ubuntu, the corresponding package names include:
+On Ubuntu, install the host dependencies and a recent Meson. Ubuntu 24.04's
+repository Meson may be older than the required 1.4.0, so install Meson with
+pipx:
 
 ```sh
-sudo apt install meson ninja-build glslang-tools pkg-config python3-mako \
+sudo apt install pipx ninja-build glslang-tools pkg-config python3-mako \
     python3-packaging python3-yaml llvm-18-dev libclang-18-dev clang-18 \
     libclc-18-dev libllvmspirvlib-18-dev
+pipx install 'meson>=1.4'
 ```
 
 Then run:
@@ -41,16 +55,17 @@ Then run:
 ```
 
 The NDK path may instead be set in `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`.
-The script fetches the pinned official Mesa commit, applies the ordered local
-patch series and Android logging support, then builds
+The script fetches the pinned official Mesa commit, applies the provisional
+core patch series and Android logging support, then builds
 `libvulkan_panfrost.so`. Host and Android build files and the source checkout
-are cached in `build-panvk-g57-test9/` by default; `BUILD_DIR` changes that
+are cached in `build-zyq-g57-alpha-0.1.0/` by default; `BUILD_DIR` changes that
 location. `MESA_DIR` may point to a clean checkout of the exact pinned Mesa
 commit or one previously prepared and verified by this script. It rejects
 other origins, revisions, and unrecognized local source changes.
-The checked-in Mesa tree mirrors the same pinned source and patch stack; the
-build script uses a separate Git checkout to verify its upstream origin and
-revision before building. Meson dependency archives are cached under
+The build script verifies the upstream origin and revision before building.
+It writes `source-manifest.txt` with the patched Git tree ID, patch digests,
+NDK/API, build profile, and compiler/tool versions. The package metadata also
+records the patched Git tree ID. Meson dependency archives are cached under
 `$XDG_CACHE_HOME/meson-packagecache` (or `$HOME/.cache/meson-packagecache`).
 The local patch lowers small indirect function-temporary array accesses before
 generic explicit-I/O lowering; this avoids malformed 32-bit generic addresses
@@ -59,42 +74,51 @@ in the Panfrost helper tessellation shader. It also routes Bifrost
 architecture helper kernels can be generated, and guards optional Panthor
 fallbacks when this kbase-only build omits the Panthor backend.
 
-The shared library is written to
-`build-panvk-g57-test9/build-android/src/panfrost/vulkan/libvulkan_panfrost.so`.
-The `.adpkg.zip` is written to `dist/`. Use it only with a custom driver
-loader; it is not a system-driver replacement. Android emulators may not
-provide Mali-G57 hardware or the kbase interface. Driver loading, game launch,
-rendering and stability remain untested for this repository's migrated build.
+The shared library is written under
+`$BUILD_DIR/build-android/src/panfrost/vulkan/libvulkan_panfrost.so`.
+The branded `zyqdriversmali-g57-0.1.0-*.adpkg.zip` package is written
+to `dist/`. The verified build used four workers and produced
+`dist/zyqdriversmali-g57-0.1.0-26.3.0-devel.adpkg.zip`. Use it only with
+a custom driver loader; it is not a system-driver replacement. Android
+emulators may not provide Mali-G57 hardware or the kbase interface. Driver
+loading, game launch, rendering and stability remain untested.
 
 ## Build and ELF audit
 
-The Mesa 26.3.0-devel build completed for Android API 29 / arm64, and
-`dist/mali-panvk-g57-jm-26.3.0-devel.adpkg.zip` was generated. The stripped
-library is ELF64 AArch64 with SONAME `libvulkan_panfrost.so` and exports
+The newly generated G57 0.1.0 package contains a stripped ELF64 little-endian
+AArch64 library with SONAME `libvulkan_panfrost.so`. It exports
 `vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr` and
-`vk_icdNegotiateLoaderICDInterfaceVersion`. Its `DT_NEEDED` entries are
+`vk_icdNegotiateLoaderICDInterfaceVersion`. Its metadata records Mesa commit
+`feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`, patched source tree
+`33a42a6dd8e3421826ff053f5b33ca4dde68f6bb`, and build-input digest
+`sha256:53f269379fd75e86d9567328715c91cacfe8613cd562a5243e62e37be8a9ce03`.
+The build manifest also records NDK r27d, API 29, arm64-v8a, and compiler and
+tool versions. The library's `DT_NEEDED` entries are
 `libhardware.so`, `libnativewindow.so`, `libm.so`, `libdl.so` and `libc.so`;
-no Qualcomm or Adreno-specific dynamic dependency was found. The dynamic
-symbol table contains 882 defined symbols, including bundled C++ runtime and
-utility symbols, so symbol isolation should be checked in the runtime loader.
+no Qualcomm or Adreno-specific dynamic dependency was found.
 
 The ELF has RUNPATH `$ORIGIN/../../android_stub`, but the package does not
 include that directory. The system libraries may satisfy its Android
-dependencies, but resolution inside Eden's linker namespace has not been
+dependencies, but resolution inside a custom loader namespace has not been
 verified. A device-side loader test is still required.
+
+Compilation and ELF structure are verified; loader behavior, rendering and
+stability on hardware are not.
 
 The source patch stack's upstream project reports its own Test9 validation.
 That is reference evidence only; it is not evidence that this NDK cross-build
 or a package produced here is equivalent.
 
-## ZyqDiagnostics GPU memory tracker
+## ZyqDiagnostics memory-tracker candidate
 
-The diagnostics tree is rooted at
+The extended memory-tracker patch is excluded from the provisional core build.
+The following describes the candidate implementation, not a feature claim for
+the current package. It intends to use
 `/storage/emulated/0/ZyqDriversLog/`, with `crashes/`, `memory/`, `display/`,
 and `system/` categories. Crash and display report generation is not
 implemented yet.
 
-On Android, the PanVK memory tracker starts automatically. Set
+In the candidate patch, the PanVK memory tracker starts automatically. Set
 `PANVK_MEM_PROF=0` to disable it; a value containing `/` selects a custom
 output file. On non-Android builds, set `PANVK_MEM_PROF=1` to enable it.
 

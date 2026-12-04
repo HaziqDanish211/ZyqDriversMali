@@ -1,0 +1,18 @@
+# Candidate patches are excluded from build.sh's provisional core stack.
+# The memory patch supplies fields required by the local diagnostics patch;
+# keep the latter after that prerequisite when testing the candidate stack.
+patches-candidates/2026-10-19/0000-local-checkpoint.patch
+patches-candidates/2026-10-19/0001-shader-cache-key-controls.patch
+patches-candidates/2026-10-19/152-ra-interference-over-live-nodes-and-one-pass-solve.patch
+patches-candidates/2026-10-19/162-repair-ssa-flat-definition-map.patch
+patches-candidates/2026-10-19/163-nir-skip-opt-loop-passes-that-cannot-progress.patch
+patches-candidates/2026-10-19/170-keep-the-shader-disk-cache-on-by-default-on-android.patch
+patches-candidates/2026-10-19/171-look-each-android-property-option-up-once.patch
+patches-candidates/2026-10-19-deferred-query/0001-defer-occlusion-availability.patch
+patches-candidates/2026-10-23-memory/0001-jm-import-coherency-incremental-tiler.patch
+patches-local/0004-zyqdiagnostics-panvk-memory-tracker.patch
+patches-candidates/2026-10-26-api/0001-jm-sync-overlap-timestamp-prerequisites.patch
+patches-candidates/2026-10-26-api/0002-v9-timestamp-lifetime.patch
+patches-candidates/2026-10-26-api/0003-v9-vertex-robustness-gpl-null.patch
+patches-candidates/2026-10-26-api/0004-jm-conditional-rendering.patch
+patches-candidates/2026-10-26-api/0005-v9-opt-in-depth-bounds.patch
