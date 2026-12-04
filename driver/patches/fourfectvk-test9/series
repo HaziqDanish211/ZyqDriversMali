@@ -6,6 +6,7 @@ patches-upstream/0005-fourfectvk-v9-timestamp-queries.patch
 patches-local/0001-pan-clc-lower-dynamic-function-arrays.patch
 patches-local/0002-bifrost-honor-limited-clper-for-read-invocation.patch
 patches-local/0003-panvk-guard-unbuilt-panthor-fallbacks.patch
+patches-local/0004-zyqdiagnostics-panvk-memory-tracker.patch
 patches-candidates/2026-10-19/0000-local-checkpoint.patch
 patches-candidates/2026-10-19/0001-shader-cache-key-controls.patch
 patches-candidates/2026-10-19/152-ra-interference-over-live-nodes-and-one-pass-solve.patch

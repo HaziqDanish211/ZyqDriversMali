@@ -10,16 +10,19 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "util/simple_mtx.h"
+
 struct panvk_device;
 
-/* PANVK_MEM_PROF=1 (stderr) or =<file>: every 2 s, memory held by the driver
- * (kbase BOs, VkDeviceMemory, cached command pool BOs, growable heaps) and
- * the process/system memory state. */
+/* PANVK_MEM_PROF=1 enables the tracker; on Android it writes to ZyqDriversLog.
+ * A path value selects a custom file. Samples are taken on active submits. */
 struct panvk_mem_prof {
    bool enabled;
    FILE *out;
+   simple_mtx_t lock;
    uint64_t start_ns, last_ns;
-   uint64_t last_allocs, last_frees;
+   uint64_t base_allocs, base_frees, base_alloc_bytes, base_freed_bytes;
+   uint64_t base_failed_allocs;
 };
 
 void panvk_mem_prof_init(struct panvk_device *dev);

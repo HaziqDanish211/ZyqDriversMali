@@ -207,40 +207,14 @@ u_android_app_package_name(char *buf, size_t size)
           u_android_package_from_path(cache_dir, buf, size);
 }
 
-/* Create the shared Download/logdriverszyq directory, or leave errno set. */
 static inline bool
-u_android_app_log_dir(char *buf, size_t size)
+u_android_ensure_dir(const char *path)
 {
-   const char *external_storage = getenv("EXTERNAL_STORAGE");
-   if (!external_storage || !external_storage[0])
-      external_storage = "/sdcard";
-
-   char download_dir[512];
-   int n = snprintf(download_dir, sizeof(download_dir), "%s/Download",
-                    external_storage);
-   if (n < 0 || (size_t)n >= sizeof(download_dir)) {
-      errno = ENAMETOOLONG;
-      return false;
-   }
-   if (mkdir(download_dir, 0775) < 0 && errno != EEXIST)
+   if (mkdir(path, 0775) < 0 && errno != EEXIST)
       return false;
 
    struct stat st;
-   if (stat(download_dir, &st) < 0)
-      return false;
-   if (!S_ISDIR(st.st_mode)) {
-      errno = ENOTDIR;
-      return false;
-   }
-
-   n = snprintf(buf, size, "%s/logdriverszyq", download_dir);
-   if (n < 0 || (size_t)n >= size) {
-      errno = ENAMETOOLONG;
-      return false;
-   }
-   if (mkdir(buf, 0775) < 0 && errno != EEXIST)
-      return false;
-   if (stat(buf, &st) < 0)
+   if (stat(path, &st) < 0)
       return false;
    if (!S_ISDIR(st.st_mode)) {
       errno = ENOTDIR;
@@ -248,6 +222,54 @@ u_android_app_log_dir(char *buf, size_t size)
    }
 
    return true;
+}
+
+/* Create a named ZyqDiagnostics category under Download. */
+static inline bool
+u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
+{
+   if (strcmp(category, "crash") && strcmp(category, "reports") &&
+       strcmp(category, "memory") && strcmp(category, "system")) {
+      errno = EINVAL;
+      return false;
+   }
+
+   const char *external_storage = getenv("EXTERNAL_STORAGE");
+   if (!external_storage || !external_storage[0])
+      external_storage = "/sdcard";
+
+   char download_dir[1024], root[1100];
+   int n = snprintf(download_dir, sizeof(download_dir), "%s/Download",
+                    external_storage);
+   if (n < 0 || (size_t)n >= sizeof(download_dir)) {
+      errno = ENAMETOOLONG;
+      return false;
+   }
+   if (!u_android_ensure_dir(download_dir))
+      return false;
+
+   n = snprintf(root, sizeof(root), "%s/ZyqDriversLog", download_dir);
+   if (n < 0 || (size_t)n >= sizeof(root)) {
+      errno = ENAMETOOLONG;
+      return false;
+   }
+   if (!u_android_ensure_dir(root))
+      return false;
+
+   n = snprintf(buf, size, "%s/%s", root, category);
+   if (n < 0 || (size_t)n >= size) {
+      errno = ENAMETOOLONG;
+      return false;
+   }
+
+   return u_android_ensure_dir(buf);
+}
+
+/* Mesa's general Android log belongs in the system diagnostics category. */
+static inline bool
+u_android_app_log_dir(char *buf, size_t size)
+{
+   return u_android_app_diagnostics_dir("system", buf, size);
 }
 
 #endif

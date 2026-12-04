@@ -74,13 +74,17 @@ int kbase_kmod_csf_wait_cqs64(struct pan_kmod_dev *dev, uint64_t addr,
  * state is latched while completion waits consume the notification stream. */
 bool kbase_kmod_csf_has_error(const struct pan_kmod_dev *dev);
 
-/* Process-wide counters of the BOs this backend allocated (PANVK_MEM_PROF). */
+/* Process-wide counters of PanVK BOs allocated by this kbase backend. */
 struct kbase_kmod_mem_stats {
    uint64_t live_bos;
    uint64_t live_bytes;    /* GPU VA size of live BOs */
    uint64_t commit_bytes;  /* pages committed at allocation */
    uint64_t growable_bos;  /* grow-on-fault regions (committed on demand) */
    uint64_t allocs, frees; /* totals since start */
+   uint64_t alloc_bytes, freed_bytes;
+   uint64_t peak_live_bytes;
+   uint64_t failed_allocs, last_failed_bytes, unknown_commit_bos;
+   int32_t last_alloc_errno;
    uint64_t growable_commit_bytes; /* committed now, all growable BOs */
    uint64_t lazy_bos, lazy_va_bytes, lazy_commit_bytes; /* LAZY_COMMIT */
 };

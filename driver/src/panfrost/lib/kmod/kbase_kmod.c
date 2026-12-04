@@ -128,8 +128,9 @@ struct kbase_kmod_bo {
 
    uint64_t initial_commit;
 
-   /* Counted in kbase_mem_stats (native allocations only). */
+   /* Counted in kbase_mem_stats. */
    bool stats_counted;
+   bool backing_unknown;
    /* Grow-on-fault region: committed size is queried by PANVK_MEM_PROF. */
    bool growable;
    /* LAZY_COMMIT buffer that got fully backed for CPU access. */
@@ -1507,6 +1508,9 @@ kbase_dmabuf_mapping_flags(struct pan_kmod_dev *dev, int fd,
    return flags;
 }
 
+static void kbase_mem_stats_add(uint64_t size, uint64_t commit, bool growable,
+                                bool backing_known, int sign);
+
 static struct pan_kmod_bo *
 kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
                          struct pan_kmod_vm *exclusive_vm, int fd,
@@ -1593,6 +1597,11 @@ kbase_kmod_import_dmabuf(struct pan_kmod_dev *dev,
 
    pan_kmod_bo_init(&kbase_bo->base, dev, exclusive_vm, bo_size, flags,
                     handle);
+   kbase_bo->stats_counted = true;
+   kbase_bo->initial_commit = 0;
+   kbase_bo->growable = false;
+   kbase_bo->backing_unknown = true;
+   kbase_mem_stats_add(bo_size, 0, false, false, 1);
    return &kbase_bo->base;
 
 err_unmap_gpu:
@@ -1610,6 +1619,9 @@ err_free_bo:
 
 static struct {
    uint64_t live_bos, live_bytes, commit_bytes, growable_bos, allocs, frees;
+   uint64_t alloc_bytes, freed_bytes, peak_live_bytes;
+   uint64_t failed_allocs, last_failed_bytes, unknown_commit_bos;
+   int32_t last_alloc_errno;
 } kbase_mem_stats;
 
 static simple_mtx_t kbase_grow_lock = SIMPLE_MTX_INITIALIZER;
@@ -1823,6 +1835,15 @@ kbase_kmod_mem_stats(struct kbase_kmod_mem_stats *out)
    out->growable_bos = p_atomic_read(&kbase_mem_stats.growable_bos);
    out->allocs = p_atomic_read(&kbase_mem_stats.allocs);
    out->frees = p_atomic_read(&kbase_mem_stats.frees);
+   out->alloc_bytes = p_atomic_read(&kbase_mem_stats.alloc_bytes);
+   out->freed_bytes = p_atomic_read(&kbase_mem_stats.freed_bytes);
+   out->peak_live_bytes = p_atomic_read(&kbase_mem_stats.peak_live_bytes);
+   out->failed_allocs = p_atomic_read(&kbase_mem_stats.failed_allocs);
+   out->last_failed_bytes =
+      p_atomic_read(&kbase_mem_stats.last_failed_bytes);
+   out->last_alloc_errno = p_atomic_read(&kbase_mem_stats.last_alloc_errno);
+   out->unknown_commit_bos =
+      p_atomic_read(&kbase_mem_stats.unknown_commit_bos);
 
    out->growable_commit_bytes = 0;
    out->lazy_bos = 0;
@@ -1868,23 +1889,48 @@ kbase_kmod_bo_commit_bytes(struct pan_kmod_bo *bo)
 }
 
 static void
-kbase_mem_stats_add(uint64_t size, uint64_t commit, bool growable, int sign)
+kbase_mem_stats_add(uint64_t size, uint64_t commit, bool growable,
+                    bool backing_known, int sign)
 {
    if (sign > 0) {
       p_atomic_inc(&kbase_mem_stats.live_bos);
       p_atomic_add(&kbase_mem_stats.live_bytes, size);
       p_atomic_add(&kbase_mem_stats.commit_bytes, commit);
+      p_atomic_add(&kbase_mem_stats.alloc_bytes, size);
+      if (!backing_known)
+         p_atomic_inc(&kbase_mem_stats.unknown_commit_bos);
       if (growable)
          p_atomic_inc(&kbase_mem_stats.growable_bos);
       p_atomic_inc(&kbase_mem_stats.allocs);
+
+      uint64_t live = p_atomic_read(&kbase_mem_stats.live_bytes);
+      uint64_t peak = p_atomic_read(&kbase_mem_stats.peak_live_bytes);
+      while (peak < live) {
+         uint64_t previous =
+            p_atomic_cmpxchg(&kbase_mem_stats.peak_live_bytes, peak, live);
+         if (previous == peak)
+            break;
+         peak = previous;
+      }
    } else {
       p_atomic_dec(&kbase_mem_stats.live_bos);
       p_atomic_add(&kbase_mem_stats.live_bytes, -size);
       p_atomic_add(&kbase_mem_stats.commit_bytes, -commit);
+      p_atomic_add(&kbase_mem_stats.freed_bytes, size);
+      if (!backing_known)
+         p_atomic_dec(&kbase_mem_stats.unknown_commit_bos);
       if (growable)
          p_atomic_dec(&kbase_mem_stats.growable_bos);
       p_atomic_inc(&kbase_mem_stats.frees);
    }
+}
+
+static void
+kbase_mem_stats_failed(uint64_t size, int error)
+{
+   p_atomic_inc(&kbase_mem_stats.failed_allocs);
+   p_atomic_set(&kbase_mem_stats.last_failed_bytes, size);
+   p_atomic_set(&kbase_mem_stats.last_alloc_errno, error ? error : ENOMEM);
 }
 
 static struct pan_kmod_bo *
@@ -1933,6 +1979,10 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
                        PAN_KMOD_BO_FLAG_CSF_EVENT)))
    {
       struct pan_kmod_bo *dbo = kbase_kmod_bo_alloc_dmabuf(dev, size, kmod_flags);
+      if (!dbo) {
+         int error = errno ? errno : ENOMEM;
+         kbase_mem_stats_failed(size, error);
+      }
       kbase_diag_track(dbo);
       return dbo;
    }
@@ -1943,7 +1993,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    struct kbase_kmod_bo *kbase_bo =
       pan_kmod_dev_alloc(dev, sizeof(*kbase_bo));
    if (!kbase_bo) {
+      errno = ENOMEM;
       mesa_loge("kbase: failed to allocate kbase_kmod_bo");
+      kbase_mem_stats_failed(size, ENOMEM);
       return NULL;
    }
    kbase_bo->dmabuf_fd = -1;
@@ -1953,6 +2005,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    uint64_t extension = 0;
    uint64_t alloc_flags = to_kbase_mem_flags(kmod_flags);
    uint64_t alloc_gpu_va;
+   int failure_errno = ENOMEM;
 
    if (kmod_flags & (PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT |
                      PAN_KMOD_BO_FLAG_LAZY_COMMIT)) {
@@ -1967,7 +2020,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
       if (kbase_dev->is_csf || pan_arch(dev->props.gpu_id) != 9 ||
           !(kmod_flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) ||
           size < PAN_KMOD_TILER_HEAP_CHUNK_SIZE) {
-         errno = EINVAL;
+         failure_errno = EINVAL;
          goto err_free_bo;
       }
       extension = PAN_KMOD_TILER_HEAP_CHUNK_SIZE / page_size;
@@ -1990,8 +2043,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
       };
 
       if (ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC_EX, &req)) {
+         failure_errno = errno ? errno : EIO;
          mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC_EX failed: %s",
-                   strerror(errno));
+                   strerror(failure_errno));
          goto err_free_bo;
       }
 
@@ -2026,8 +2080,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
          ret = ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req);
       }
       if (ret) {
+         failure_errno = errno ? errno : EIO;
          mesa_loge("kbase: KBASE_IOCTL_MEM_ALLOC failed: %s (%llu pages, "
-                   "flags 0x%llx%s)", strerror(errno),
+                   "flags 0x%llx%s)", strerror(failure_errno),
                    (unsigned long long)va_pages,
                    (unsigned long long)alloc_flags,
                    (alloc_flags & BASE_MEM_PROT_GPU_EX) ? ", executable" : "");
@@ -2053,9 +2108,10 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    void *cpu_ptr = mmap(NULL, va_pages * page_size, PROT_READ | PROT_WRITE,
                         MAP_SHARED, dev->fd, alloc_gpu_va);
    if (cpu_ptr == MAP_FAILED) {
+      failure_errno = errno ? errno : EIO;
       mesa_loge("kbase: mmap of BO (cookie/VA 0x%" PRIx64 ", size %" PRIu64
                 ") failed: %s", alloc_gpu_va,
-                va_pages * page_size, strerror(errno));
+                va_pages * page_size, strerror(failure_errno));
 
       /* MEM_FREE works on both real VAs and pending cookies. */
       struct kbase_ioctl_mem_free free_req = { .gpu_addr = alloc_gpu_va };
@@ -2075,8 +2131,9 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    kbase_bo->stats_counted = true;
    kbase_bo->initial_commit = commit_pages * page_size;
    kbase_bo->growable = extension != 0;
+   kbase_bo->backing_unknown = false;
    kbase_mem_stats_add(va_pages * page_size, kbase_bo->initial_commit,
-                       kbase_bo->growable, 1);
+                       kbase_bo->growable, true, 1);
    if (kbase_bo->growable) {
       simple_mtx_lock(&kbase_grow_lock);
       list_addtail(&kbase_bo->grow_link, &kbase_grow_list);
@@ -2086,6 +2143,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev,
    return &kbase_bo->base;
 
 err_free_bo:
+   kbase_mem_stats_failed(size, failure_errno);
    pan_kmod_dev_free(dev, kbase_bo);
    return NULL;
 }
@@ -2106,7 +2164,7 @@ kbase_kmod_bo_free(struct pan_kmod_bo *bo)
 
    if (kbase_bo->stats_counted)
       kbase_mem_stats_add(bo->size, kbase_bo->initial_commit,
-                          kbase_bo->growable, -1);
+                          kbase_bo->growable, !kbase_bo->backing_unknown, -1);
 
    if (kbase_bo->diag_tracked) {
       simple_mtx_lock(&kbase_diag_lock);

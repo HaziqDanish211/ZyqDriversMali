@@ -87,12 +87,30 @@ The source patch stack's upstream project reports its own Test9 validation.
 That is reference evidence only; it is not evidence that this NDK cross-build
 or a package produced here is equivalent.
 
-## Android logs
+## ZyqDiagnostics GPU memory tracker
+
+The PanVK memory tracker is opt-in. Set `PANVK_MEM_PROF=1` in the driver
+process environment to write
+`Download/ZyqDriversLog/memory/panvk_memtrack_<package>_<time>_<pid>.txt`.
+A value containing `/` selects a custom output file instead.
+
+Samples are taken at most once every two seconds while PanVK queue submissions
+are active, plus a final sample on orderly device teardown. The report
+distinguishes process-wide kbase GPU virtual-address allocations from known
+initial backing, lists dma-buf imports whose backing amount is not measured,
+and includes cumulative allocation/free counts, failed allocations, and
+process-lifetime peak GPU VA. `VkDeviceMemory` is listed separately; Android
+process RAM is not presented as GPU memory.
+
+This is not a background timer or a crash handler. Idle periods may not be
+sampled, and `SIGKILL`, force-stop, or reboot cannot be relied on to flush a
+report. Ring-buffer history, crash reports, and next-launch session recovery
+are not implemented. Android may also deny direct writes to shared `Download`
+storage; failures are reported through Mesa logging and the tracker falls back
+to stderr.
 
 Mesa diagnostics are written to
-`Download/logdriverszyq/mesa_log_<app>_<time>.txt` and Android logcat. If
-Android cannot create the file, logcat remains available. The GPU memory
-reporter (`panvk_memtrack_<app>_<time>.txt`) is not part of this build.
+`Download/ZyqDriversLog/system/mesa_log_<app>_<time>.txt` and Android logcat.
 
 ## Licensing
 

@@ -5,11 +5,15 @@
 
 #include "panvk_mem_prof.h"
 
+#include <errno.h>
 #include <inttypes.h>
-#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
+#include "git_sha1.h"
+#include "util/detect_os.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 
@@ -18,11 +22,52 @@
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
 
+#if DETECT_OS_ANDROID
+#include "util/u_android_app_dir.h"
+#endif
+
 #ifdef HAVE_PAN_KMOD_KBASE
 #include "kmod/kbase_kmod.h"
 #endif
 
 #define MB(x) ((double)(x) / (1024.0 * 1024.0))
+#define PANVK_MEM_PROF_INTERVAL_NS 2000000000ull
+
+#if DETECT_OS_ANDROID
+static FILE *
+panvk_mem_prof_open_android_file(const char *app)
+{
+   char dir[1024], path[1536], timestamp[32];
+   if (!u_android_app_diagnostics_dir("memory", dir, sizeof(dir))) {
+      mesa_logw("PanVK memory tracker cannot create its output directory: %s",
+                strerror(errno));
+      return NULL;
+   }
+
+   time_t now = time(NULL);
+   struct tm local_time;
+   if (!localtime_r(&now, &local_time) ||
+       !strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S",
+                 &local_time)) {
+      mesa_logw("PanVK memory tracker cannot format a session timestamp");
+      return NULL;
+   }
+
+   int n = snprintf(path, sizeof(path),
+                    "%s/panvk_memtrack_%s_%s_%d.txt", dir, app, timestamp,
+                    (int)getpid());
+   if (n < 0 || (size_t)n >= sizeof(path)) {
+      mesa_logw("PanVK memory tracker output path is too long");
+      return NULL;
+   }
+
+   FILE *out = fopen(path, "a");
+   if (!out)
+      mesa_logw("PanVK memory tracker cannot open %s: %s", path,
+                strerror(errno));
+   return out;
+}
+#endif
 
 void
 panvk_mem_prof_init(struct panvk_device *dev)
@@ -36,16 +81,63 @@ panvk_mem_prof_init(struct panvk_device *dev)
 
    p->enabled = true;
    p->out = stderr;
-   if (strchr(v, '/')) {
-      FILE *f = fopen(v, "a");
-      if (f) {
-         setvbuf(f, NULL, _IOLBF, 0);
-         p->out = f;
-      }
+   simple_mtx_init(&p->lock, mtx_plain);
+
+   char app[256] = "N/A";
+#if DETECT_OS_ANDROID
+   if (!u_android_app_package_name(app, sizeof(app))) {
+      mesa_logw("PanVK memory tracker cannot determine the app package name");
+      snprintf(app, sizeof(app), "N/A");
    }
+#endif
+   if (strchr(v, '/')) {
+      FILE *out = fopen(v, "a");
+      if (out) {
+         p->out = out;
+      } else {
+         mesa_logw("PanVK memory tracker cannot open %s: %s", v,
+                   strerror(errno));
+      }
+   } else {
+#if DETECT_OS_ANDROID
+      FILE *out = panvk_mem_prof_open_android_file(app);
+      if (out)
+         p->out = out;
+#endif
+   }
+
+   setvbuf(p->out, NULL, _IOLBF, 0);
    p->start_ns = os_time_get_nano();
    p->last_ns = 0;
-   fprintf(p->out, "panvk-mem: profiling on (pid %d)\n", (int)getpid());
+
+#ifdef HAVE_PAN_KMOD_KBASE
+   struct kbase_kmod_mem_stats stats;
+   kbase_kmod_mem_stats(&stats);
+   p->base_allocs = stats.allocs;
+   p->base_frees = stats.frees;
+   p->base_alloc_bytes = stats.alloc_bytes;
+   p->base_freed_bytes = stats.freed_bytes;
+   p->base_failed_allocs = stats.failed_allocs;
+#endif
+
+   struct panvk_physical_device *pdev =
+      to_panvk_physical_device(dev->vk.physical);
+   time_t wall_time = time(NULL);
+   struct tm local_time;
+   char session_started[64] = "N/A";
+   if (localtime_r(&wall_time, &local_time))
+      strftime(session_started, sizeof(session_started), "%Y-%m-%d %H:%M:%S %z",
+               &local_time);
+   fprintf(p->out, "ZyqDriversMali - GPU Memory Tracker\n");
+   fprintf(p->out, "GPU: %s\n", pdev->name);
+   fprintf(p->out, "Driver: PanVK Mesa %s%s\n", PACKAGE_VERSION,
+           MESA_GIT_SHA1);
+   fprintf(p->out, "Application: %s\n", app);
+   fprintf(p->out, "Session started: %s\n", session_started);
+   fprintf(p->out,
+           "Metric scope: this process's kbase allocations; GPU VA and "
+           "backing are reported separately.\n");
+   fflush(p->out);
 }
 
 void
@@ -58,45 +150,15 @@ panvk_mem_prof_finish(struct panvk_device *dev)
 
    p->last_ns = 0;
    panvk_mem_prof_tick(dev);
-   if (p->out && p->out != stderr)
+
+   simple_mtx_lock(&p->lock);
+   fprintf(p->out, "Session status: COMPLETE\n");
+   fflush(p->out);
+   if (p->out != stderr)
       fclose(p->out);
    p->enabled = false;
-}
-
-/* "Key:   1234 kB" from a /proc file, in bytes; 0 if missing. */
-static uint64_t
-proc_kb(const char *buf, const char *key)
-{
-   const char *s = buf ? strstr(buf, key) : NULL;
-
-   if (!s)
-      return 0;
-
-   return strtoull(s + strlen(key), NULL, 10) * 1024;
-}
-
-static char *
-read_small_file(const char *path, char *buf, size_t size)
-{
-   FILE *f = fopen(path, "r");
-
-   if (!f)
-      return NULL;
-
-   size_t n = fread(buf, 1, size - 1, f);
-   fclose(f);
-   buf[n] = 0;
-   return buf;
-}
-
-static uint64_t
-commit_of(struct panvk_priv_bo *bo)
-{
-#ifdef HAVE_PAN_KMOD_KBASE
-   if (bo && bo->bo)
-      return kbase_kmod_bo_commit_bytes(bo->bo);
-#endif
-   return 0;
+   simple_mtx_unlock(&p->lock);
+   simple_mtx_destroy(&p->lock);
 }
 
 void
@@ -107,56 +169,90 @@ panvk_mem_prof_tick(struct panvk_device *dev)
    if (!p->enabled)
       return;
 
-   uint64_t now = os_time_get_nano();
-   if (p->last_ns && now - p->last_ns < 2000000000ull)
+   simple_mtx_lock(&p->lock);
+   if (!p->enabled) {
+      simple_mtx_unlock(&p->lock);
       return;
+   }
+
+   uint64_t now = os_time_get_nano();
+   if (p->last_ns && now - p->last_ns < PANVK_MEM_PROF_INTERVAL_NS) {
+      simple_mtx_unlock(&p->lock);
+      return;
+   }
    p->last_ns = now;
 
    struct panvk_physical_device *pdev =
       to_panvk_physical_device(dev->vk.physical);
-   uint64_t devmem = p_atomic_read(&pdev->memory.heap_used);
-   uint64_t cached = p_atomic_read(&dev->pool_cached_bytes);
-
-   uint64_t bos = 0, va = 0, commit = 0, growable = 0, allocs = 0, frees = 0;
-   uint64_t grow_commit = 0, lazy_n = 0, lazy_va = 0, lazy_commit = 0;
+   uint64_t vk_device_memory = p_atomic_read(&pdev->memory.heap_used);
+   uint64_t allocs = 0, frees = 0, alloc_bytes = 0, freed_bytes = 0;
+   uint64_t live_bos = 0, live_bytes = 0, commit_bytes = 0;
+   uint64_t peak_live_bytes = 0, failed_allocs = 0, last_failed_bytes = 0;
+   uint64_t unknown_commit_bos = 0;
+   int32_t last_alloc_errno = 0;
+   uint64_t growable_commit_bytes = 0, lazy_bos = 0, lazy_va_bytes = 0;
+   uint64_t lazy_commit_bytes = 0;
 #ifdef HAVE_PAN_KMOD_KBASE
-   struct kbase_kmod_mem_stats ks;
-   kbase_kmod_mem_stats(&ks);
-   bos = ks.live_bos;
-   va = ks.live_bytes;
-   commit = ks.commit_bytes;
-   growable = ks.growable_bos;
-   allocs = ks.allocs;
-   frees = ks.frees;
-   grow_commit = ks.growable_commit_bytes;
-   lazy_n = ks.lazy_bos;
-   lazy_va = ks.lazy_va_bytes;
-   lazy_commit = ks.lazy_commit_bytes;
+   struct kbase_kmod_mem_stats stats;
+   kbase_kmod_mem_stats(&stats);
+   allocs = stats.allocs;
+   frees = stats.frees;
+   alloc_bytes = stats.alloc_bytes;
+   freed_bytes = stats.freed_bytes;
+   live_bos = stats.live_bos;
+   live_bytes = stats.live_bytes;
+   commit_bytes = stats.commit_bytes;
+   peak_live_bytes = stats.peak_live_bytes;
+   failed_allocs = stats.failed_allocs;
+   last_failed_bytes = stats.last_failed_bytes;
+   unknown_commit_bos = stats.unknown_commit_bos;
+   last_alloc_errno = stats.last_alloc_errno;
+   growable_commit_bytes = stats.growable_commit_bytes;
+   lazy_bos = stats.lazy_bos;
+   lazy_va_bytes = stats.lazy_va_bytes;
+   lazy_commit_bytes = stats.lazy_commit_bytes;
 #endif
 
-   char buf[4096];
-   char *st = read_small_file("/proc/self/status", buf, sizeof(buf));
-   uint64_t rss = proc_kb(st, "VmRSS:"), anon = proc_kb(st, "RssAnon:"),
-            file = proc_kb(st, "RssFile:"), shmem = proc_kb(st, "RssShmem:");
-   char *mi = read_small_file("/proc/meminfo", buf, sizeof(buf));
-   uint64_t avail = proc_kb(mi, "MemAvailable:");
+   uint64_t elapsed = (now - p->start_ns) / 1000000000ull;
+   fprintf(p->out, "\n[%02" PRIu64 ":%02" PRIu64 ":%02" PRIu64 "]\n",
+           elapsed / 3600, (elapsed / 60) % 60, elapsed % 60);
+#ifdef HAVE_PAN_KMOD_KBASE
+   fprintf(p->out, "GPU Memory Allocated (current GPU VA): %.2f MB\n",
+           MB(live_bytes));
+   fprintf(p->out, "Known GPU Memory Initially Backed: %.2f MB\n",
+           MB(commit_bytes));
+   fprintf(p->out, "Imported BO Backing Not Measured: %" PRIu64 " BOs\n",
+           unknown_commit_bos);
+   fprintf(p->out, "Growable GPU Memory Currently Backed: %.2f MB\n",
+           MB(growable_commit_bytes));
+   fprintf(p->out, "Cumulative GPU VA Allocated: %.2f MB\n",
+           MB(alloc_bytes - p->base_alloc_bytes));
+   fprintf(p->out, "Cumulative GPU VA Freed: %.2f MB\n",
+           MB(freed_bytes - p->base_freed_bytes));
+   fprintf(p->out, "Allocation Count: %" PRIu64 "\n",
+           allocs - p->base_allocs);
+   fprintf(p->out, "Free Count: %" PRIu64 "\n", frees - p->base_frees);
+   fprintf(p->out, "Failed Allocation Count: %" PRIu64 "\n",
+           failed_allocs - p->base_failed_allocs);
+   fprintf(p->out, "Peak GPU Memory (process GPU VA): %.2f MB\n",
+           MB(peak_live_bytes));
+   fprintf(p->out, "Live GPU Buffer Objects: %" PRIu64 "\n", live_bos);
+   fprintf(p->out, "VkDeviceMemory Current: %.2f MB\n",
+           MB(vk_device_memory));
+   fprintf(p->out, "Lazy GPU Memory: %" PRIu64 " BOs, %.2f MB VA, "
+                   "%.2f MB backed\n",
+           lazy_bos, MB(lazy_va_bytes), MB(lazy_commit_bytes));
+   if (failed_allocs > p->base_failed_allocs)
+      fprintf(p->out, "Last Allocation Failure: %" PRIu64 " bytes, errno %d\n",
+              last_failed_bytes, last_alloc_errno);
+   else
+      fprintf(p->out, "Last Allocation Failure: N/A\n");
+#else
+   fprintf(p->out, "GPU memory statistics: N/A (kbase backend unavailable)\n");
+#endif
 
-   fprintf(p->out,
-           "panvk-mem t=%.1fs | kbase BOs %" PRIu64 " (%.1f MB VA, %.1f MB "
-           "committed at alloc, %" PRIu64 " growable) +%" PRIu64 "/-%" PRIu64
-           " | VkDeviceMemory %.1f MB (lazy: %" PRIu64 " BOs, %.1f MB of "
-           "%.1f MB backed) | all growable backed %.1f MB | cmd pool cache "
-           "%.1f MB | heaps "
-           "committed: tiler %.1f, poly %.1f, indirect varyings %.1f MB | "
-           "RSS %.1f MB (anon %.1f, file %.1f, shmem %.1f) | MemAvailable "
-           "%.1f MB\n",
-           (now - p->start_ns) / 1e9, bos, MB(va), MB(commit), growable,
-           allocs - p->last_allocs, frees - p->last_frees, MB(devmem),
-           lazy_n, MB(lazy_commit), MB(lazy_va), MB(grow_commit), MB(cached), MB(commit_of(dev->tiler_heap)),
-           MB(commit_of(dev->poly_heap_data)),
-           MB(commit_of(dev->indirect_varying_buffer)), MB(rss), MB(anon),
-           MB(file), MB(shmem), MB(avail));
-
-   p->last_allocs = allocs;
-   p->last_frees = frees;
+   if (fflush(p->out) != 0)
+      mesa_logw("PanVK memory tracker failed to flush its report: %s",
+                strerror(errno));
+   simple_mtx_unlock(&p->lock);
 }
