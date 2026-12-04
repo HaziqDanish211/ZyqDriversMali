@@ -9,6 +9,9 @@ source commit `7f28e47db6e50215fbe2935cecaf048f23d6dbfb`. The upstream project
 reports Test9 CTS and device results; those results do not validate this
 repository's migrated source, NDK build or package.
 
+The ordered series also includes a ZyqDriversMali-local NIR lowering change
+for Panfrost CLC helper shaders. It is not part of the Noysz source commit.
+
 The G57 JM core-requirement fix in
 [mexicanbr0auth/mesa-panvk-g57](https://github.com/mexicanbr0auth/mesa-panvk-g57),
 commit `669c3a0d24a4e6266b80f853356f4ed79a5e329c`, is already represented in

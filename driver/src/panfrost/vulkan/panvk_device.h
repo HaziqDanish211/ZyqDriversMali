@@ -182,7 +182,11 @@ panvk_get_csif_props(const struct panvk_device *dev)
       return kbase_kmod_get_csif_props(dev->kmod.dev);
 #endif
 
+#ifdef HAVE_PAN_KMOD_PANTHOR
    return panthor_kmod_get_csif_props(dev->kmod.dev);
+#else
+   UNREACHABLE("Panthor KMD support was not built");
+#endif
 }
 
 /* Latest cache-flush ID, sourced from the panthor uAPI or the kbase CSF
@@ -198,7 +202,11 @@ panvk_get_flush_id(const struct panvk_device *dev)
       return kbase_kmod_get_flush_id(dev->kmod.dev);
 #endif
 
+#ifdef HAVE_PAN_KMOD_PANTHOR
    return panthor_kmod_get_flush_id(dev->kmod.dev);
+#else
+   UNREACHABLE("Panthor KMD support was not built");
+#endif
 }
 
 static inline void

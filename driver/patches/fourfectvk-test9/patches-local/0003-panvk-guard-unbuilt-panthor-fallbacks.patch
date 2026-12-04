@@ -1,0 +1,19 @@
+diff --git a/src/panfrost/vulkan/panvk_device.h b/src/panfrost/vulkan/panvk_device.h
+--- a/src/panfrost/vulkan/panvk_device.h
++++ b/src/panfrost/vulkan/panvk_device.h
+@@ -185,2 +185,6 @@
+-   return panthor_kmod_get_csif_props(dev->kmod.dev);
++#ifdef HAVE_PAN_KMOD_PANTHOR
++   return panthor_kmod_get_csif_props(dev->kmod.dev);
++#else
++   UNREACHABLE("Panthor KMD support was not built");
++#endif
+ }
+@@ -205,2 +209,6 @@
+-   return panthor_kmod_get_flush_id(dev->kmod.dev);
++#ifdef HAVE_PAN_KMOD_PANTHOR
++   return panthor_kmod_get_flush_id(dev->kmod.dev);
++#else
++   UNREACHABLE("Panthor KMD support was not built");
++#endif
+ }

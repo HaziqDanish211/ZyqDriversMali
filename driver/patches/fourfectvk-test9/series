@@ -3,6 +3,9 @@ patches-upstream/0002-fourfectvk-0060-0077-frame-prof.patch
 patches-upstream/0003-fourfectvk-perf-knobs-2026-10-10.patch
 patches-upstream/0004-fourfectvk-ubo-push-clip-cull-drirc-exec-va.patch
 patches-upstream/0005-fourfectvk-v9-timestamp-queries.patch
+patches-local/0001-pan-clc-lower-dynamic-function-arrays.patch
+patches-local/0002-bifrost-honor-limited-clper-for-read-invocation.patch
+patches-local/0003-panvk-guard-unbuilt-panthor-fallbacks.patch
 patches-candidates/2026-10-19/0000-local-checkpoint.patch
 patches-candidates/2026-10-19/0001-shader-cache-key-controls.patch
 patches-candidates/2026-10-19/152-ra-interference-over-live-nodes-and-one-pass-solve.patch

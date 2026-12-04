@@ -55,8 +55,9 @@ cd driver
 The build pins official Mesa and applies the ordered community patch series in
 [`driver/patches/fourfectvk-test9/series`](driver/patches/fourfectvk-test9/series).
 The shared library and package are generated under `driver/build-panvk-g57-test9/`
-and `driver/dist/`. The archive currently in `driver/dist/` predates this source
-migration; it is **not** a build of the source described here.
+and `driver/dist/`. The new `mali-panvk-g57-jm-26.3.0-devel.adpkg.zip` is built
+from this source; the older Mesa 27 archive in `driver/dist/` predates the
+migration and is **not** a build of the source described here.
 
 ## Source credits
 
@@ -80,7 +81,7 @@ More attribution and licensing details are in
 | Check | Status |
 |---|---|
 | Mesa + patch stack | Pinned; patch series applies to the pinned Mesa base |
-| Migrated Android build | Not yet compiled |
+| Migrated Android build | Mesa 26.3 built and packaged; ELF dependencies and ICD entrypoint audited |
 | Mali-G57 device test | Not performed |
 | Vulkan conformance, app compatibility, stability | Not established |
 | System-driver replacement | Not supported |

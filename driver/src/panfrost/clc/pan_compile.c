@@ -422,6 +422,9 @@ main(int argc, const char **argv)
           * different address formats inside shaders */
          NIR_PASS(_, s, nir_opt_deref);
          NIR_PASS(_, s, nir_lower_vars_to_ssa);
+         NIR_PASS(_, s, nir_lower_indirect_derefs_to_if_else_trees,
+                  nir_var_function_temp, 8);
+         NIR_PASS(_, s, nir_lower_vars_to_ssa);
          NIR_PASS(_, s, nir_lower_explicit_io,
                   nir_var_shader_temp | nir_var_function_temp |
                      nir_var_mem_shared | nir_var_mem_global,

@@ -2,8 +2,8 @@
 
 This is an experimental Android kbase build targeting Mali-G57 (Valhall v9,
 job manager). The source has been migrated to upstream Mesa with the published
-FourFectVK Test9 patch stack. This repository's migrated source has not yet
-been rebuilt or run on physical hardware.
+FourFectVK Test9 patch stack. The migrated source now builds and packages; it
+has not yet been run on physical hardware.
 
 The selected Mesa base is `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
 (`26.3.0-devel`). The patch stack is pinned to Noysz
@@ -52,6 +52,12 @@ The checked-in Mesa tree mirrors the same pinned source and patch stack; the
 build script uses a separate Git checkout to verify its upstream origin and
 revision before building. Meson dependency archives are cached under
 `$XDG_CACHE_HOME/meson-packagecache` (or `$HOME/.cache/meson-packagecache`).
+The local patch lowers small indirect function-temporary array accesses before
+generic explicit-I/O lowering; this avoids malformed 32-bit generic addresses
+in the Panfrost helper tessellation shader. It also routes Bifrost
+`read_invocation` through the existing limited-CLPER fallback so the older
+architecture helper kernels can be generated, and guards optional Panthor
+fallbacks when this kbase-only build omits the Panthor backend.
 
 The shared library is written to
 `build-panvk-g57-test9/build-android/src/panfrost/vulkan/libvulkan_panfrost.so`.
@@ -59,6 +65,23 @@ The `.adpkg.zip` is written to `dist/`. Use it only with a custom driver
 loader; it is not a system-driver replacement. Android emulators may not
 provide Mali-G57 hardware or the kbase interface. Driver loading, game launch,
 rendering and stability remain untested for this repository's migrated build.
+
+## Build and ELF audit
+
+The Mesa 26.3.0-devel build completed for Android API 29 / arm64, and
+`dist/mali-panvk-g57-jm-26.3.0-devel.adpkg.zip` was generated. The stripped
+library is ELF64 AArch64 with SONAME `libvulkan_panfrost.so` and exports
+`vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr` and
+`vk_icdNegotiateLoaderICDInterfaceVersion`. Its `DT_NEEDED` entries are
+`libhardware.so`, `libnativewindow.so`, `libm.so`, `libdl.so` and `libc.so`;
+no Qualcomm or Adreno-specific dynamic dependency was found. The dynamic
+symbol table contains 882 defined symbols, including bundled C++ runtime and
+utility symbols, so symbol isolation should be checked in the runtime loader.
+
+The ELF has RUNPATH `$ORIGIN/../../android_stub`, but the package does not
+include that directory. The system libraries may satisfy its Android
+dependencies, but resolution inside Eden's linker namespace has not been
+verified. A device-side loader test is still required.
 
 The source patch stack's upstream project reports its own Test9 validation.
 That is reference evidence only; it is not evidence that this NDK cross-build
