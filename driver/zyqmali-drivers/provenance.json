@@ -1,0 +1,463 @@
+{
+  "schemaVersion": 1,
+  "project": "ZyqMaliDrivers",
+  "status": "audit-only",
+  "buildStarted": false,
+  "target": {
+    "device": "Samsung SM-A076B",
+    "soc": "MediaTek MT6835",
+    "gpu": "Mali-G57 MC2",
+    "gpuId": "0x90930010",
+    "panArch": 9,
+    "kernelInterface": "mali_kbase Job Manager",
+    "csfBackendForTarget": false
+  },
+  "mesaBaseline": {
+    "repository": "https://gitlab.freedesktop.org/mesa/mesa.git",
+    "commit": "5a07217f034b3e50d8c7c7794f97a2df1742613b",
+    "version": "26.3.0-devel",
+    "decision": "Keep Zenithblue pin; do not rebase to Noysz feeadb5."
+  },
+  "zenithblue": {
+    "repository": "https://github.com/zenithblue-oss/panvk-kbase-android",
+    "sourceCommit": "cf70e02b918e1864cbcd746a7fefa57b96c673ce",
+    "profile": "g57-v9-jm",
+    "recordedPatchSeriesId": "sha256:374b7b830111a848515d3e0ec41a60b902bc57938deb420ecea7de8a03f58ecd",
+    "hashAudit": {
+      "recordedAtCommit": "6da5a798bd2976a74a8a7b8217dc0fc815860150",
+      "recordedAtDate": "2026-10-02",
+      "recordedHashMatchesProfile": "g615-v11-csf",
+      "g57HashAtRecordedCommit": "sha256:8ccc8cc1e5d422980cf6d8cd49b1b2fe6bd52fe3ef300675b54b3fb15732225c",
+      "currentG57Hash": "sha256:b36d1e5694760bbb3aac46651ed124c673a41d92cf507b0d23f73e9337f55ceb",
+      "currentG615Hash": "sha256:9feec2a2a9f35bc0b92b8546efc0d25b71ce9388d531890e3614eea8928f6885",
+      "cause": "The stored ID is an old G615-profile hash. The calculator hashes every patch under patches/, including files outside the selected profile, so later WIP additions changed all profile hashes."
+    },
+    "declaredFamilyOrder": [
+      "common",
+      "android",
+      "kbase-common",
+      "app-loader",
+      "wsi",
+      "jm-v9"
+    ],
+    "sourceApplyAudit": {
+      "result": "blocked",
+      "appliedGroups": [
+        "common",
+        "android",
+        "kbase-common",
+        "app-loader",
+        "wsi"
+      ],
+      "appliedPatchCountBeforeBlock": 19,
+      "blockedAt": "patches/jm-v9/001-kbase-jm-job-atom-submission.patch",
+      "failure": "The original patch carries kcpu_export member/init/destroy context from the CSF stack; csf-v11/075 introduces that field and mutex.",
+      "csf075StandaloneCheck": "fails on CSF-specific queue and physical-device contexts",
+      "decision": "Do not add the whole CSF family to make the JM patch apply. Rebase JM 001/002 to the Mesa pin and prove a minimal shared-code dependency first."
+    },
+    "kcpuExportAudit": {
+      "csfPatch": "patches/csf-v11/075-export-kbase-sync-file-fences-through-a-kcpu-queue.patch",
+      "sha256": "f7a35bb6784f4af6a3d2cc613a4a502a18b31efccebf19c572bde6fc2ab45af8",
+      "csfPurpose": "Export CSF sync_file fences using a KCPU CQS-wait plus fence-signal queue.",
+      "jmPatchReferences": [
+        {
+          "path": "patches/jm-v9/001-kbase-jm-job-atom-submission.patch",
+          "uses": "Uses kcpu_export only as a struct-hunk anchor and in lock init/destroy context; no JM submission or wait function calls the CSF fence exporter."
+        },
+        {
+          "path": "patches/jm-v9/024-v9-clean-non-coherent-dmabuf-imports.patch",
+          "uses": "Carries the same CSF lock init/destroy lines as unchanged context; no dma-buf-cleaning path uses kcpu_export."
+        }
+      ],
+      "runtimeRequirementForJm": "None identified. The actual exporter is CSF sync-file functionality and rejects non-CSF devices; JM only inherits incidental patch context.",
+      "minimumJmRebase": "Drop the kcpu_export member anchor and its lock init/destroy context from rebased JM 001 and 024. Do not copy the CSF exporter, queue state, or CSF physical-device/queue changes.",
+      "validation": {
+        "jm001": "The context-stripped temporary patch first passed apply-check with offsets. A generated rebased candidate now reapplies with no offsets against the exact Mesa 5a07217 plus 19 G57 prerequisites; this proves clean applicability only, not correctness.",
+        "jm002": "Still blocked without CSF patches: apply-check fails in panvk_physical_device.c near the panvk_kbase_sync_peek insertion, panvk_physical_device.h at its declaration hunk, and panvk_vX_shader.c at the gpu_lower hunk.",
+        "build": "Not run."
+      },
+      "jm002OtherObservedCouplings": [
+        "JM 002 inserts its sync helper after panvk_kbase_sync_peek, which is supplied by csf-v11/059.",
+        "The helper reads kbase_cpu_sync.target_addrs, introduced by csf-v11/075; JM call sites pass NULL target addresses, so this appears rebaseable, but must be proven in a candidate.",
+        "The shader hunk does not apply to the pinned source and needs an independent rebase; no CSF dependency has been established for that hunk."
+      ],
+      "decision": "Separable from JM, but keep JM 001/002 blocked until the rebase and full ordered source apply-check pass."
+    },
+    "jm001RebaseCandidate": {
+      "workspacePath": "driver/zyqmali-drivers/audit-candidates/jm-v9/001-kbase-jm-job-atom-submission.rebased.patch",
+      "sha256": "b10704d5243402d82c786a490350615d2f332dd9ecfe2f3d93d56157d4c23140",
+      "status": "isolated audit candidate; not integrated into the main series",
+      "rebasedAgainst": {
+        "mesaCommit": "5a07217f034b3e50d8c7c7794f97a2df1742613b",
+        "prerequisitePatchCount": 19,
+        "profileFamilies": [
+          "common",
+          "android",
+          "kbase-common",
+          "app-loader",
+          "wsi"
+        ],
+        "csfPatchesIncluded": 0
+      },
+      "diffAudit": {
+        "paths": [
+          "src/panfrost/lib/kmod/kbase_kmod.c",
+          "src/panfrost/lib/kmod/kbase_kmod.h"
+        ],
+        "insertions": 592,
+        "deletions": 0,
+        "kcpuExportReferences": 0,
+        "whitespaceCheck": "pass",
+        "reapplyCheck": "pass; git apply --check --verbose reported no offsets; applying the generated patch reproduced the same diff byte-for-byte"
+      },
+      "boLifetimeAudit": {
+        "result": "unresolved; atom-slot BO fields do not establish ownership",
+        "evidence": [
+          "JM 001 assigns bos[] and nbo in each atom slot but never reads them and does not call pan_kmod_bo_get/put for those pointers.",
+          "The blocked JM 002 caller patch's panvk_pool_get_bos copies raw bo->bo pointers from command-buffer pools without taking references.",
+          "Pool reset/cleanup may return BOs to a BO cache or unref them; the command buffer and referenced Vulkan resources must remain valid while submitted work is pending, but the end-to-end JM queue lifetime is not verified in this candidate."
+        ],
+        "decision": "Do not treat the atom slot as a BO pin. Establish the caller/queue lifetime contract against the exact rebased source or remove the unused bookkeeping before acceptance."
+      },
+      "atomSlotCleanupAudit": {
+        "result": "confirmed blocker; current waiter count does not represent retained token owners",
+        "waiterFlow": "Completion and release/wait paths preserve a slot while waiters remain, and clear it when completed with zero waiters.",
+        "finding": "kbase_reclaim_completed clears every completed slot without checking waiters. The allocator can then reuse that 8-bit atom ID while an earlier waiter still refers to it; per-ID last-completion state is overwritten on reuse.",
+        "completionGuaranteeAudit": {
+          "result": "not proven for the target; no unconditional UAPI guarantee",
+          "referenceKernel": "TinkerBoard/debian_kernel commit 8bb796b3eff3bc0fcc89406f9f83fd9a224b7526, an older public Arm Bifrost kernel tree; not the target MediaTek Kbase 11.38 source.",
+          "evidence": [
+            "The public UAPI defines BASE_JD_REQ_EVENT_ONLY_ON_FAILURE and BASEP_JD_REQ_EVENT_NEVER; the event handler suppresses successful or all events for those modes.",
+            "For normal reported events in this source tree, event dequeue returns the atom ID and transitions the kernel atom slot to UNUSED. New submissions using an occupied ID wait until that state transition.",
+            "The JM source contains cancellation/completion race handling and context-zap logic, but this is implementation evidence for that revision, not a normative guarantee for the target kernel or proof against duplicate late events."
+          ],
+          "decision": "Do not claim exactly one terminal event per accepted atom on the target. Tracked asynchronous submissions must reject/avoid event-suppression modes unless an alternate completion signal is proven."
+        },
+        "idQuarantineAudit": {
+          "result": "no safe target reuse point proven yet",
+          "reuseCondition": "A numeric ID may be reused only after the terminal event for its current submission has been consumed and the exact target-kernel contract proves no later event can arrive for that submission.",
+          "ifContractUnavailable": "Mark the ID QUARANTINED for the remaining lifetime of that Kbase context. If the remaining ID capacity is insufficient, apply backpressure or fail explicitly; do not recycle it.",
+          "silentCompletion": "If a successful atom can complete without an event, event-driven recycling cannot prove the ID reusable. Reject that mode for tracked atoms or quarantine that ID; do not infer completion from elapsed time."
+        },
+        "consumerAudit": {
+          "scope": "Blocked JM 002 caller patch plus the corresponding PanVK CPU-sync payload lifecycle; JM 002 is not integrated.",
+          "finding": "Each atom starts with waiters=1 (or 0 for no_waiter). JM 002 copies the same target IDs into queue->sync and each signal sync. The wait callback calls kbase_kmod_wait_atom, which decrements that single count when it observes completion. Sync set_pending/reset/signal/finish do not acquire or release atom references; sync move transfers target values without changing ownership.",
+          "consequence": "A waiters==0 guard in kbase_reclaim_completed alone is insufficient: the first sync consumer can clear the slot while other sync payloads or queue fields still hold the same ID. Later waits then depend on last-result state indexed only by the reused 8-bit ID."
+        },
+        "queueTeardown": "JM 002's queue destroy calls vk_queue_finish, which stops/drains CPU-side submit handling but is not itself a GPU-idle wait; QueueWaitIdle waits on its sync. JM 001's device destroy has no atom drain before destroying its atom locks and cleaning up the Kbase device. WIP patch 022 proposes a two-second wait but logs and continues after timeout, which still permits teardown with active work.",
+        "safeResolutionDesign": {
+          "recommendation": "Use an opaque generation-bearing atom token for all userspace references, separate from the kernel's 8-bit atom ID. Do not fix this by only adding a waiter check or by adding BO references.",
+          "eventAndIdLifecycle": "Reserve a kernel atom ID until its completion event has been read. On that event, store the result against the unique token and make only the numeric kernel ID reusable. Keep the token result until every owning reference is released.",
+          "ownership": "Track references for every long-lived owner: queue last-atom fields, queue and signal sync payloads, and event state. Waiting observes completion without consuming ownership; sync completion/failure, replacement, reset, and destruction release exactly once; sync move transfers ownership.",
+          "dependencyResolution": "Resolve a token to its current kernel-ID generation before forming an 8-bit dependency. If the token is already complete, omit the kernel dependency and propagate its stored failure as required; never truncate a stale token into an atom ID.",
+          "pressurePolicy": "If IDs or retained token records are exhausted, apply backpressure or return an explicit error. Never clear a referenced completion record to make allocation succeed.",
+          "requiredTests": [
+            "Two or more sync payloads retain the same token; one waits, the kernel ID is reused, and all later waits still receive the original result.",
+            "A completed token with an error remains distinguishable from a later successful atom using the same kernel ID.",
+            "Sync rearm/reset/destroy and move balance token references exactly once.",
+            "Exhaustion with outstanding references never aliases an old token to a new atom.",
+            "Dependencies on pending and already-completed tokens never target a different generation."
+          ]
+        },
+        "stateTransitionDesign": {
+          "status": "design only; no source patch changed",
+          "identity": "Use an opaque token that includes a device epoch and monotonically increasing generation/serial. Do not expose the raw 8-bit kernel ID as the token. If token storage remains uint64_t, define and validate its encoding; otherwise use a typed token in all target arrays and APIs.",
+          "deviceStates": [
+            "OPEN",
+            "CLOSING",
+            "QUIESCED",
+            "DEAD"
+          ],
+          "kernelIdStates": [
+            "FREE",
+            "RESERVED",
+            "IN_FLIGHT",
+            "QUARANTINED"
+          ],
+          "tokenStates": [
+            "SUBMITTING",
+            "SUBMITTED",
+            "COMPLETE_SUCCESS",
+            "COMPLETE_ERROR",
+            "SUBMIT_FAILED",
+            "CANCELLED",
+            "RETIRED"
+          ],
+          "transitions": [
+            "OPEN + submit: under the atom-table lock, reserve a FREE kernel ID, create a unique SUBMITTING token record, and take an internal kernel-operation reference before issuing the ioctl.",
+            "SUBMITTING + ioctl success: transition the token to SUBMITTED and the kernel ID to IN_FLIGHT. The kernel-operation reference remains until a terminal event is consumed or documented cancellation completes.",
+            "SUBMITTING + ioctl failure: transition to SUBMIT_FAILED, release the reserved ID and internal reference, wake waiters, and do not publish a successful token.",
+            "IN_FLIGHT + matching completion event: while holding the atom-table lock, resolve the ID only through its current mapping, save the result under that mapping's token, transition to COMPLETE_SUCCESS or COMPLETE_ERROR, then either free the numeric ID only if the exact-kernel no-late-event contract is established or move it to QUARANTINED. Drop the kernel-operation reference and notify waiters.",
+            "Terminal token + final user/wait reference released: transition to RETIRED and remove the record. A wait observes the result; it does not consume another owner's reference.",
+            "OPEN + teardown: atomically transition to CLOSING and reject new submissions/acquisitions. Drain accepted work or use a kernel cancellation path with a proven quiescence guarantee; only then transition to QUIESCED, stop/join event processing, drain active callbacks, release records, and transition to DEAD."
+          ],
+          "raceRules": [
+            "One atom-table lock linearizes submit reservation, event matching, token lookup/ref changes, ID reuse, and device close. A completion racing with final release either records the result before retirement or observes a still-held internal kernel reference; it must never access freed storage.",
+            "A sync wait takes a temporary token reference before dropping the sync mutex. Reset/rearm/move/destroy serializes with the payload, updates a payload generation, and releases only the payload's owned references. A returning wait checks that generation before changing sync state, then drops its temporary reference.",
+            "Reset that cancels an in-progress wait must wake it through a cancellation generation/condition; cancellation ends only that waiter and does not imply the GPU job was cancelled.",
+            "Teardown leaves event processing enabled for already-submitted atoms while CLOSING. It cannot destroy locks, mappings, or GPU-visible memory until kernel-operation references and active submit/event/wait callbacks are quiescent.",
+            "ID 255 is dedicated to the probe for the entire context lifetime; runtime allocations never use it. If the probe times out, retain its special event mapping so a late event is consumed as a probe event and never as a runtime atom. If the probe cannot be isolated or its outcome is ambiguous, fail device initialization rather than reuse 255."
+          ],
+          "requiredKernelContract": "The inspected public UAPI permits event suppression and does not specify a target-wide exactly-once/no-late-event contract. Confirm target Kbase 11.38 source or obtain equivalent authoritative vendor evidence. A userspace generation token cannot disambiguate a duplicate/late kernel event because the event carries only the 8-bit ID. Without proof, quarantine each used ID for the context lifetime.",
+          "backpressure": "If no kernel ID is FREE, wait for a terminal event up to the caller's deadline or return an explicit resource/device error. Never reclaim an IN_FLIGHT ID or alias a retained token. If token records remain referenced, keep their result records independently of the reusable kernel-ID slot."
+        },
+        "decision": "Not accepted until the waiter/reclaim interaction and all ID consumers are corrected or rigorously proven safe. No patch change made."
+      },
+      "teardownAudit": {
+        "result": "target proof missing; blocker remains",
+        "referenceKernelEvidence": {
+          "source": "TinkerBoard/debian_kernel commit 8bb796b3eff3bc0fcc89406f9f83fd9a224b7526",
+          "sequence": "Kbase file release calls kbase_destroy_context; context destruction calls kbase_jd_zap_context; the JM implementation stops submissions, zaps jobs, waits for zero jobs and descheduling, and if its ZAP_TIMEOUT reset path fires, waits for GPU reset completion.",
+          "interpretation": "This is a synchronous source-level context teardown barrier in the inspected kernel revision, stronger than a userspace fixed timeout that continues freeing resources. It is not proof for the target MediaTek Kbase 11.38 kernel.",
+          "panvkOrdering": "PanVK destroy_device frees BO-backed resources and destroys the VM before pan_kmod_dev_destroy closes the Kbase fd. Therefore a barrier reached only during fd close occurs too late to protect those earlier resource releases."
+        },
+        "finding": "The exact target-kernel quiescence contract and a barrier-before-resource-release path in the current PanVK teardown order are not established. A bounded wait that times out and then proceeds to free GPU-visible memory is not safe.",
+        "requiredInvariant": "Do not destroy the Kbase queue/device state, unmap BOs, or free pools until every submitted atom that can reference them is complete, or a documented kernel cancellation/device-loss path guarantees it can no longer execute.",
+        "decision": "Keep as an independent blocker; obtain target-kernel evidence and ensure the quiescence barrier precedes BO/VM destruction."
+      },
+      "probe255Audit": {
+        "result": "current candidate not safe to reuse ID 255 after a probe timeout",
+        "finding": "The probe submits atom 255 before runtime atom tracking is initialized, polls for one second, and may return while a completion event is still pending. The runtime allocator cycles through IDs 1-255 and could then associate the late event with a real atom.",
+        "design": "Reserve ID 255 exclusively for the probe for the entire Kbase context lifetime. A timeout does not release it; any eventual event is consumed by a dedicated probe record. If the probe outcome cannot be isolated, abort device initialization rather than expose the ID to runtime submissions.",
+        "decision": "Unresolved; no candidate patch change made."
+      },
+      "probeStartupAudit": {
+        "result": "unresolved; fixed startup delay is not justified by source evidence",
+        "probe": "Submits atom ID 255 and polls for 1000 ms. EINTR restarts the full poll timeout, so this is not a strict upper bound.",
+        "delay": "Every non-CSF device creation then sleeps for two seconds, even if the probe ioctl fails or the event arrives promptly. A normal successful path therefore blocks for about two to three seconds.",
+        "lateEventRisk": "If the probe times out and its event arrives later, runtime event draining can associate atom ID 255 with a subsequently allocated atom of the same ID. The allocator cycles through IDs 1-255; no target evidence rules out this overlap.",
+        "decision": "Keep the candidate blocked pending a proven probe/event lifecycle and target startup evidence; do not remove the delay or change probe behavior speculatively."
+      },
+      "unresolvedReviewItems": [
+        "Prove BO lifetime from submission through GPU completion; atom-slot bos[] is non-owning and unused.",
+        "Redesign atom identity and ownership across all sync/event/queue consumers; a waiter-count check alone does not close the aliasing bug.",
+        "Prove queue/device teardown cannot free GPU-visible state while any atom remains active.",
+        "Prove probe timeout, late-event handling, and the unconditional two-second startup sleep on the target."
+      ],
+      "acceptance": "Not accepted; no build or runtime validation has been performed."
+    },
+    "patches": [
+      {
+        "path": "patches/common/019-nir-load-attr-pan-io-offset.patch",
+        "sha256": "aa649bef95594fc735a35fe495dbb996b311d29bd860c925ceed75193ffe8b4d",
+        "decision": "candidate; source-apply only; G615 test evidence"
+      },
+      {
+        "path": "patches/android/008-ahb-dma-buf-finder.patch",
+        "sha256": "15f5639d4cdfd53eac5e25da15b3c0875774c01d53ceb0176615a874d3863cae",
+        "decision": "candidate; source-apply only; G615 test evidence"
+      },
+      {
+        "path": "patches/android/013-vendor-mapper-metadata.patch",
+        "sha256": "926213ba29e19c517583a6525a9d09b556f765ddbca97ca86c38ae176e3db19b",
+        "decision": "candidate; source-apply only; G615 test evidence"
+      },
+      {
+        "path": "patches/android/014-vendor-neutral-gralloc-mapper-and-hidl-mapper4.patch",
+        "sha256": "4c00e4740a993ed63a671d8602a79abf70417e9ddb84b44959334070c9955bde",
+        "decision": "candidate; source-apply only; G57 TB336FU swapchain evidence"
+      },
+      {
+        "path": "patches/android/015-android-stub-static-hardware.patch",
+        "sha256": "95edec3905b9684d2080954c7a03d7d0fd0b5ea79532531c4e59e9808d0bb5ed",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/android/016-compile-out-hidl-mapper4-by-default.patch",
+        "sha256": "95d68610779b332092c94610352587148a94032904defc56018403cc36ef6e5c",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/001-meson-kmds-option.patch",
+        "sha256": "09fec585b95b1e8b64a78c0809b0f16e51041dd11695f5db15c6b5b72471a668",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/002-kmod-build-kbase.patch",
+        "sha256": "6559aa36f312e607da985c7fa9fcbb7ebfb7bf0cb430a5348c3f0906d49a7fa2",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/003-pan-kmod-backend-hooks.patch",
+        "sha256": "c5f3ad266d8a3f3bee33dfcfd679e5ac60eeae9ccc2cdbc8208f9446e82f9a70",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/004-physical-device-kbase.patch",
+        "sha256": "a691bbd084d6f6966af9c2886945ae032129884a07d370faeef644676ef0633e",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/005-instance-enumerate.patch",
+        "sha256": "9039a7d530ef1213bb5b4c16614bcefb8d0c83bd4f6f535b2f55a4ffce3bb84d",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/006-device-queue-wsi-kbase.patch",
+        "sha256": "f4830b73f024449ff9fbb57aa8764c970e5614b188417e15d2c63cf345ceb1b8",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/kbase-common/010-bo-munmap-hook.patch",
+        "sha256": "260e201e83faf6463d1df326c7031af3384f9db751d8229aeabdcc8e70031833",
+        "decision": "candidate; source-apply only; G615 test evidence"
+      },
+      {
+        "path": "patches/kbase-common/012-device-init-csif.patch",
+        "sha256": "f4d307d3167d7b693fadcedffcbbed34654bb7336a1b5a3b16edc0a651501c32",
+        "decision": "candidate; source-apply only; G615 test evidence"
+      },
+      {
+        "path": "patches/kbase-common/014-fd-props-no-import.patch",
+        "sha256": "1819cefe88cea8031e26df2edef813794db4c4079154c0abaf33bad2f689a5e9",
+        "decision": "candidate; source-apply only; G615 test evidence"
+      },
+      {
+        "path": "patches/kbase-common/017-disable-unvalidated-extensions.patch",
+        "sha256": "e8ed731478b9a93c5e9652ad11925e47c04571b7bb86d5effffe9a4bb513647d",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/app-loader/001-android-icd-exports.patch",
+        "sha256": "5912479c1ef2b7815efa53c5792616fccb892e155d1e1ba534ff972b315aef91",
+        "decision": "candidate; symbol allowlist review required"
+      },
+      {
+        "path": "patches/wsi/016-android-surface-swapchain.patch",
+        "sha256": "fb4a5d52f90f89c7091d9bf2c208418a72b33f7de969e03797a483793ec2103f",
+        "decision": "candidate; source-apply only"
+      },
+      {
+        "path": "patches/wsi/017-android-swapchain-owned-ahb.patch",
+        "sha256": "cb4870b42099b262e8c6fcd243781d23a34aad69ebacc3b0ffe48c9e07ec9d8d",
+        "decision": "candidate; G57 TB336FU swapchain evidence"
+      },
+      {
+        "path": "patches/jm-v9/001-kbase-jm-job-atom-submission.patch",
+        "sha256": "25fbc93dec99de424161f0c72bcb4df24fb2fe7c4d70c69a3aead91b208a221a",
+        "decision": "original patch blocked; separate cleanly applicable rebase candidate exists but remains unaccepted"
+      },
+      {
+        "path": "patches/jm-v9/002-panvk-v9-valhall-jm-backend.patch",
+        "sha256": "c3f2480c9827f633d4b27322af1c50e956b6b398f8df652f9d724cc643f10dca",
+        "decision": "blocked; declared CSF-family dependency not reduced or verified"
+      },
+      {
+        "path": "patches/csf-v11/075-export-kbase-sync-file-fences-through-a-kcpu-queue.patch",
+        "sha256": "f7a35bb6784f4af6a3d2cc613a4a502a18b31efccebf19c572bde6fc2ab45af8",
+        "decision": "reject as a whole for G57 JM; CSF-specific contexts and runtime path"
+      }
+    ]
+  },
+  "noysz": {
+    "repository": "https://github.com/Noysz/panvk-g99-jm",
+    "sourceCommit": "8dac76fee309d64f666b2298e55d05ae75e215e1",
+    "mesaBase": "feeadb5f55f4ba14a5c5ddc84ba20177e419cffb",
+    "baselineSeriesSha256": "576ef11cbd4a000dc3802b56c40570a6a77af53ef2f9f5a532ed29c92b3ecec7",
+    "lifecycleSeriesSha256": "778046859632eb9c666210597ec37bf363bc6a6fac96e99ec0b0d7149c7bffd0",
+    "seriesComposition": "41-patch baseline = 19 Test9 + 5 correctness + 17 development; lifecycle series adds 4 candidate patches.",
+    "candidatePatches": [
+      {
+        "path": "patches-candidates/2026-11-01-correctness/0001-jm-atomic-option-initialization.patch",
+        "sha256": "a0380c027cba44304f923ccf91f9e2410065bee1f8573fc475e9f00bd6439b44"
+      },
+      {
+        "path": "patches-candidates/2026-11-01-correctness/0002-util-option-cache-allocation-failures.patch",
+        "sha256": "32145395813ec365dc3be979dbde27719eda03c30ad654c7103f4e493d76cdfc"
+      },
+      {
+        "path": "patches-candidates/2026-11-01-correctness/0003-v9-indirect-dispatch-reissue.patch",
+        "sha256": "d4c85d071f8882e965d064f88c66a438938b8c2dda72a3ee400005eacacb9030"
+      },
+      {
+        "path": "patches-candidates/2026-11-01-correctness/0004-jm-compute-job-accounting.patch",
+        "sha256": "e3907646a1cb82f15da7e93609a866a284a7a977070faeb18ef27454c7cfa474"
+      },
+      {
+        "path": "patches-candidates/2026-11-01-correctness/0005-v9-tes-transform-feedback.patch",
+        "sha256": "537b0ad84fc89c8cb987142e3f4ae4612a7f3d3f8fb48a47dbc94e4b637dba14"
+      },
+      {
+        "path": "patches-candidates/2026-11-13-jm-lifecycle/0001-cpu-lifetime.patch",
+        "sha256": "2b75238fe265ef84302a99d06863c7586e03be7822de4617e6d513f537d61ab7"
+      },
+      {
+        "path": "patches-candidates/2026-11-13-jm-lifecycle/0002-profiler-teardown.patch",
+        "sha256": "a760a83c70b2aca03cf26495867e443b7e7af121ec8b5caa2981a7e91e7719a4"
+      },
+      {
+        "path": "patches-candidates/2026-11-13-jm-lifecycle/0003-failed-event-accounting.patch",
+        "sha256": "7c3be99a10b9d9d00b9249bd0117f98f85f34e24087e95f16c01ad41fdea655d"
+      },
+      {
+        "path": "patches-candidates/2026-11-13-jm-lifecycle/0004-fault-metadata-snapshot.patch",
+        "sha256": "0f7f9470020b793d2888e2784b69d761d727be3b877566a9e02d3f0b51ecb0e5"
+      }
+    ],
+    "test9Comparison": {
+      "localTest9MesaBase": "feeadb5f55f4ba14a5c5ddc84ba20177e419cffb",
+      "localTest9SourceCommit": "7f28e47db6e50215fbe2935cecaf048f23d6dbfb",
+      "localTest9SeriesSha256": "9b8a1531194e838d8c400d47b5b9ac8a218dbd09a8b520c0740085312e741936",
+      "candidateApplyChecksAgainstTest9": "All nine listed patches pass git apply --check individually; this is not a correctness or runtime result.",
+      "decision": "Keep as candidates; do not transplant the complete Noysz stack onto the Zenithblue base."
+    }
+  },
+  "otherReferences": {
+    "mexicanbr0auth": {
+      "repository": "https://github.com/mexicanbr0auth/mesa-panvk-g57",
+      "commit": "669c3a0d24a4e6266b80f853356f4ed79a5e329c",
+      "change": "JM graphics core requirement includes CS | T | V.",
+      "decision": "No duplicate patch: Test9 emits 0x16 for VTC graphics work and Zenith JM 002 uses the symbolic CS | T | V mask."
+    },
+    "fristone": {
+      "repository": "https://github.com/FristOneRR-Admin/FristOneRR-Panvk-Source",
+      "jmSourceCommitReferencedByZenith": "efd07ba",
+      "currentHead": "0c9dce35094dbe89c412b79bf57c6067c7b97e59",
+      "decision": "Zenith JM 001/002 already cite the earlier JM port; current CSF backend is not selected. Heap-sizing change remains an unvalidated optional candidate."
+    }
+  },
+  "vulkanSymbols": {
+    "test9BinarySha256": "e03950fbf9d1ba64b33ac832898167b8cf3d769282ddb38c6f52877910be8b54",
+    "test9ObservedExports": [
+      "HMI",
+      "vkGetInstanceProcAddr",
+      "vk_icdGetInstanceProcAddr",
+      "vk_icdGetPhysicalDeviceProcAddr",
+      "vk_icdNegotiateLoaderICDInterfaceVersion"
+    ],
+    "zenithAppLoaderAllowlist": [
+      "HMI",
+      "vk_icdGetInstanceProcAddr",
+      "vk_icdGetPhysicalDeviceProcAddr",
+      "vk_icdNegotiateLoaderICDInterfaceVersion"
+    ],
+    "directEntryPoint": "vkGetInstanceProcAddr is not in the Zenith app-loader version-script allowlist. Add it only if direct-loader compatibility is required, then verify the final ELF exports both paths.",
+    "status": "No duplicate symbol implementation found; final Zenith ELF export behavior remains unverified."
+  },
+  "jmAuditDecision": {
+    "kcpuExportInJm001": "separable-context-only; not a JM runtime dependency",
+    "jm001AfterRebase": "rebase verified; not accepted: atom IDs can alias across retained sync consumers, teardown safety is unproven, BO lifetime is unresolved, and probe startup/event lifecycle is unresolved",
+    "atomLifecycleDesign": "state-transition design recorded for review only; no implementation or patch change",
+    "jm002": "blocked; pending separate sync/helper and shader hunk investigation",
+    "csfBackendForG57": "excluded; do not merge CSF backend patches into the G57 JM series",
+    "compilation": "not-run",
+    "test9": "untouched",
+    "temporaryPatchPolicy": "The rebased JM 001 patch remains in audit-candidates only and is not merged into the selected patch series."
+  },
+  "test9Protection": {
+    "sourceTreeModifiedByThisAudit": false,
+    "buildReplaced": false,
+    "buildStartedForNewGeneration": false
+  },
+  "nextGates": [
+    "Design and test generation-safe atom tokens with exact ownership across queue, sync, and event consumers; a waiter-only reclaim guard is insufficient.",
+    "Verify the Kbase guarantee for exactly one terminal event per accepted atom; otherwise quarantine IDs or use a proven cancellation boundary.",
+    "Exercise completion-versus-reset, completion-versus-final-release, submit-versus-close, and teardown-versus-event races before implementation is accepted.",
+    "Prove GPU-idle or guaranteed-cancellation teardown before destroying Kbase state or GPU-visible memory.",
+    "Resolve JM 001 BO ownership and probe startup/event lifecycle before acceptance or integration.",
+    "Investigate the blocked JM 002 sync/helper and shader hunks without importing CSF backend patches.",
+    "Verify the complete JM source patch order without enabling CSF on G57.",
+    "Review each Noysz candidate semantically against both Test9 and the Zenith JM base.",
+    "Resolve the direct vkGetInstanceProcAddr export-list requirement before a new binary build."
+  ]
+}
