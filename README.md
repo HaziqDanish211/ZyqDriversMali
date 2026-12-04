@@ -60,29 +60,30 @@ from this source; the older Mesa 27 archive in `driver/dist/` predates the
 migration and is **not** a build of the source described here.
 
 The current package is also available in the
-[v0.1.1 GitHub release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.1).
+[v0.1.2 GitHub release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.2).
 
 <a id="zyqdiagnostics"></a>
 
 ## ZyqDiagnostics: Centralized Logging & GPU Memory Tracker
 
-ZyqDiagnostics organizes driver logs under `Download/ZyqDriversLog/`:
+ZyqDiagnostics organizes driver logs under
+`/storage/emulated/0/ZyqDriversLog/`:
 
 | Folder | Purpose and status |
 |---|---|
 | `system/` | Active Mesa driver log output, also sent to Android logcat |
 | `memory/` | PanVK GPU-memory tracker reports |
-| `crash/` | Reserved for future crash reports; no crash handler is implemented yet |
-| `reports/` | Reserved for future display or diagnostic reports |
+| `crashes/` | Reserved for future crash/startup-error reports; no crash handler is implemented yet |
+| `display/` | Reserved for future display reports |
 
 On Android the memory tracker starts automatically; set `PANVK_MEM_PROF=0`
 to disable it. On non-Android builds, set `PANVK_MEM_PROF=1` to enable it.
 The tracker first tries to create
-`memory/panvk_memtrack_<package>_<timestamp>_<pid>.txt` under `Download/`,
+`/storage/emulated/0/ZyqDriversLog/memory/panvk_memtrack_<package>_<timestamp>_<pid>.txt`,
 then falls back to the app-specific
 `Android/data/<package>/files/ZyqDriversLog/` directory, and finally the app's
 private cache. Android's scoped-storage policy can block direct writes to
-shared `Download`, so the report may be in one of these fallback locations.
+shared storage, so the report may be in one of these fallback locations.
 The selected memory-report and system-log paths are printed to Android logcat
 with the `MESA` tag.
 
@@ -109,8 +110,12 @@ adb logcat -v time -s MESA
 
 Look for `Mesa driver log file:` and `ZyqDiagnostics memory report:`. If the
 path is under `/sdcard/Android/data/<package>/files/`, it can be copied with
-`adb pull` using that exact path. Shared `Download/` is not guaranteed unless
-the host app grants the required storage access.
+`adb pull` using that exact path. Shared storage access is not guaranteed
+unless the host app grants the required permission.
+
+Run `adb` commands from a computer with Android Platform Tools installed, not
+inside the phone's `shell@...` prompt. From the phone shell itself, use
+`logcat -v time -s MESA` without the `adb` prefix.
 
 ## Source credits
 

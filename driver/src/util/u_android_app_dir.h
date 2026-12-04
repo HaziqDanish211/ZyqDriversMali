@@ -253,6 +253,9 @@ static inline bool
 u_android_app_diagnostics_dir_at(const char *base, const char *category,
                                  char *buf, size_t size)
 {
+   static const char *categories[] = {
+      "crashes", "memory", "display", "system",
+   };
    char root[1536];
    int n = snprintf(root, sizeof(root), "%s/ZyqDriversLog", base);
    if (n < 0 || (size_t)n >= sizeof(root)) {
@@ -262,21 +265,33 @@ u_android_app_diagnostics_dir_at(const char *base, const char *category,
    if (!u_android_ensure_dir_tree(root))
       return false;
 
-   n = snprintf(buf, size, "%s/%s", root, category);
-   if (n < 0 || (size_t)n >= size) {
-      errno = ENAMETOOLONG;
-      return false;
+   for (size_t i = 0; i < sizeof(categories) / sizeof(categories[0]); i++) {
+      char path[1600];
+      n = snprintf(path, sizeof(path), "%s/%s", root, categories[i]);
+      if (n < 0 || (size_t)n >= sizeof(path)) {
+         errno = ENAMETOOLONG;
+         return false;
+      }
+      if (!u_android_ensure_dir_tree(path))
+         return false;
+      if (!strcmp(categories[i], category)) {
+         n = snprintf(buf, size, "%s", path);
+         if (n < 0 || (size_t)n >= size) {
+            errno = ENAMETOOLONG;
+            return false;
+         }
+      }
    }
 
-   return u_android_ensure_dir_tree(buf);
+   return true;
 }
 
-/* Create a named ZyqDiagnostics category under Download. */
+/* Create a named ZyqDiagnostics category under shared storage. */
 static inline bool
 u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
 {
    if (!category || !buf || !size ||
-       (strcmp(category, "crash") && strcmp(category, "reports") &&
+       (strcmp(category, "crashes") && strcmp(category, "display") &&
         strcmp(category, "memory") && strcmp(category, "system"))) {
       errno = EINVAL;
       return false;
@@ -284,21 +299,16 @@ u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
 
    const char *external_storage = getenv("EXTERNAL_STORAGE");
    if (!external_storage || !external_storage[0])
-      external_storage = "/sdcard";
+      external_storage = "/storage/emulated/0";
 
-   char download_dir[1024];
-   int n = snprintf(download_dir, sizeof(download_dir), "%s/Download",
-                    external_storage);
-   if (n < 0 || (size_t)n >= sizeof(download_dir)) {
-      errno = ENAMETOOLONG;
-      return false;
-   }
-   int download_errno = 0;
-   if (u_android_app_diagnostics_dir_at(download_dir, category, buf, size))
+   int root_errno = 0;
+   if (u_android_app_diagnostics_dir_at(external_storage, category, buf,
+                                        size))
       return true;
-   download_errno = errno;
+   root_errno = errno;
 
    char app[256], app_files[1200];
+   int n;
    int fallback_errno = 0;
    if (u_android_app_package_name(app, sizeof(app))) {
       n = snprintf(app_files, sizeof(app_files), "%s/Android/data/%s/files",
@@ -321,7 +331,7 @@ u_android_app_diagnostics_dir(const char *category, char *buf, size_t size)
       fallback_errno = errno;
    }
 
-   errno = fallback_errno ? fallback_errno : download_errno;
+   errno = fallback_errno ? fallback_errno : root_errno;
    return false;
 }
 

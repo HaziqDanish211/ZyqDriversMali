@@ -89,13 +89,18 @@ or a package produced here is equivalent.
 
 ## ZyqDiagnostics GPU memory tracker
 
+The diagnostics tree is rooted at
+`/storage/emulated/0/ZyqDriversLog/`, with `crashes/`, `memory/`, `display/`,
+and `system/` categories. Crash and display report generation is not
+implemented yet.
+
 On Android, the PanVK memory tracker starts automatically. Set
 `PANVK_MEM_PROF=0` to disable it; a value containing `/` selects a custom
 output file. On non-Android builds, set `PANVK_MEM_PROF=1` to enable it.
 
 The driver first tries
-`Download/ZyqDriversLog/memory/panvk_memtrack_<package>_<time>_<pid>.txt`.
-Because Android scoped storage can deny native writes to shared `Download`,
+`/storage/emulated/0/ZyqDriversLog/memory/panvk_memtrack_<package>_<time>_<pid>.txt`.
+Because Android scoped storage can deny native writes to shared storage,
 it then falls back to
 `Android/data/<package>/files/ZyqDriversLog/memory/`, and finally the app's
 private cache directory. Mesa logs the selected report path to Android logcat
@@ -118,7 +123,7 @@ are not implemented. Eden and the Driver Manager are not integrated with this
 feature.
 
 Mesa diagnostics try
-`Download/ZyqDriversLog/system/mesa_log_<app>_<time>.txt`, with the same
+`/storage/emulated/0/ZyqDriversLog/system/mesa_log_<app>_<time>.txt`, with the same
 app-specific external-storage and private-cache fallbacks, and are also sent
 to Android logcat.
 
