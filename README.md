@@ -11,6 +11,7 @@
   <p>
     <a href="#project">Project</a> ·
     <a href="#build">Build</a> ·
+    <a href="#zyqdiagnostics">ZyqDiagnostics</a> ·
     <a href="#source-credits">Source credits</a> ·
     <a href="#safety--status">Safety &amp; status</a>
   </p>
@@ -20,9 +21,8 @@
 
 > [!IMPORTANT]
 > This is an experimental driver project, not a ready-to-install replacement
-> for your device's graphics driver. The source has been migrated, but this
-> repository's migrated build has **not yet been compiled or tested on a
-> Mali-G57 device**.
+> for your device's graphics driver. The Android arm64 build is compiled and
+> packaged, but it has **not been tested on a Mali-G57 device**.
 
 ## Project
 
@@ -39,8 +39,8 @@ through Android's proprietary **kbase Job Manager (JM)** interface.
 </table>
 
 The project is focused on a reproducible source and build path. A successful
-compile would still not prove that the driver loads, renders correctly, or is
-stable on real hardware.
+build does not prove that the driver loads, renders correctly, or is stable on
+real hardware.
 
 ## Build
 
@@ -58,6 +58,40 @@ The shared library and package are generated under `driver/build-panvk-g57-test9
 and `driver/dist/`. The new `mali-panvk-g57-jm-26.3.0-devel.adpkg.zip` is built
 from this source; the older Mesa 27 archive in `driver/dist/` predates the
 migration and is **not** a build of the source described here.
+
+The current package is also available in the
+[v0.1.0 GitHub release](https://github.com/HaziqDanish211/ZyqDriversMali/releases/tag/v0.1.0).
+
+<a id="zyqdiagnostics"></a>
+
+## ZyqDiagnostics: Centralized Logging & GPU Memory Tracker
+
+ZyqDiagnostics organizes driver logs under `Download/ZyqDriversLog/`:
+
+| Folder | Purpose and status |
+|---|---|
+| `system/` | Active Mesa driver log output, also sent to Android logcat |
+| `memory/` | PanVK GPU-memory tracker reports |
+| `crash/` | Reserved for future crash reports; no crash handler is implemented yet |
+| `reports/` | Reserved for future display or diagnostic reports |
+
+The memory tracker is opt-in. Set `PANVK_MEM_PROF=1` in the driver process
+environment to create
+`memory/panvk_memtrack_<package>_<timestamp>_<pid>.txt` under the central
+folder. It records process-wide kbase allocation/free counts and cumulative
+GPU virtual-address byte totals, current GPU virtual-address usage, known
+initial backing, imported dma-buf objects whose backing is not measured,
+failed allocations and the latest failure details, and process-lifetime peak
+GPU VA. `VkDeviceMemory` is listed separately; Android process RAM is not
+treated as GPU memory.
+
+Samples are taken during active PanVK queue submissions, at most once every
+two seconds, with a final sample on orderly device teardown. This is not a
+background timer: idle periods may not be sampled. Ring-buffer history,
+crash-triggered log flushing, and recovery of unfinished sessions on next
+launch are not implemented. Android storage permissions may also prevent
+writing to shared `Download`; failures are logged and the tracker falls back
+to stderr. Eden and the Driver Manager are not integrated with this feature.
 
 ## Source credits
 
