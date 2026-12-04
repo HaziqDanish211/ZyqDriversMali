@@ -1,9 +1,15 @@
 # ZyqDriversMali PanVK Android build for Mali-G57
 
-This is a provisional experimental Android kbase build targeting Mali-G57
-(Valhall v9, job manager). It uses pinned upstream Mesa and a provisional core
-patch series. The clean Android arm64 build and G57 0.1.0 package completed;
-physical-device validation is pending.
+This is an experimental Android kbase build targeting Mali-G57 (Valhall v9,
+job manager), based on pinned upstream Mesa. The 0.1.0 baseline built and
+packaged successfully. The 0.1.1 Diagnostic build adds a kbase capability
+reporting change and has passed clean Android arm64 build and static package
+checks. The 0.1.2 Diagnostic build adds memory-map and BO-export logging
+without changing advertised features or limits; its clean Android arm64 build
+and static package checks pass. No build has been runtime-tested on a
+Mali-G57 device. The 0.1.3 DMA-BUF experiment compiled and packaged from a
+source tree matching the ordered patch stack; device-side validation remains
+pending.
 
 The selected Mesa base is `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
 (`26.3.0-devel`). The patch stack is pinned to Noysz
@@ -13,14 +19,17 @@ The selected Mesa base is `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
 Test9 is the upstream snapshot's name; it was not a previous build in this
 repository.
 
-`build.sh` applies only the 8 entries in `series`. The 14 experimental
-`patches-candidates/` patches and the dependent ZyqDiagnostics patch are
-separately ordered in `series-candidates` and excluded from the default build.
+`build.sh` applies the 11 entries in `series`, including the 0.1.1 capability
+patch, 0.1.2 diagnostics, and 0.1.3 DMA-BUF mapping patch. The 15
+experimental candidate patches are separately ordered in `series-candidates`
+and excluded from the default build.
 The old 23-entry order was not valid from a clean checkout: the ZyqDiagnostics
 patch depended on `initial_commit` added later by the memory candidate. The
 new candidate order fixes source applicability. The candidate stack has not
-been compiled or device-tested. The 8-patch provisional core compiled and
-packaged successfully; physical-device validation remains pending. See
+been compiled or device-tested. The original 8-patch 0.1.0 core, the 9-patch 0.1.1
+Diagnostic build, the 10-patch 0.1.2 Diagnostic build, and the 11-patch 0.1.3
+DMA-BUF experiment compiled and packaged; physical-device validation remains
+pending. See
 [`manifest.txt`](patches/fourfectvk-test9/manifest.txt) for patch hashes,
 intent, dependencies, and application evidence.
 
@@ -55,10 +64,10 @@ Then run:
 ```
 
 The NDK path may instead be set in `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`.
-The script fetches the pinned official Mesa commit, applies the provisional
+The script fetches the pinned official Mesa commit, applies the diagnostic
 core patch series and Android logging support, then builds
 `libvulkan_panfrost.so`. Host and Android build files and the source checkout
-are cached in `build-zyq-g57-alpha-0.1.0/` by default; `BUILD_DIR` changes that
+are cached in `build-zyq-g57-0.1.3/` by default; `BUILD_DIR` changes that
 location. `MESA_DIR` may point to a clean checkout of the exact pinned Mesa
 commit or one previously prepared and verified by this script. It rejects
 other origins, revisions, and unrecognized local source changes.
@@ -76,14 +85,86 @@ fallbacks when this kbase-only build omits the Panthor backend.
 
 The shared library is written under
 `$BUILD_DIR/build-android/src/panfrost/vulkan/libvulkan_panfrost.so`.
-The branded `zyqdriversmali-g57-0.1.0-*.adpkg.zip` package is written
-to `dist/`. The verified build used four workers and produced
-`dist/zyqdriversmali-g57-0.1.0-26.3.0-devel.adpkg.zip`. Use it only with
-a custom driver loader; it is not a system-driver replacement. Android
-emulators may not provide Mali-G57 hardware or the kbase interface. Driver
-loading, game launch, rendering and stability remain untested.
+The previous baseline package is
+`dist/zyqdriversmali-g57-0.1.0-26.3.0-devel.adpkg.zip`. The 0.1.1 diagnostic
+package is `dist/ZyqDriversMali_G57_0.1.1_Diagnostic-26.3.0-devel.adpkg.zip`;
+the 0.1.2 package is
+`dist/ZyqDriversMali_G57_0.1.2_Diagnostic-26.3.0-devel.adpkg.zip`, and the
+0.1.3 experiment is
+`dist/ZyqDriversMali_G57_0.1.3_Experimental-26.3.0-devel.adpkg.zip`. Use
+available packages only with a custom driver loader; none is a system-driver
+replacement. Android emulators may not provide Mali-G57 hardware or the kbase
+interface.
 
-## Build and ELF audit
+The 0.1.1 Diagnostic change prevents kbase from advertising
+`VK_EXT_map_memory_placed` and its placed-unmap-reserve feature because the
+current backend cannot remap a BO at an arbitrary guest address. It does not
+implement guest-memory remapping or make applications requiring it usable.
+Runtime validation requires a real Mali-G57 device and a loader selecting this
+ICD; see the patch manifest for the current build and test status.
+
+The 0.1.2 Diagnostic build added logcat diagnostics for placed map/unmap
+requests, kbase mmap results, and the PanVK BO allocation, bind, and FD-export
+stages. It preserves errno across logging and leaves capability reporting,
+features, and limits unchanged. The existing Eden log is historical evidence
+from an earlier `panvk 26.2.99` build; it is not runtime validation of 0.1.2.
+
+The 0.1.1 diagnostic package passed ZIP integrity, metadata-provenance, and
+ELF architecture checks. Its SHA-256 is
+`c252ae2fabeb6aed256de208b125e790c4d26e5c49d6dbb94c3df64f54cbc54a`. The
+source tree is `c115ce0dfc0efc9c594a49d77ed3d12fc9c2741a`; the detailed
+build record is `build-zyq-g57-0.1.1/source-manifest.txt`. No Android device
+was connected, so the loader, capability probe, rendering, and stability
+remain untested.
+
+## 0.1.2 Diagnostic build
+
+The 0.1.2 patch adds diagnostics only. It retains the 0.1.1 behavior of not
+advertising placed-memory mapping or placed-unmap reserve on kbase. It does
+not implement guest remapping, change Vulkan feature/limit values, or claim
+Peanuts Native or Eden compatibility.
+
+- Build cache: `build-zyq-g57-0.1.2/`
+- Output package: `dist/ZyqDriversMali_G57_0.1.2_Diagnostic-26.3.0-devel.adpkg.zip`
+- Package SHA-256: `b7a0d245aae9a3610fb9e344e38acdcc1d280d7289aa7d3fbbae128aff4b3f51`
+- Mesa commit: `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
+- Patched source tree: `3203ad5720b7f2dc7c987997ac1e529a8e5b634b`
+- Patch-stack digest: `sha256:58a827c785b59c06a059b323e77fec68732d7f3f9dd16c94be1e16f0ba869632`
+- Source-manifest SHA-256: `fd15efbdb88ba6f9f5fbc36667408b02f286747902143e23ec8ee2ac378d41d3`
+- NDK r27d (`27.3.13750724`), API 29, arm64-v8a, Meson 1.7.0,
+  Ninja 1.11.1, Android Clang 18.0.4, glslang 15.1.0.
+- Clean Android arm64 build, package ZIP integrity, metadata provenance, and
+  ELF architecture checks passed. The placed-memory capability probe compiles
+  for arm64.
+- No Android device is connected; installability, loader behavior,
+  capability-probe runtime, rendering, and stability remain untested.
+
+## 0.1.3 DMA-BUF placed-memory experiment
+
+The 0.1.3 patch maps placed guest-memory addresses through a DMA-BUF alias and
+uses DMA-heap backing for host-visible kbase allocations when available.
+Placed-map and external-memory export capabilities are conditional on that
+backing. The build is experimental: compilation does not establish that the
+target kernel supports the necessary DMA-BUF import, remap, and synchronization
+behavior. Run `tests/check-placed-memory-remap.c` through the same custom
+driver loader on Mali-G57; an exit status of 77 means the capability is not
+advertised on that device.
+
+- Build cache: `build-zyq-g57-0.1.3/`
+- Output package:
+  `dist/ZyqDriversMali_G57_0.1.3_Experimental-26.3.0-devel.adpkg.zip`
+- Package SHA-256: `c0378ae75f75a5b550016fb864d2527f1455acbad34bb01b9316d5048975760d`
+- Mesa source tree: `3619c519fc082aceb8f70bd14393caf6b504e137`
+- Patch-stack digest: `sha256:e3e6d7f11dd1223c06574811cefc9632c325045bca34b78e9216f0b35dc723bc`
+- Source-manifest SHA-256: `8f35e875fc129ce8501bac44e6cb6c8dc0c284f44429a53873d30225b4c057af`
+- Changed-source Android arm64 compile/link, package ZIP, metadata, and ELF
+  checks passed. The library used the existing configured Mesa Android build;
+  its source tree was verified byte-for-byte against the clean 0.1.3 patch
+  application. The separate clean host-tools build was not completed.
+- No device-side validation is claimed until the placed-remap probe and the
+  Peanuts Native readiness check pass on the target phone.
+
+## 0.1.0 baseline build and ELF audit
 
 The newly generated G57 0.1.0 package contains a stripped ELF64 little-endian
 AArch64 library with SONAME `libvulkan_panfrost.so`. It exports

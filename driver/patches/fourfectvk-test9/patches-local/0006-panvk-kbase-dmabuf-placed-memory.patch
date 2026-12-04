@@ -1,0 +1,240 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 197b48461b5..b0133efdec3 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2123,11 +2123,10 @@ kbase_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
+    return (off_t)kbase_bo->gpu_va;
+ }
+ 
+-/* Return the CPU mapping established at allocation time.  A SAME_VA region
+- * has exactly one CPU mapping (its address is the GPU VA), so we cannot
+- * honor requests for a caller-chosen address. */
++/* Return the CPU mapping established at allocation time, or map a DMA-BUF
++ * alias when the caller requests a specific host address. */
+ static void *
+-kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, int flags,
++kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, int prot, int flags,
+                    void *host_addr)
+ {
+    struct kbase_kmod_bo *kbase_bo =
+@@ -2142,13 +2141,66 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, int flags,
+                 kbase_bo->cpu_ptr, (uint64_t)bo->size, flags,
+                 (flags & MAP_FIXED) != 0);
+ 
+-   if (host_addr != NULL && host_addr != kbase_bo->cpu_ptr) {
+-      const int map_errno = ENOTSUP;
++   if (host_addr != NULL) {
++      if (!(flags & MAP_FIXED)) {
++         const int map_errno = EINVAL;
++         if (placed_request)
++            mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                      map_errno, strerror(map_errno));
++         errno = map_errno;
++         return MAP_FAILED;
++      }
++
++      if (kbase_bo->cpu_ptr) {
++         const uintptr_t requested = (uintptr_t)host_addr;
++         const uintptr_t cached = (uintptr_t)kbase_bo->cpu_ptr;
++         const uintptr_t size = bo->size;
++         const bool overlaps =
++            requested < cached ? cached - requested < size
++                               : requested - cached < size;
++         if (overlaps) {
++            const int map_errno = EADDRINUSE;
++            if (placed_request)
++               mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                         map_errno, strerror(map_errno));
++            errno = map_errno;
++            return MAP_FAILED;
++         }
++      }
++
++      if (kbase_bo->dmabuf_fd < 0) {
++         const int map_errno = ENOTSUP;
++         if (placed_request)
++            mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                      map_errno, strerror(map_errno));
++         errno = map_errno;
++         return MAP_FAILED;
++      }
++
++      void *alias = mmap(host_addr, bo->size, prot, flags,
++                         kbase_bo->dmabuf_fd, 0);
++      if (alias == MAP_FAILED) {
++         const int map_errno = errno;
++         if (placed_request)
++            mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                      map_errno, strerror(map_errno));
++         errno = map_errno;
++         return MAP_FAILED;
++      }
++
++      if (alias != host_addr) {
++         munmap(alias, bo->size);
++         const int map_errno = EADDRNOTAVAIL;
++         if (placed_request)
++            mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                      map_errno, strerror(map_errno));
++         errno = map_errno;
++         return MAP_FAILED;
++      }
++
+       if (placed_request)
+-         mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
+-                   map_errno, strerror(map_errno));
+-      errno = map_errno;
+-      return MAP_FAILED;
++         mesa_logi("kbase: bo_mmap result=%p errno=0", alias);
++      return alias;
+    }
+ 
+    if (!kbase_bo->cpu_ptr) {
+@@ -2187,12 +2239,17 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, int flags,
+    return kbase_bo->cpu_ptr;
+ }
+ 
+-/* The mapping belongs to the BO and lives until bo_free: unmapping a
+- * SAME_VA region would free its GPU mapping too. */
++/* The canonical CPU mapping belongs to the BO. A placed DMA-BUF alias is
++ * separate and can be unmapped without affecting the GPU mapping. */
+ static int
+-kbase_kmod_bo_munmap(UNUSED struct pan_kmod_bo *bo, UNUSED void *host_addr,
+-                     UNUSED size_t size)
++kbase_kmod_bo_munmap(struct pan_kmod_bo *bo, void *host_addr, size_t size)
+ {
++   struct kbase_kmod_bo *kbase_bo =
++      container_of(bo, struct kbase_kmod_bo, base);
++
++   if (host_addr && host_addr != kbase_bo->cpu_ptr)
++      return munmap(host_addr, size);
++
+    return 0;
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index eb4b62414a8..d4c62869e3e 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -145,6 +145,7 @@ panvk_AllocateMemory(VkDevice _device,
+       }
+    } else {
+       uint32_t bo_flags = 0;
++      bool use_dmabuf = can_be_exported;
+ 
+       /* We don't do cached on exported buffers to keep the pre-WB_MMAP
+        * behavior.
+@@ -169,9 +170,17 @@ panvk_AllocateMemory(VkDevice _device,
+           !pan_env_flag("PANVK_KBASE_DEVMEM_EAGER"))
+          bo_flags |= PAN_KMOD_BO_FLAG_LAZY_COMMIT;
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++      if (!use_dmabuf &&
++          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++          physical_device->kmod.dev->ops->bo_mmap != NULL)
++         use_dmabuf =
++            kbase_kmod_supports_dmabuf(physical_device->kmod.dev);
++#endif
++
+       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
+       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
+-                                  can_be_exported ? NULL : device->kmod.vm,
++                                  use_dmabuf ? NULL : device->kmod.vm,
+                                   pAllocateInfo->allocationSize, bo_flags);
+       if (!mem->bo) {
+          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 568003bc611..6b5a18b27ea 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -52,9 +52,23 @@
+ #include "pan_compiler.h"
+ #include "pan_props.h"
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++#include "lib/kmod/kbase_kmod.h"
++#endif
++
+ #include "genxml/gen_macros.h"
+ #include "panfrost/lib/pan_env.h"
+ 
++static bool
++panvk_kmod_supports_external_fd(const struct panvk_physical_device *device)
++{
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (device->kmod.dev->ops->bo_mmap != NULL)
++      return kbase_kmod_supports_dmabuf(device->kmod.dev);
++#endif
++   return true;
++}
++
+ #define PER_ARCH_FUNCS(_ver)                                                   \
+    void panvk_v##_ver##_get_physical_device_extensions(                        \
+       const struct panvk_physical_device *device,                              \
+@@ -2537,10 +2551,12 @@ panvk_get_external_image_format_properties(
+    VkExternalMemoryFeatureFlags features = 0;
+    if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+        pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
+-      features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+-                  VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      features |= VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      if (panvk_kmod_supports_external_fd(physical_device))
++         features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    } else if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR) {
+-      features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
++      if (panvk_kmod_supports_external_fd(physical_device))
++         features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    }
+ 
+    if (!features) {
+@@ -2859,6 +2875,7 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   VK_FROM_HANDLE(panvk_physical_device, physical_device, physicalDevice);
+ 
+    /* From the Vulkan 1.3.298 spec:
+     *
+@@ -2869,8 +2886,9 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+    VkExternalMemoryFeatureFlags features = 0;
+    if (pExternalBufferInfo->handleType & supported_handle_types) {
+       handle_types |= supported_handle_types;
+-      features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+-                  VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      features |= VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
++      if (panvk_kmod_supports_external_fd(physical_device))
++         features |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+    }
+ 
+    pExternalBufferProperties->externalMemoryProperties =
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index e8b3f3399f7..6b3e82f935a 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -26,6 +26,10 @@
+ #include "panvk_physical_device.h"
+ #include "panvk_wsi.h"
+ 
++#ifdef HAVE_PAN_KMOD_KBASE
++#include "lib/kmod/kbase_kmod.h"
++#endif
++
+ #include "pan_format.h"
+ #include "pan_props.h"
+ #include "panfrost/lib/pan_env.h"
+@@ -38,9 +42,12 @@
+ static bool
+ panvk_supports_memory_map_placed(const struct panvk_physical_device *device)
+ {
+-   /* kbase keeps a SAME_VA BO mapping for its lifetime and rejects address
+-    * hints. */
+-   return device->kmod.dev->ops->bo_mmap == NULL;
++   /* kbase needs a DMA-BUF backing to map guest memory at a chosen address. */
++#ifdef HAVE_PAN_KMOD_KBASE
++   if (device->kmod.dev->ops->bo_mmap != NULL)
++      return kbase_kmod_supports_dmabuf(device->kmod.dev);
++#endif
++   return true;
+ }
+ 
+ void

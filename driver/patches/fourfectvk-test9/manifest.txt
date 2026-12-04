@@ -1,24 +1,26 @@
-ZyqDriversMali G57 0.1.0 patch manifest
-=============================================
+ZyqDriversMali G57 0.1.3 Experimental patch manifest
+=====================================================
 
 Target: Mali-G57, Valhall v9, Android kbase Job Manager, arm64, API 29
 Mesa repository: https://gitlab.freedesktop.org/mesa/mesa.git
 Mesa commit: feeadb5f55f4ba14a5c5ddc84ba20177e419cffb
 Patch-source repository: https://github.com/Noysz/panvk-g99-jm
 Patch-source commit: 7f28e47db6e50215fbe2935cecaf048f23d6dbfb
-Core stack digest: sha256:ec08734107cb4df4ebfda3b85d1db2a98c23cd9edf9a09fada6355d63924cafe
+Core stack digest: sha256:e3e6d7f11dd1223c06574811cefc9632c325045bca34b78e9216f0b35dc723bc
 Candidate stack digest: sha256:9dbfb59ba09198c0a5e4e33cdc4ee55dfc4d3bf6c97772adf5d4986eb970f172
 
 Status definitions
 ------------------
-core-provisional: sequential apply verified on the pinned Mesa checkout;
-                  clean Android arm64 build passed; semantic review and
-                  physical-device validation are pending.
+core-provisional: ordered patch application verified on the pinned Mesa
+                  checkout; clean Android arm64 0.1.1 and 0.1.2 builds passed.
+                  The 0.1.3 Android arm64 compile/link and package checks
+                  passed using the existing configured build; physical-device
+                  validation is pending.
 candidate:        excluded from build.sh; application order verified only in
                   the aggregate candidate stack, not individually accepted.
 
-Core series: series (8 patches; provisional, not a stable baseline)
---------------------------------------------------------------------
+Core series: series (11 patches; provisional, not a stable baseline)
+---------------------------------------------------------------------
 01 4a83248ada0c4f39f3f4f5174bee011bc1fab5ab34338a1f4563250c405ec23c patches-upstream/0001-base-upstream-rebase-52a7497a.patch — G57 v9 JM PanVK port
 02 7f4013d2994653715e46f8670365244d817d650ce50afb99c322030bf9d085dc patches-upstream/0002-fourfectvk-0060-0077-frame-prof.patch — FourFectVK frame profiling and JM feature port
 03 1f0a0c0c92f4e90cbb70120cd9cb791ac23f847ba0a491d6e3f45ab78198a858 patches-upstream/0003-fourfectvk-perf-knobs-2026-10-10.patch — Panfrost performance/debug controls
@@ -27,6 +29,9 @@ Core series: series (8 patches; provisional, not a stable baseline)
 06 16538aaf34fc6a225b1e32de4f8f67f6df847cc7675bbb41bb520cd61fcfc750 patches-local/0001-pan-clc-lower-dynamic-function-arrays.patch — lower small dynamic CLC function-temporary arrays
 07 a06445c524f202f35815343d24ec5cdad56d42c30eab654378874e589b6c90c8 patches-local/0002-bifrost-honor-limited-clper-for-read-invocation.patch — use limited-CLPER fallback for Bifrost read_invocation
 08 f41136b4d560f4b3d330fcef77ae538cbefbd269ec4b1c835393c0bce27834d6 patches-local/0003-panvk-guard-unbuilt-panthor-fallbacks.patch — guard Panthor paths in kbase-only build
+09 7b2f1d83b71f4bf9710f4013a0a822fa531df45062480691ffe370ec0c6003ec patches-local/0004-panvk-disable-placed-memory-on-kbase.patch — don't advertise placed-map or unmap-reserve on kbase's fixed SAME_VA BO mapping
+10 097d672ec778d9b79a138e71c08d44ab55f48dc69efce93ac433aacd34b87c53 patches-local/0005-panvk-kbase-memory-diagnostics.patch — log placed memory-map/unmap and BO allocation/bind/export diagnostics
+11 93f854a55b3d12526b98241793e3de5ac79c8e85fdc5e7b6d5d3443fadc5eea7 patches-local/0006-panvk-kbase-dmabuf-placed-memory.patch — map placed kbase BO aliases via DMA-BUF; conditionally expose map/export capabilities
 
 Candidate series: series-candidates (15 patches; not built by default)
 -----------------------------------------------------------------------
@@ -48,8 +53,28 @@ Candidate series: series-candidates (15 patches; not built by default)
 
 Application audit
 -----------------
-- All 8 core patches applied in order to a clean detached checkout of the exact
-  Mesa commit above.
+- The original 8-patch core stack applied to and built from a clean detached
+  checkout of the exact Mesa commit above.
+- The ninth diagnostic patch was applied sequentially after the original eight
+  patches on a fresh detached checkout of the pinned Mesa commit.
+- The diagnostic patch conditions the extension, feature bits, and alignment
+  property on a KMD path without the kbase cached-BO mmap callback. The kbase
+  path therefore reports placed-map and unmap-reserve as unsupported in 0.1.1
+  and 0.1.2.
+- Patch 11 supersedes that gate for kbase: host-visible allocations use
+  DMA-heap backing when available, placed addresses map the DMA-BUF FD, and
+  placed-map/export capability reporting is conditional on the heap.
+- The new Android arm64 remap probe compiles against the pinned Vulkan headers.
+- The 0.1.3 Android library was compiled and linked from the source tree
+  matching the clean patch application. The separate clean host-tools build
+  was not completed; package and ELF checks passed.
+- Device-side alias, remap, and data-preservation tests remain pending.
+- The Android arm64 capability probe compiles against the pinned Vulkan
+  headers; it must still be run with PanVK selected by a device loader.
+- A clean Android arm64 diagnostic build completed with four workers. The
+  package ZIP, metadata provenance, and ELF architecture were verified.
+- No Android device was connected; the capability probe and driver have not
+  been run through a device loader or on Mali-G57 hardware.
 - All 15 candidate-series entries applied in order after the core series; the
   local diagnostics patch was placed after the memory candidate it depends on.
 - The previous combined 23-entry order failed at local diagnostics patch 09:
@@ -61,9 +86,9 @@ Application audit
 - The checked-in pre-rebrand package is not evidence that the current patch
   order built successfully.
 
-Build identity
---------------
-The clean core build completed successfully using four workers.
+Previous 0.1.0 build identity
+-----------------------------
+The previous clean core build completed successfully using four workers.
 
 - Build cache: `driver/build-zyq-g57-alpha-0.1.0-rebuild/`
 - Output package: `driver/dist/zyqdriversmali-g57-0.1.0-26.3.0-devel.adpkg.zip`
@@ -79,5 +104,64 @@ The clean core build completed successfully using four workers.
 - No Mali-G57 device was connected. Loader, Vulkan device creation, rendering,
   conformance, and stability remain untested.
 
+Diagnostic 0.1.1 build identity
+--------------------------------
+The clean diagnostic build completed with four workers. The diagnostic does
+not implement placed guest remapping.
+
+- Build cache: `driver/build-zyq-g57-0.1.1/`
+- Output package: `driver/dist/ZyqDriversMali_G57_0.1.1_Diagnostic-26.3.0-devel.adpkg.zip`
+- Package SHA-256: `c252ae2fabeb6aed256de208b125e790c4d26e5c49d6dbb94c3df64f54cbc54a`
+- Mesa commit: `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
+- Patched source tree: `c115ce0dfc0efc9c594a49d77ed3d12fc9c2741a`
+- Patch-stack digest: `sha256:e671e4b86a097f4b9aafbeaa35dc00510d07f084dee404feca6f865b0d9cd194`
+- Source-manifest SHA-256:
+  `03c741374b0dc08e94caa81961299bde956cf108043aa99337a4a574d00db2a2`
+- NDK r27d (`27.3.13750724`), API 29, arm64-v8a, Meson 1.7.0,
+  Ninja 1.11.1, Android Clang 18.0.4, glslang 15.1.0.
+- The package contains a stripped ELF64 AArch64 ICD library with SONAME
+  `libvulkan_panfrost.so`; ZIP integrity and package metadata provenance pass.
+- No Mali-G57 device was connected. Loader behavior, capability probe,
+  rendering, conformance, and stability remain untested.
+
 Each build's `source-manifest.txt` records the applied Mesa tree, ordered core
 patch digests, NDK/API, build options, and compiler/tool versions.
+
+Diagnostic 0.1.2 build record
+-----------------------------
+The tenth core patch adds logcat diagnostics for placed map/unmap requests,
+kbase `bo_mmap` results, and PanVK allocation, buffer-bind, and FD-export
+stages. It does not change advertised capabilities, Vulkan features, or limits.
+The clean Android arm64 build and static package checks passed. The diagnostic
+does not implement placed guest remapping or repair FD alias/export behavior.
+
+- Build cache: `driver/build-zyq-g57-0.1.2/`
+- Output package: `driver/dist/ZyqDriversMali_G57_0.1.2_Diagnostic-26.3.0-devel.adpkg.zip`
+- Package SHA-256: `b7a0d245aae9a3610fb9e344e38acdcc1d280d7289aa7d3fbbae128aff4b3f51`
+- Mesa commit: `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
+- Patched source tree: `3203ad5720b7f2dc7c987997ac1e529a8e5b634b`
+- Patch-stack digest: `sha256:58a827c785b59c06a059b323e77fec68732d7f3f9dd16c94be1e16f0ba869632`
+- Source-manifest SHA-256: `fd15efbdb88ba6f9f5fbc36667408b02f286747902143e23ec8ee2ac378d41d3`
+- NDK r27d (`27.3.13750724`), API 29, arm64-v8a, Meson 1.7.0,
+  Ninja 1.11.1, Android Clang 18.0.4, glslang 15.1.0.
+- Capability probe compiles for arm64; no Android device is connected, so
+  installation, runtime logs, and Peanuts/Eden testing are still pending.
+
+Experimental 0.1.3 build record
+--------------------------------
+The eleventh core patch introduces conditional DMA-BUF-backed placed mapping
+and only advertises external-memory export when the kbase DMA heap is available.
+This is a source/build experiment, not evidence that the kernel supports the
+requested runtime mapping.
+
+- Build cache: `driver/build-zyq-g57-0.1.3/`
+- Output package: `driver/dist/ZyqDriversMali_G57_0.1.3_Experimental-26.3.0-devel.adpkg.zip`
+- Package SHA-256: `c0378ae75f75a5b550016fb864d2527f1455acbad34bb01b9316d5048975760d`
+- Mesa commit: `feeadb5f55f4ba14a5c5ddc84ba20177e419cffb`
+- Patched source tree: `3619c519fc082aceb8f70bd14393caf6b504e137`
+- Patch-stack digest: `sha256:e3e6d7f11dd1223c06574811cefc9632c325045bca34b78e9216f0b35dc723bc`
+- Patch SHA-256: `93f854a55b3d12526b98241793e3de5ac79c8e85fdc5e7b6d5d3443fadc5eea7`
+- Source-manifest SHA-256: `8f35e875fc129ce8501bac44e6cb6c8dc0c284f44429a53873d30225b4c057af`
+- Android NDK r27d (`27.3.13750724`), API 29, arm64-v8a.
+- ZIP, metadata provenance, and ELF architecture checks passed. No device is
+  connected; placed remap and Peanuts Native readiness remain pending.

@@ -1,0 +1,49 @@
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -34,6 +34,14 @@
+  * descriptor metadata  */
+ #define RESERVED_UBO_COUNT                   6
+ #define MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS (32 - RESERVED_UBO_COUNT)
++
++static bool
++panvk_supports_memory_map_placed(const struct panvk_physical_device *device)
++{
++   /* kbase keeps a SAME_VA BO mapping for its lifetime and rejects address
++    * hints. */
++   return device->kmod.dev->ops->bo_mmap == NULL;
++}
+ 
+ void
+ panvk_per_arch(get_physical_device_extensions)(
+@@ -189,7 +197,7 @@
+       .EXT_legacy_dithering = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
+-      .EXT_map_memory_placed = true,
++      .EXT_map_memory_placed = panvk_supports_memory_map_placed(device),
+       .EXT_nested_command_buffer = PAN_ARCH >= 10,
+       .EXT_memory_budget = true,
+       .EXT_non_seamless_cube_map = true,
+@@ -761,9 +769,9 @@
+       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .memoryMapPlaced = true,
++      .memoryMapPlaced = panvk_supports_memory_map_placed(device),
+       .memoryMapRangePlaced = false,
+-      .memoryUnmapReserve = true,
++      .memoryUnmapReserve = panvk_supports_memory_map_placed(device),
+ 
+       /* VK_EXT_non_seamless_cube_map */
+       .nonSeamlessCubeMap = true,
+@@ -1363,7 +1371,8 @@
+       .maxCommandBufferNestingLevel = 5,
+ 
+       /* VK_EXT_map_memory_placed */
+-      .minPlacedMemoryMapAlignment = os_page_size,
++      .minPlacedMemoryMapAlignment =
++         panvk_supports_memory_map_placed(device) ? os_page_size : 0,
+ 
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexModePerPipeline = false,

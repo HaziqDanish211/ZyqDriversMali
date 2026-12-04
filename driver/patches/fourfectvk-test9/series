@@ -1,4 +1,4 @@
-# Provisional core stack: source application verified; compilation and device tests pending.
+# Experimental core stack: source application and 0.1.3 package verified; device tests pending.
 patches-upstream/0001-base-upstream-rebase-52a7497a.patch
 patches-upstream/0002-fourfectvk-0060-0077-frame-prof.patch
 patches-upstream/0003-fourfectvk-perf-knobs-2026-10-10.patch
@@ -7,3 +7,6 @@ patches-upstream/0005-fourfectvk-v9-timestamp-queries.patch
 patches-local/0001-pan-clc-lower-dynamic-function-arrays.patch
 patches-local/0002-bifrost-honor-limited-clper-for-read-invocation.patch
 patches-local/0003-panvk-guard-unbuilt-panthor-fallbacks.patch
+patches-local/0004-panvk-disable-placed-memory-on-kbase.patch
+patches-local/0005-panvk-kbase-memory-diagnostics.patch
+patches-local/0006-panvk-kbase-dmabuf-placed-memory.patch

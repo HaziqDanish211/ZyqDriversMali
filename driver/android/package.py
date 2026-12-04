@@ -150,10 +150,13 @@ def main():
     documents = license_documents(source_root)
     meta = {
         'schemaVersion': 1,
-        'name': 'ZyqDriversMali G57 0.1.0 (Mesa %s%s)' %
+        'name': 'ZyqDriversMali_G57_0.1.3_Experimental (Mesa %s%s)' %
                 (mesa_version, suffix),
-        'description': 'Experimental PanVK port for Mali-G57 Valhall v9 job-manager devices on '
-                       'Android kbase, based on Mesa %s and patch stack %s.' %
+        'description': 'Experimental PanVK build for Mali-G57 Valhall v9 job-manager '
+                              'devices on Android kbase. Uses DMA-BUF aliases for placed '
+                              'memory maps when the kbase DMA heap is available; capability '
+                              'reporting is conditional. Not runtime-validated. Based on '
+                              'Mesa %s and patch stack %s.' %
                        (mesa_version, patch_stack_id),
         'author': 'ZyqDriversMali',
         'packageVersion': count,
@@ -178,7 +181,8 @@ def main():
         sys.exit('error: meta.json exceeds the 60 KiB Android driver package limit')
 
     os.makedirs(out_dir, exist_ok=True)
-    package_id = os.environ.get('PACKAGE_ID', 'zyqdriversmali-g57-0.1.0')
+    package_id = os.environ.get(
+        'PACKAGE_ID', 'ZyqDriversMali_G57_0.1.3_Experimental')
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', package_id):
         sys.exit('error: PACKAGE_ID must contain only letters, digits, dot, underscore, or hyphen')
     zip_path = os.path.join(out_dir, '%s-%s%s.adpkg.zip' % (package_id, mesa_version, suffix))

@@ -1,0 +1,434 @@
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index fb3f0a5e3b6b95240d1bde26e26515377928e7fc..197b48461b5fa920b798b657cd7cdc38ab5cb4b0 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -2087,11 +2087,29 @@ kbase_kmod_bo_export_fd(struct pan_kmod_bo *bo)
+       container_of(bo, struct kbase_kmod_bo, base);
+ 
+    if (kbase_bo->dmabuf_fd < 0) {
+-      errno = ENOSYS;
++      const int export_errno = ENOSYS;
++      mesa_logi("kbase: bo_export_fd failed bo=%u kbase_fd=%d "
++                "dmabuf_fd=%d errno=%d (%s)",
++                bo->handle, bo->dev->fd, kbase_bo->dmabuf_fd, export_errno,
++                strerror(export_errno));
++      errno = export_errno;
+       return -1;
+    }
+ 
+-   return fcntl(kbase_bo->dmabuf_fd, F_DUPFD_CLOEXEC, 3);
++   int fd = fcntl(kbase_bo->dmabuf_fd, F_DUPFD_CLOEXEC, 3);
++   if (fd < 0) {
++      int export_errno = errno;
++      mesa_logi("kbase: bo_export_fd failed bo=%u kbase_fd=%d "
++                "dmabuf_fd=%d errno=%d (%s)",
++                bo->handle, bo->dev->fd, kbase_bo->dmabuf_fd, export_errno,
++                strerror(export_errno));
++      errno = export_errno;
++   } else {
++      mesa_logi("kbase: bo_export_fd succeeded bo=%u kbase_fd=%d "
++                "dmabuf_fd=%d export_fd=%d",
++                bo->handle, bo->dev->fd, kbase_bo->dmabuf_fd, fd);
++   }
++   return fd;
+ }
+ 
+ /* The GPU VA doubles as the mmap() file offset in kbase, but BOs are mapped
+@@ -2109,21 +2127,36 @@ kbase_kmod_bo_get_mmap_offset(struct pan_kmod_bo *bo)
+  * has exactly one CPU mapping (its address is the GPU VA), so we cannot
+  * honor requests for a caller-chosen address. */
+ static void *
+-kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, UNUSED int flags,
++kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, int flags,
+                    void *host_addr)
+ {
+    struct kbase_kmod_bo *kbase_bo =
+       container_of(bo, struct kbase_kmod_bo, base);
++   const bool placed_request = host_addr != NULL || (flags & MAP_FIXED);
++
++   if (placed_request)
++      mesa_logi("kbase: bo_mmap request bo=%u kbase_fd=%d dmabuf_fd=%d "
++                "requested=%p cached=%p size=%" PRIu64 " flags=0x%x "
++                "map_fixed=%u",
++                bo->handle, bo->dev->fd, kbase_bo->dmabuf_fd, host_addr,
++                kbase_bo->cpu_ptr, (uint64_t)bo->size, flags,
++                (flags & MAP_FIXED) != 0);
+ 
+    if (host_addr != NULL && host_addr != kbase_bo->cpu_ptr) {
+-      mesa_loge("kbase: mapping a BO at a caller-chosen address is not "
+-                "supported (SAME_VA)");
+-      errno = ENOTSUP;
++      const int map_errno = ENOTSUP;
++      if (placed_request)
++         mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                   map_errno, strerror(map_errno));
++      errno = map_errno;
+       return MAP_FAILED;
+    }
+ 
+    if (!kbase_bo->cpu_ptr) {
+-      errno = EINVAL;
++      const int map_errno = EINVAL;
++      if (placed_request)
++         mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                   map_errno, strerror(map_errno));
++      errno = map_errno;
+       return MAP_FAILED;
+    }
+ 
+@@ -2139,12 +2172,18 @@ kbase_kmod_bo_mmap(struct pan_kmod_bo *bo, UNUSED int prot, UNUSED int flags,
+       if (ioctl(bo->dev->fd, KBASE_IOCTL_MEM_COMMIT, &commit)) {
+          mesa_loge("kbase: KBASE_IOCTL_MEM_COMMIT of %" PRIu64 " pages "
+                    "failed: %s", (uint64_t)commit.pages, strerror(errno));
+-         errno = ENOMEM;
++         const int map_errno = ENOMEM;
++         if (placed_request)
++            mesa_logi("kbase: bo_mmap result=MAP_FAILED errno=%d (%s)",
++                      map_errno, strerror(map_errno));
++         errno = map_errno;
+          return MAP_FAILED;
+       }
+       p_atomic_set(&kbase_bo->fully_committed, true);
+    }
+ 
++   if (placed_request)
++      mesa_logi("kbase: bo_mmap result=%p errno=0", kbase_bo->cpu_ptr);
+    return kbase_bo->cpu_ptr;
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_buffer.c b/src/panfrost/vulkan/panvk_buffer.c
+index 9301fc70f40048da33577ecc8a4eec2f459359e2..742f9b214d5a71e36d3b1166721c7bf7eb0a803c 100644
+--- a/src/panfrost/vulkan/panvk_buffer.c
++++ b/src/panfrost/vulkan/panvk_buffer.c
+@@ -3,6 +3,8 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <inttypes.h>
++
+ #include "panvk_buffer.h"
+ #include "panvk_device.h"
+ #include "panvk_device_memory.h"
+@@ -11,6 +13,7 @@
+ #include "pan_props.h"
+ 
+ #include "vk_log.h"
++#include "util/log.h"
+ 
+ VKAPI_ATTR uint64_t VKAPI_CALL
+ panvk_GetBufferOpaqueCaptureAddress(VkDevice _device,
+@@ -93,6 +96,13 @@ panvk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
+       panvk_address_binding_report(device, &buffer->vk.base,
+                                    buffer->vk.device_address, buffer->vk.size,
+                                    VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
++
++      if (mem->exportable)
++         mesa_logi("panvk-export: vkBindBufferMemory stage=complete "
++                   "bo=%u buffer_size=%" PRIu64 " offset=%" PRIu64
++                   " result=%d",
++                   mem->bo->handle, (uint64_t)buffer->vk.size,
++                   (uint64_t)pBindInfos[i].memoryOffset, VK_SUCCESS);
+    }
+    return VK_SUCCESS;
+ }
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index 8a57b209d6b197d25097b115e2fe32763b10f928..e7a68974e4dbb5f99f37523ccf169af00b35a162 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -5,6 +5,9 @@
+ 
+ #include "genxml/decode.h"
+ 
++#include <errno.h>
++#include <string.h>
++
+ #include "vulkan/util/vk_util.h"
+ 
+ #include "panvk_android.h"
+@@ -14,6 +17,7 @@
+ 
+ #include "pan_props.h"
+ 
++#include "util/log.h"
+ #include "util/u_atomic.h"
+ #include "vk_debug_utils.h"
+ #include "vk_log.h"
+@@ -99,16 +103,29 @@ panvk_AllocateMemory(VkDevice _device,
+    if (export_info) {
+       if (export_info->handleTypes &
+           ~(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+-            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)) {
++         mesa_logi("panvk-export: vkAllocateMemory stage=handle-type "
++                   "handle_types=0x%x result=%d",
++                   export_info->handleTypes,
++                   VK_ERROR_INVALID_EXTERNAL_HANDLE);
+          return panvk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+-      else if (export_info->handleTypes)
++      } else if (export_info->handleTypes) {
+          can_be_exported = true;
++      }
+    }
+ 
+    mem = vk_device_memory_create(&device->vk, pAllocateInfo, pAllocator,
+                                  sizeof(*mem));
+-   if (mem == NULL)
++   if (mem == NULL) {
++      if (can_be_exported)
++         mesa_logi("panvk-export: vkAllocateMemory stage=host-object "
++                   "size=%" PRIu64 " result=%d",
++                   (uint64_t)pAllocateInfo->allocationSize,
++                   VK_ERROR_OUT_OF_HOST_MEMORY);
+       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++   mem->exportable = can_be_exported;
++   mem->placed_map = false;
+ 
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+@@ -158,6 +174,10 @@ panvk_AllocateMemory(VkDevice _device,
+                                   pAllocateInfo->allocationSize, bo_flags);
+       if (!mem->bo) {
+          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         if (can_be_exported)
++            mesa_logi("panvk-export: vkAllocateMemory stage=bo-allocation "
++                      "size=%" PRIu64 " result=%d",
++                      (uint64_t)pAllocateInfo->allocationSize, result);
+          goto err_destroy_mem;
+       }
+    }
+@@ -204,6 +224,10 @@ panvk_AllocateMemory(VkDevice _device,
+ 
+       if (!op.va.start) {
+          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++         if (can_be_exported)
++            mesa_logi("panvk-export: vkAllocateMemory stage=gpu-va-allocation "
++                      "size=%" PRIu64 " result=%d",
++                      (uint64_t)op.va.size, result);
+          goto err_put_bo;
+       }
+    }
+@@ -212,6 +236,10 @@ panvk_AllocateMemory(VkDevice _device,
+       pan_kmod_vm_bind(device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE, &op, 1);
+    if (ret) {
+       result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      if (can_be_exported)
++         mesa_logi("panvk-export: vkAllocateMemory stage=gpu-vm-bind "
++                   "bo=%u size=%" PRIu64 " ret=%d result=%d",
++                   mem->bo->handle, (uint64_t)op.va.size, ret, result);
+       goto err_return_va;
+    }
+ 
+@@ -257,6 +285,11 @@ panvk_AllocateMemory(VkDevice _device,
+ 
+    *pMem = panvk_device_memory_to_handle(mem);
+ 
++   if (can_be_exported)
++      mesa_logi("panvk-export: vkAllocateMemory stage=complete bo=%u "
++                "size=%" PRIu64 " result=%d",
++                mem->bo->handle, (uint64_t)pan_kmod_bo_size(mem->bo),
++                VK_SUCCESS);
+    return VK_SUCCESS;
+ 
+ err_return_va:
+@@ -345,6 +378,20 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+    const VkDeviceSize offset = pMemoryMapInfo->offset;
+    const VkDeviceSize size = vk_device_memory_range(
+       &mem->vk, pMemoryMapInfo->offset, pMemoryMapInfo->size);
++   const bool placed =
++      (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) != 0;
++   const VkMemoryMapPlacedInfoEXT *placed_info =
++      placed ? vk_find_struct_const(pMemoryMapInfo->pNext,
++                                   MEMORY_MAP_PLACED_INFO_EXT)
++             : NULL;
++   void *requested_addr = placed && placed_info ? placed_info->pPlacedAddress
++                                                 : NULL;
++
++   if (placed)
++      mesa_logi("panvk-memory: MapMemory2 request bo=%u address=%p "
++                "offset=%" PRIu64 " size=%" PRIu64,
++                mem->bo->handle, requested_addr, (uint64_t)offset,
++                (uint64_t)size);
+ 
+    /* From the Vulkan spec version 1.0.32 docs for MapMemory:
+     *
+@@ -357,42 +404,58 @@ panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
+    assert(offset + size <= mem->bo->size);
+ 
+    if (size != (size_t)size) {
+-      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+-                          "requested size 0x%" PRIx64
+-                          " does not fit in %u bits",
+-                          size, (unsigned)(sizeof(size_t) * 8));
++      VkResult result =
++         panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                      "requested size 0x%" PRIx64
++                      " does not fit in %u bits",
++                      size, (unsigned)(sizeof(size_t) * 8));
++      if (placed)
++         mesa_logi("panvk-memory: MapMemory2 result=%d errno=0", result);
++      return result;
+    }
+ 
+    /* From the Vulkan 1.2.194 spec:
+     *
+     *    "memory must not be currently host mapped"
+     */
+-   if (mem->addr.host)
+-      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+-                          "Memory object already mapped.");
++   if (mem->addr.host) {
++      VkResult result = panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                                     "Memory object already mapped.");
++      if (placed)
++         mesa_logi("panvk-memory: MapMemory2 result=%d errno=0", result);
++      return result;
++   }
+ 
+    void *host_addr = NULL;
+    int map_flags = MAP_SHARED;
+ 
+-   if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
+-      const VkMemoryMapPlacedInfoEXT *placed_info = vk_find_struct_const(
+-         pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT);
++   if (placed) {
+       assert(placed_info != NULL);
+       assert(offset == 0 && size == mem->bo->size);
+-      host_addr = placed_info->pPlacedAddress;
++      host_addr = requested_addr;
+       map_flags |= MAP_FIXED;
+    }
+ 
+    void *addr =
+       pan_kmod_bo_mmap(mem->bo, PROT_READ | PROT_WRITE, map_flags, host_addr);
+-   if (addr == MAP_FAILED)
+-      return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+-                          "Memory object couldn't be mapped.");
++   if (addr == MAP_FAILED) {
++      int map_errno = errno;
++      VkResult result = panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                                     "Memory object couldn't be mapped.");
++      if (placed)
++         mesa_logi("panvk-memory: MapMemory2 result=%d errno=%d (%s)",
++                   result, map_errno, strerror(map_errno));
++      return result;
++   }
+ 
+    assert(!host_addr || addr == host_addr);
+    mem->addr.host = addr;
++   mem->placed_map = placed;
+    *ppData = (char *)addr + offset;
+ 
++   if (placed)
++      mesa_logi("panvk-memory: MapMemory2 result=%d mapped=%p",
++                VK_SUCCESS, addr);
+    return VK_SUCCESS;
+ }
+ 
+@@ -402,14 +465,27 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+ {
+    VK_FROM_HANDLE(panvk_device, device, _device);
+    VK_FROM_HANDLE(panvk_device_memory, mem, pMemoryUnmapInfo->memory);
++   const bool placed = mem->placed_map;
++   const bool reserve =
++      (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) != 0;
++
++   if (placed || reserve)
++      mesa_logi("panvk-memory: UnmapMemory2 request bo=%u address=%p "
++                "reserve=%u",
++                mem->bo->handle, mem->addr.host, reserve);
+ 
+-   if (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) {
++   if (reserve) {
+       void *reserved =
+          os_mmap(mem->addr.host, pan_kmod_bo_size(mem->bo), PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+-      if (reserved == MAP_FAILED)
+-         return panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
+-                             "Failed to reserve VA on unmap.");
++      if (reserved == MAP_FAILED) {
++         int map_errno = errno;
++         VkResult result = panvk_errorf(device, VK_ERROR_MEMORY_MAP_FAILED,
++                                        "Failed to reserve VA on unmap.");
++         mesa_logi("panvk-memory: UnmapMemory2 result=%d errno=%d (%s)",
++                   result, map_errno, strerror(map_errno));
++         return result;
++      }
+    } else {
+       ASSERTED int ret = pan_kmod_bo_munmap(mem->bo, mem->addr.host,
+                                             pan_kmod_bo_size(mem->bo));
+@@ -417,7 +493,10 @@ panvk_UnmapMemory2KHR(VkDevice _device,
+    }
+ 
+    mem->addr.host = NULL;
++   mem->placed_map = false;
+ 
++   if (placed || reserve)
++      mesa_logi("panvk-memory: UnmapMemory2 result=%d", VK_SUCCESS);
+    return VK_SUCCESS;
+ }
+ 
+@@ -481,10 +560,22 @@ panvk_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pGetFdInfo,
+       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+ 
+    int prime_fd = pan_kmod_bo_export(memory->bo);
+-   if (prime_fd < 0)
+-      return panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++   if (prime_fd < 0) {
++      int export_errno = errno;
++      VkResult result =
++         panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++      mesa_logi("panvk-export: vkGetMemoryFdKHR stage=export-fd bo=%u "
++                "handle_type=0x%x errno=%d (%s) result=%d",
++                memory->bo->handle, pGetFdInfo->handleType, export_errno,
++                strerror(export_errno), result);
++      return result;
++   }
+ 
+    *pFd = prime_fd;
++   mesa_logi("panvk-export: vkGetMemoryFdKHR stage=complete bo=%u "
++             "handle_type=0x%x fd=%d result=%d",
++             memory->bo->handle, pGetFdInfo->handleType, prime_fd,
++             VK_SUCCESS);
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/panfrost/vulkan/panvk_device_memory.h b/src/panfrost/vulkan/panvk_device_memory.h
+index 6fc545b6a0f7de8bfeef91602f2e806c7458de2a..bdf08824bf61733ce0b01af712bffa87cdd988ad 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.h
++++ b/src/panfrost/vulkan/panvk_device_memory.h
+@@ -6,6 +6,7 @@
+ #ifndef PANVK_DEVICE_MEMORY_H
+ #define PANVK_DEVICE_MEMORY_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ 
+ #include "vk_device_memory.h"
+@@ -15,6 +16,8 @@ struct panvk_priv_bo;
+ struct panvk_device_memory {
+    struct vk_device_memory vk;
+    struct pan_kmod_bo *bo;
++   bool exportable;
++   bool placed_map;
+    struct {
+       uint64_t dev;
+       void *host;
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 06878184d22bcbe311cb3aa3fcc4b62609e0e0f1..568003bc61171a293f8456a416a028cdb2a10a2d 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -2879,4 +2879,13 @@ panvk_GetPhysicalDeviceExternalBufferProperties(
+          .exportFromImportedHandleTypes = handle_types,
+          .compatibleHandleTypes = handle_types,
+       };
++
++   if (pExternalBufferInfo->handleType ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
++       pExternalBufferInfo->handleType ==
++          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
++      mesa_logi("panvk-export: external-buffer query handle_type=0x%x "
++                "usage=0x%x features=0x%x compatible=0x%x",
++                pExternalBufferInfo->handleType,
++                pExternalBufferInfo->usage, features, handle_types);
+ }

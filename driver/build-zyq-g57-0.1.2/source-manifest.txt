@@ -1,0 +1,29 @@
+project=ZyqDriversMali
+profile=g57-v9-jm
+mesa_repository=https://gitlab.freedesktop.org/mesa/mesa.git
+mesa_commit=feeadb5f55f4ba14a5c5ddc84ba20177e419cffb
+mesa_source_tree=3203ad5720b7f2dc7c987997ac1e529a8e5b634b
+patch_stack_id=zyq-g57-diagnostic-0.1.2
+patch_stack_source_commit=7f28e47db6e50215fbe2935cecaf048f23d6dbfb
+patch_stack_sha256=sha256:58a827c785b59c06a059b323e77fec68732d7f3f9dd16c94be1e16f0ba869632
+android_ndk_revision=27.3.13750724
+android_api_level=29
+build_jobs=4
+host_build_optimization=0
+target_abi=arm64-v8a
+meson_version=1.7.0
+ninja_version=1.11.1
+clang_version=Android (13691557, +pgo, +bolt, +lto, +mlgo, based on r522817d) clang version 18.0.4 (https://android.googlesource.com/toolchain/llvm-project d8003a456d14a3deb8054cdaa529ffbf02d9b262)
+glslang_version=Glslang Version: 11:15.1.0
+core_patch_manifest:
+  4a83248ada0c4f39f3f4f5174bee011bc1fab5ab34338a1f4563250c405ec23c  patches-upstream/0001-base-upstream-rebase-52a7497a.patch
+  7f4013d2994653715e46f8670365244d817d650ce50afb99c322030bf9d085dc  patches-upstream/0002-fourfectvk-0060-0077-frame-prof.patch
+  1f0a0c0c92f4e90cbb70120cd9cb791ac23f847ba0a491d6e3f45ab78198a858  patches-upstream/0003-fourfectvk-perf-knobs-2026-10-10.patch
+  aa360d0cace26be4d0a81e46105707c7c65ad461dbd5a3f13df577829b7eff29  patches-upstream/0004-fourfectvk-ubo-push-clip-cull-drirc-exec-va.patch
+  249f9d08bd992541956cfd147aa040f989d61a76cb7596bf2f73b0bb910ef2e4  patches-upstream/0005-fourfectvk-v9-timestamp-queries.patch
+  16538aaf34fc6a225b1e32de4f8f67f6df847cc7675bbb41bb520cd61fcfc750  patches-local/0001-pan-clc-lower-dynamic-function-arrays.patch
+  a06445c524f202f35815343d24ec5cdad56d42c30eab654378874e589b6c90c8  patches-local/0002-bifrost-honor-limited-clper-for-read-invocation.patch
+  f41136b4d560f4b3d330fcef77ae538cbefbd269ec4b1c835393c0bce27834d6  patches-local/0003-panvk-guard-unbuilt-panthor-fallbacks.patch
+  7b2f1d83b71f4bf9710f4013a0a822fa531df45062480691ffe370ec0c6003ec  patches-local/0004-panvk-disable-placed-memory-on-kbase.patch
+  097d672ec778d9b79a138e71c08d44ab55f48dc69efce93ac433aacd34b87c53  patches-local/0005-panvk-kbase-memory-diagnostics.patch
+meson_options=vulkan-drivers:panfrost;panfrost-kmds:kbase;android-api:29;android-platform

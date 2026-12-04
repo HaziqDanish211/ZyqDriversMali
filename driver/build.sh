@@ -3,7 +3,7 @@
 #
 # usage: ./build.sh [path-to-android-ndk-r27d]
 # The NDK can also come from ANDROID_NDK_HOME or ANDROID_NDK_ROOT.
-# BUILD_DIR overrides the build and source cache (default: build-zyq-g57-alpha-0.1.0).
+# BUILD_DIR overrides the build and source cache (default: build-zyq-g57-0.1.3).
 # MESA_DIR can point at a clean checkout of the pinned upstream Mesa commit.
 set -eu
 
@@ -13,7 +13,7 @@ ROOT=$(pwd)
 MESA_REPO=https://gitlab.freedesktop.org/mesa/mesa.git
 MESA_COMMIT=feeadb5f55f4ba14a5c5ddc84ba20177e419cffb
 PATCH_STACK_SOURCE_COMMIT=7f28e47db6e50215fbe2935cecaf048f23d6dbfb
-PATCH_STACK_ID=zyq-g57-alpha-0.1.0
+PATCH_STACK_ID=zyq-g57-dmabuf-0.1.3
 ANDROID_API_LEVEL=29
 NDK_REVISION=27.3.13750724
 BUILD_JOBS="${BUILD_JOBS:-1}"
@@ -58,7 +58,7 @@ for tool in git meson ninja python3 pkg-config glslangValidator; do
    fi
 done
 
-BUILD="${BUILD_DIR:-build-zyq-g57-alpha-0.1.0}"
+BUILD="${BUILD_DIR:-build-zyq-g57-0.1.3}"
 case "$BUILD" in
    /*) ;;
    *) BUILD="$ROOT/$BUILD" ;;
@@ -157,7 +157,7 @@ source_tree_hash()
 BASE_TREE=$(git -C "$MESA" rev-parse 'HEAD^{tree}')
 MESA_TREE=$(source_tree_hash)
 GIT_DIR=$(git -C "$MESA" rev-parse --absolute-git-dir)
-SOURCE_STATE="$GIT_DIR/zyq-g57-alpha-0.1.0-source-state"
+SOURCE_STATE="$GIT_DIR/zyq-g57-0.1.3-source-state"
 EXPECTED_STATE=$(printf '%s\n%s\n%s' "$MESA_COMMIT" "$PATCH_STACK_SHA256" "$MESA_TREE")
 
 if [ "$MESA_TREE" = "$BASE_TREE" ]; then
@@ -180,7 +180,7 @@ if [ "$MESA_TREE" = "$BASE_TREE" ]; then
    printf '%s\n%s\n%s\n' "$MESA_COMMIT" "$PATCH_STACK_SHA256" "$MESA_TREE" > "$STATE_TMP"
    mv "$STATE_TMP" "$SOURCE_STATE"
 elif [ -f "$SOURCE_STATE" ] && [ "$(cat "$SOURCE_STATE")" = "$EXPECTED_STATE" ]; then
-   echo "Verified existing Mesa source and ZyqDriversMali G57 Alpha core patch stack."
+   echo "Verified existing Mesa source and ZyqDriversMali G57 DMA-BUF 0.1.3 patch stack."
 else
    echo "error: Mesa checkout is neither the clean pinned base nor the verified patched source" >&2
    echo "error: use a fresh MESA_DIR or investigate unexpected source changes" >&2
@@ -297,7 +297,7 @@ PATCH_STACK_SHA256="sha256:$PATCH_STACK_SHA256" \
 KBASE_PROFILE=g57-v9-jm \
 ANDROID_NDK_REVISION="$NDK_REVISION" \
 ANDROID_API_LEVEL="$ANDROID_API_LEVEL" \
-PACKAGE_ID=zyqdriversmali-g57-0.1.0 \
+PACKAGE_ID=ZyqDriversMali_G57_0.1.3_Experimental \
 python3 "$ROOT/android/package.py" "$STRIPPED_SO" "$ROOT/dist"
 
 echo "Build and package complete."
